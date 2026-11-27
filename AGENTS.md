@@ -4,7 +4,7 @@ Self-hosted single-user reference-image manager. Single Next.js App Router packa
 
 ## Production vs. local
 
-The real production instance runs on a **remote private server**. This working directory is a **small testing-only instance**, not a production deployment target. Its small dataset is not representative of production scale; keep media lists paginated/virtualized.
+The real production instance runs on a **remote private server**. It redeploys via `redeploy.sh` (`git pull`, `npm run build`, `PORT=3005 npm start`), so whatever is pushed to `main` ships. This working directory is a **small testing-only instance**, not a production deployment target. Its small dataset is not representative of production scale; keep media lists paginated/virtualized.
 
 ## Commands
 
@@ -17,12 +17,13 @@ The real production instance runs on a **remote private server**. This working d
 
 ## Runtime data
 
-Data directory resolution: `--data <dir>` flag > `DATA_DIR` env > `./data` (relative to the working directory, inside this checkout by default). Settings live in `config.yaml`; search metadata in `refr.db`; queues/sessions/saved searches/palettes in JSON files. Thumbnails are 2-hex sharded (`<id[0..2]>/<id>.webp`); use `thumbPath()` from `src/server/services/thumbs.ts`. `src/instrumentation.ts` applies migrations and starts background services at boot.
+Data directory resolution: `--data <dir>` flag > `DATA_DIR` env > `./data` (relative to the working directory, inside this checkout by default). Settings live in `config.yaml`. `refr.db` holds the catalog plus user data that exists nowhere else (tags, favorites, notes, sources, EXIF, dhashes); `src/server/services/backup.ts` provides JSON-lines export/import and `VACUUM INTO` snapshots in `backups/`. JSON stores (via `jsonStore.ts`): `queues/`, `sessions/`, `searches/` + `searches.json`, `palettes/`, `boards/` + `boards.json`, `tag-rules.json` (aliases/implications). All paths are in `paths` from `src/server/services/dataDir.ts`. Thumbnails are 2-hex sharded (`<id[0..2]>/<id>.webp`); use `thumbPath()` from `src/server/services/thumbs.ts`. `src/instrumentation.ts` only gates on the Node runtime; the real boot code (migrations, legacy-data migrations, thumb/dhash/embedding catch-up, scheduler, ML) is in `src/instrumentation-node.ts`. Keep Node-only imports out of `instrumentation.ts` or the Edge compile warns.
 
 ## Prisma quirks
 
 - Client generates to `generated/prisma`, not `node_modules`; `postinstall` and `npm run build` regenerate it. For client-only generation use `npx prisma generate`; misleadingly, `npm run db:generate` runs `prisma migrate dev`.
 - `Tag.name` has `COLLATE NOCASE` hand-edited into `prisma/migrations/000000000000_init/migration.sql`. Prisma can't express this; if you regenerate the migration, re-add it.
+- Boot runs `npx prisma migrate deploy`, but `npx prisma` can be missing in production. Every migration that creates a table therefore has a hand-written `CREATE TABLE/INDEX IF NOT EXISTS` mirror in `src/instrumentation-node.ts`. When you add a migration, add its fallback there too.
 - Prisma CLI commands need `DATABASE_URL`; the app instead sets its datasource URL from the resolved data directory in `src/server/db.ts`. Do not assume the CLI and running app target the same database.
 
 ## Tests
@@ -36,6 +37,7 @@ All suites share ONE SQLite db (`/tmp/refr-vitest-data`, erased/recreated by `te
 - **Auth:** no middleware. `src/app/(app)/layout.tsx` guards pages; tRPC `protectedProcedure` guards the API; `/api/file/[id]` and `/api/thumb/[id]` use `requestAuthed()`. `passwordHash: null` in config = open app.
 - **Search grammar:** `?q=` is the canonical **JSON-encoded token array**. `parseQuery`/`serializeQuery` are display/legacy forms, not lossless serialization (multi-word tags and similar-image chips).
 - **File identity** = sha256 content hash; `FilePath` rows are attributes. Never write under a library path (only Send-to destinations may be written).
+- **Hotkeys:** `src/lib/keyboard.ts`. `FILE_SHORTCUTS` (grid/context-menu tile actions: Q, T, Shift+T, P, S, B, L, …) feeds both the handlers and the menu hints, and takes precedence. The viewer has its own `VIEWER_SHORTCUTS` table, which must never reuse a `FILE_SHORTCUTS` key. Check new keys against both tables (`test/keyboard.test.ts`).
 - `src/app/_components/media-grid.tsx` is the one grid used by browse/search/queue/similar — extend it rather than building a second grid.
 
 ## Optional system deps
