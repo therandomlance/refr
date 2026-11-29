@@ -83,7 +83,13 @@ export function Viewer({
 
   // local id state lets us swap images without re-mounting the viewer
   const [localId, setLocalId] = useState(fileId);
-  useEffect(() => setLocalId(fileId), [fileId]);
+  // setId's replaceState echoes back through Next as a new `fileId` prop some time later;
+  // during fast swipes that echo can be for an image we've already left. Only adopt a
+  // prop that still matches the URL (real navigation — back button, grid click — does).
+  useEffect(() => {
+    const v = new URLSearchParams(window.location.search).get("v");
+    if (v === null || v === fileId) setLocalId(fileId); // boards pass fileId without a URL param
+  }, [fileId]);
   const setId = (id: string) => {
     setLocalId(id);
     const p = new URLSearchParams(window.location.search);
@@ -97,7 +103,13 @@ export function Viewer({
   useEffect(() => setZoom(ZOOM_RESET), [currentId, controlledIndex]);
   const zoomed = zoom.zoom > 1;
 
-  const file = api.files.byId.useQuery({ id: currentId });
+  // keep the previous file while the next one loads so the info panel stays mounted
+  // (unmounting it reflows the stage and replays its slide-in animation)
+  const file = api.files.byId.useQuery({ id: currentId }, { placeholderData: (prev) => prev });
+  /** the current file's data; undefined while the previous file is standing in */
+  const currentFile = file.isPlaceholderData ? undefined : file.data;
+  /** what the info panel shows: the current file, or the previous one until it loads */
+  const panelFile = file.data;
   const settings = api.settings.get.useQuery();
   const mlStatus = api.ml.status.useQuery();
 
@@ -122,7 +134,7 @@ export function Viewer({
       void utils.duplicates.invalidate();
     },
   });
-  const toggleFavorite = () => favorite.mutate({ fileIds: [currentId], favorite: !(file.data?.meta?.favorite ?? false) });
+  const toggleFavorite = () => favorite.mutate({ fileIds: [currentId], favorite: !(currentFile?.meta?.favorite ?? false) });
 
   // index of current file in the surrounding list
   const listIndex = items.findIndex((i) => i.id === currentId);
@@ -203,7 +215,6 @@ export function Viewer({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const currentFile = file.data;
   // Fall back to the list's media type so a swiped-in image shows immediately instead of
   // flashing "Loading…". Session lists claim "image" for everything; a video there just
   // shows its thumbnail (PaneImage's error fallback) until the file query resolves.
@@ -320,45 +331,46 @@ export function Viewer({
   return (
     <div className="viewer">
       <StudyFilterDefs />
-      {leftOpen && currentFile && (
+      {leftOpen && panelFile && (
         <div className="vside left" onClick={(e) => e.stopPropagation()}>
           <h3>Metadata</h3>
-          <div className="kv"><span>Size</span><b>{formatBytes(Number(currentFile.size))}</b></div>
-          {currentFile.width && currentFile.height && (
-            <div className="kv"><span>Dimensions</span><b>{currentFile.width} × {currentFile.height}</b></div>
+          <div className="kv"><span>Size</span><b>{formatBytes(Number(panelFile.size))}</b></div>
+          {panelFile.width && panelFile.height && (
+            <div className="kv"><span>Dimensions</span><b>{panelFile.width} × {panelFile.height}</b></div>
           )}
-          {currentFile.duration != null && (
-            <div className="kv"><span>Duration</span><b>{formatDuration(currentFile.duration)}</b></div>
+          {panelFile.duration != null && (
+            <div className="kv"><span>Duration</span><b>{formatDuration(panelFile.duration)}</b></div>
           )}
-          <div className="kv"><span>Date</span><b>{new Date(currentFile.mtime).toLocaleString()}</b></div>
-          <div className="kv"><span>Added</span><b>{new Date(currentFile.addedAt).toLocaleString()}</b></div>
-          <div className="kv"><span>Type</span><b>{currentFile.mediaType}</b></div>
-          {currentFile.meta?.takenAt && (
-            <div className="kv"><span>Taken</span><b>{new Date(currentFile.meta.takenAt).toLocaleString()}</b></div>
+          <div className="kv"><span>Date</span><b>{new Date(panelFile.mtime).toLocaleString()}</b></div>
+          <div className="kv"><span>Added</span><b>{new Date(panelFile.addedAt).toLocaleString()}</b></div>
+          <div className="kv"><span>Type</span><b>{panelFile.mediaType}</b></div>
+          {panelFile.meta?.takenAt && (
+            <div className="kv"><span>Taken</span><b>{new Date(panelFile.meta.takenAt).toLocaleString()}</b></div>
           )}
-          {currentFile.meta?.camera && <div className="kv"><span>Camera</span><b>{currentFile.meta.camera}</b></div>}
-          {currentFile.meta?.duplicateOf && (
+          {panelFile.meta?.camera && <div className="kv"><span>Camera</span><b>{panelFile.meta.camera}</b></div>}
+          {panelFile.meta?.duplicateOf && (
             <div className="mt-3 flex items-center justify-between gap-2 rounded-md bg-fill px-2 py-1.5 text-xs text-fg-muted">
               <span>Hidden as a duplicate</span>
-              <button className="btn sm" onClick={() => unhide.mutate({ fileId: currentFile.id })}>Unhide</button>
+              <button className="btn sm" onClick={() => unhide.mutate({ fileId: panelFile.id })}>Unhide</button>
             </div>
           )}
           <div className="mt-3 flex flex-wrap gap-2">
             <button
               type="button"
-              className={`btn ${currentFile.meta?.favorite ? "fav-on text-accent" : ""}`}
-              aria-pressed={currentFile.meta?.favorite ?? false}
+              className={`btn ${panelFile.meta?.favorite ? "fav-on text-accent" : ""}`}
+              aria-pressed={panelFile.meta?.favorite ?? false}
+              disabled={!currentFile}
               title={`Favorite (${FILE_SHORTCUTS.favorite.hint()})`}
               onClick={toggleFavorite}
             >
-              <Icon name="heart" size={16} /> {currentFile.meta?.favorite ? "Favorite" : "Add to favorites"}
+              <Icon name="heart" size={16} /> {panelFile.meta?.favorite ? "Favorite" : "Add to favorites"}
             </button>
-            <a className="btn" href={`/api/file/${currentFile.id}`} target="_blank" rel="noopener noreferrer">Open original</a>
-            <a className="btn" href={`/api/file/${currentFile.id}`} download={currentFile.paths[0]?.path.split("/").pop() ?? true}>Download</a>
+            <a className="btn" href={`/api/file/${panelFile.id}`} target="_blank" rel="noopener noreferrer">Open original</a>
+            <a className="btn" href={`/api/file/${panelFile.id}`} download={panelFile.paths[0]?.path.split("/").pop() ?? true}>Download</a>
           </div>
-          <FileNotes key={currentFile.id} fileId={currentFile.id} source={currentFile.meta?.source ?? ""} note={currentFile.meta?.note ?? ""} />
+          <FileNotes key={panelFile.id} fileId={panelFile.id} source={panelFile.meta?.source ?? ""} note={panelFile.meta?.note ?? ""} />
           <h3>Paths</h3>
-          {currentFile.paths.map((p) => (
+          {panelFile.paths.map((p) => (
             <button
               type="button"
               key={p.id}
@@ -370,7 +382,7 @@ export function Viewer({
             </button>
           ))}
           <h3>ID</h3>
-          <div className="text-xs break-all text-fg-subtle">{currentFile.id}</div>
+          <div className="text-xs break-all text-fg-subtle">{panelFile.id}</div>
         </div>
       )}
 
@@ -401,7 +413,7 @@ export function Viewer({
           <div key={baseIndex} className="vpane cur" data-backdrop="">
             {mediaType === "image" ? (
               <StudyImage key={currentId} id={currentId} tools={study.tools} zoom={zoom} setZoom={setZoom} />
-            ) : file.isLoading ? <p role="status" className="state-message">Loading image…</p> : file.isError ? (
+            ) : !currentFile && !file.isError ? <p role="status" className="state-message">Loading image…</p> : file.isError ? (
               <div role="alert" className="state-message">Could not load this file. <button className="btn" onClick={() => void file.refetch()}>Try again</button></div>
             ) : isVideo ? (
               <video
@@ -433,12 +445,12 @@ export function Viewer({
         <button className="vbtn" style={{ top: 14, left: 14 }} onClick={() => setLeftOpen(!leftOpen)} title="Info" aria-label="Toggle file information" aria-expanded={leftOpen}><Icon name="info" /></button>
         <button className="vbtn" style={{ top: 14, right: 60 }} onClick={() => setRightOpen(!rightOpen)} title="Tags" aria-label="Toggle tags" aria-expanded={rightOpen}><Icon name="tag" /></button>
         <button
-          className={`vbtn ${file.data?.meta?.favorite ? "fav-on text-accent" : ""}`}
+          className={`vbtn ${currentFile?.meta?.favorite ? "fav-on text-accent" : ""}`}
           style={{ top: 14, right: 106 }}
           onClick={toggleFavorite}
-          title={`${file.data?.meta?.favorite ? "Remove from favorites" : "Add to favorites"} (${FILE_SHORTCUTS.favorite.hint()})`}
+          title={`${currentFile?.meta?.favorite ? "Remove from favorites" : "Add to favorites"} (${FILE_SHORTCUTS.favorite.hint()})`}
           aria-label="Favorite"
-          aria-pressed={file.data?.meta?.favorite ?? false}
+          aria-pressed={currentFile?.meta?.favorite ?? false}
         >
           <Icon name="heart" />
         </button>
