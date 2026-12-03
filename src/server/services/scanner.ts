@@ -8,16 +8,29 @@ import { promisify } from "node:util";
 import { db } from "refr/server/db";
 import { parseExif, type ExifInfo } from "./exif";
 import * as config from "./config";
-import { catchUpMissingThumbs, deleteThumb, setOnThumbDrain } from "./thumbs";
+import { catchUpMissingThumbs, deleteThumb, registerOnThumbDrain } from "./thumbs";
 import { enqueueEmbeddings } from "./ml";
 
 const execFileP = promisify(execFile);
+const FFPROBE_TIMEOUT_MS = 30_000;
+const DELETE_CHUNK = 500;
 
-export const EXTENSIONS: Record<string, "image" | "video"> = {
-  jpg: "image", jpeg: "image", png: "image", gif: "image", webp: "image",
-  avif: "image", bmp: "image", tiff: "image", svg: "image",
-  mp4: "video", webm: "video", mkv: "video", mov: "video", avi: "video",
-};
+export const EXTENSIONS: Record<string, "image" | "video"> = Object.assign(
+  Object.create(null) as Record<string, "image" | "video">,
+  {
+    jpg: "image", jpeg: "image", png: "image", gif: "image", webp: "image",
+    avif: "image", bmp: "image", tiff: "image", svg: "image",
+    mp4: "video", webm: "video", mkv: "video", mov: "video", avi: "video",
+  },
+);
+
+function mediaTypeForExt(ext: string): "image" | "video" | undefined {
+  return Object.hasOwn(EXTENSIONS, ext) ? EXTENSIONS[ext] : undefined;
+}
+
+function rootPrefix(root: string): string {
+  return root.endsWith(path.sep) ? root : root + path.sep;
+}
 
 export type ScanProgress = {
   running: boolean;
@@ -52,7 +65,7 @@ async function* walk(dir: string): AsyncGenerator<string> {
       yield* walk(full);
     } else if (e.isFile()) {
       const ext = path.extname(e.name).slice(1).toLowerCase();
-      if (!(ext in EXTENSIONS)) continue;
+      if (!mediaTypeForExt(ext)) continue;
       yield full;
     }
   }
@@ -97,9 +110,11 @@ async function probe(filePath: string, mediaType: "image" | "video") {
     }
   }
   try {
-    const { stdout } = await execFileP("ffprobe", [
-      "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filePath,
-    ]);
+    const { stdout } = await execFileP(
+      "ffprobe",
+      ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filePath],
+      { timeout: FFPROBE_TIMEOUT_MS },
+    );
     const data = JSON.parse(stdout) as {
       format?: { duration?: string };
       streams?: {
@@ -111,15 +126,17 @@ async function probe(filePath: string, mediaType: "image" | "video") {
       }[];
     };
     const vs = data.streams?.find((s) => s.codec_type === "video");
-    const duration = data.format?.duration ? parseFloat(data.format.duration) : undefined;
+    const rawDuration = data.format?.duration ? parseFloat(data.format.duration) : NaN;
+    const duration = Number.isFinite(rawDuration) ? rawDuration : undefined;
     // ffprobe ≥7 applies rotation to width/height (and omits the side data);
     // older versions report coded dims + the rotation — handle both, prefer
     // display orientation.
-    const rot = vs?.side_data_list?.find((d) => typeof d.rotation === "number")?.rotation
-      ?? (vs?.tags?.rotate ? parseFloat(vs.tags.rotate) : undefined);
+    const rawRot = vs?.side_data_list?.find((d) => typeof d.rotation === "number")?.rotation
+      ?? (vs?.tags?.rotate ? parseFloat(vs.tags.rotate) : NaN);
+    const rot = Number.isFinite(rawRot) ? rawRot : undefined;
     return { ...displayDims(vs?.width, vs?.height, rot), duration };
   } catch {
-    return {}; // ffprobe missing or failed — index anyway
+    return {}; // ffprobe missing, timed out, or failed — index anyway
   }
 }
 
@@ -153,11 +170,11 @@ async function runScan() {
     }
     const libraries = allLibraries.filter((l) => !unavailable.has(l));
     const inUnavailable = (p: string) =>
-      [...unavailable].some((l) => p === l || p.startsWith(l + path.sep));
+      [...unavailable].some((l) => p === l || p.startsWith(rootPrefix(l)));
 
     // Pass 1: reconcile known paths (all libraries at once, batched)
-    const known = await db.filePath.findMany({ select: { id: true, path: true, size: true, mtime: true } });
-    const rehashQueue = new Map<number, string>(); // filePathId -> path
+    const known = await db.filePath.findMany({ select: { id: true, fileId: true, path: true, size: true, mtime: true } });
+    const rehashQueue = new Map<number, { path: string; fileId: string }>(); // filePathId -> { path, old fileId }
     const knownPaths = new Set<string>();
     for (const k of known) {
       knownPaths.add(k.path);
@@ -168,18 +185,21 @@ async function runScan() {
       } catch (error) {
         // only a definite "gone" unlinks the path; EACCES/EIO etc. may be transient
         const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") await db.filePath.delete({ where: { id: k.id } });
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          await db.filePath.delete({ where: { id: k.id } });
+          touchedFiles.add(k.fileId);
+        }
         continue;
       }
       if (BigInt(st.size) !== k.size || st.mtime.getTime() !== k.mtime.getTime()) {
-        rehashQueue.set(k.id, k.path);
+        rehashQueue.set(k.id, { path: k.path, fileId: k.fileId });
       }
     }
     // Rehash drifted paths
-    for (const [fpId, p] of rehashQueue) {
-      const st = await fsp.stat(p).catch(() => null);
+    for (const [fpId, entry] of rehashQueue) {
+      const st = await fsp.stat(entry.path).catch(() => null);
       if (!st) continue;
-      await hashAndAttach({ path: p, size: st.size, mtime: st.mtime }, fpId, touchedFiles);
+      await hashAndAttach({ path: entry.path, size: st.size, mtime: st.mtime }, { id: fpId, fileId: entry.fileId }, touchedFiles);
       progress.processed++;
     }
 
@@ -206,9 +226,9 @@ async function runScan() {
     });
     for (const f of dimless) {
       const p = f.paths[0]?.path;
-      if (!p) continue;
+      if (!p || inUnavailable(p)) continue;
       const probed = await probe(p, f.mediaType as "image" | "video");
-      if (probed.width == null && probed.height == null && !("duration" in probed)) continue;
+      if (probed.width == null && probed.height == null && !("duration" in probed && probed.duration !== undefined)) continue;
       await db.file.update({
         where: { id: f.id },
         data: {
@@ -233,9 +253,13 @@ async function runScan() {
       if (rows.length === 0) break;
       after = rows[rows.length - 1]!.id;
       for (const r of rows) {
-        if (!r.path) continue; // missing from disk: retry when it returns
+        if (!r.path || inUnavailable(r.path)) continue; // missing/unmounted: retry when it returns
         const probed = await probe(r.path, "image");
-        await saveExif(r.id, ("exif" in probed ? probed.exif : undefined) ?? {});
+        // Only mark exifChecked when sharp successfully read the image; transient
+        // read errors return `{}` without `exif` so they will be retried next scan.
+        if ("exif" in probed && probed.exif !== undefined) {
+          await saveExif(r.id, probed.exif);
+        }
       }
     }
 
@@ -263,7 +287,7 @@ async function runScan() {
  */
 async function hashAndAttach(
   item: { path: string; size: number; mtime: Date },
-  existingPathId: number | null,
+  existingPath: { id: number; fileId: string } | null,
   touched: Set<string>,
 ) {
   let hash: string;
@@ -273,7 +297,8 @@ async function hashAndAttach(
     return; // unreadable
   }
   const ext = path.extname(item.path).slice(1).toLowerCase();
-  const mediaType = EXTENSIONS[ext]!;
+  const mediaType = mediaTypeForExt(ext);
+  if (!mediaType) return;
 
   const existing = await db.file.findUnique({ where: { id: hash }, select: { id: true } });
   if (!existing) {
@@ -294,9 +319,9 @@ async function hashAndAttach(
   touched.add(hash);
 
   const pathData = { size: BigInt(item.size), mtime: item.mtime, fileId: hash };
-  if (existingPathId !== null) {
-    const old = await db.filePath.update({ where: { id: existingPathId }, data: pathData });
-    if (old.fileId !== hash) touched.add(old.fileId); // old file lost a path
+  if (existingPath !== null) {
+    await db.filePath.update({ where: { id: existingPath.id }, data: pathData });
+    if (existingPath.fileId !== hash) touched.add(existingPath.fileId); // old file lost a path
   } else {
     await db.filePath.upsert({
       where: { path: item.path },
@@ -307,12 +332,21 @@ async function hashAndAttach(
 }
 
 function enqueueMissingThumbs() {
-  progress.phase = "thumbnails";
-  progress.processed = 0;
   // New files get thumbs asynchronously; once the FIFO drains, retry embeddings
-  // for any that were skipped for lack of a thumbnail.
-  setOnThumbDrain(() => void enqueueEmbeddings());
+  // for any that were skipped for lack of a thumbnail (without clobbering boot's dHash hook).
+  registerOnThumbDrain("embeddings", () => { void enqueueEmbeddings(); });
   void catchUpMissingThumbs().catch((e) => console.error("[thumbs] catch-up failed:", e));
+}
+
+async function deleteFilesAndThumbs(ids: string[]): Promise<number> {
+  // Delete DB rows in SQLite-safe chunks BEFORE removing thumbnails on disk,
+  // so a DB failure never leaves rows without thumbnails.
+  for (let i = 0; i < ids.length; i += DELETE_CHUNK) {
+    const chunk = ids.slice(i, i + DELETE_CHUNK);
+    await db.file.deleteMany({ where: { id: { in: chunk } } });
+    for (const id of chunk) deleteThumb(id);
+  }
+  return ids.length;
 }
 
 /** Purge: delete File rows with zero paths (+ their thumbnails). Returns count deleted. */
@@ -321,9 +355,7 @@ export async function purgeOrphans(): Promise<number> {
     where: { paths: { none: {} } },
     select: { id: true },
   });
-  for (const o of orphans) deleteThumb(o.id);
-  await db.file.deleteMany({ where: { id: { in: orphans.map((o) => o.id) } } });
-  return orphans.length;
+  return deleteFilesAndThumbs(orphans.map((o) => o.id));
 }
 
 export async function countOrphans(): Promise<number> {
@@ -332,7 +364,7 @@ export async function countOrphans(): Promise<number> {
 
 /** Files with no path under any configured library (e.g. after removing a library). */
 async function externalFiles(): Promise<{ id: string }[]> {
-  const libs = config.libraryRoots().map((l) => l + path.sep);
+  const libs = config.libraryRoots().map(rootPrefix);
   const files = await db.file.findMany({ select: { id: true, paths: { select: { path: true } } } });
   // ponytail: O(files×paths×libs) filter in JS — one-off maintenance op at single-user scale
   return files.filter((f) => !f.paths.some((p) => libs.some((l) => p.path.startsWith(l))));
@@ -340,9 +372,7 @@ async function externalFiles(): Promise<{ id: string }[]> {
 
 export async function purgeExternal(): Promise<number> {
   const doomed = await externalFiles();
-  for (const d of doomed) deleteThumb(d.id);
-  await db.file.deleteMany({ where: { id: { in: doomed.map((d) => d.id) } } });
-  return doomed.length;
+  return deleteFilesAndThumbs(doomed.map((d) => d.id));
 }
 
 export async function countExternal(): Promise<number> {

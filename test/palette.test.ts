@@ -85,4 +85,22 @@ describe("palette storage", () => {
     expect(list().folders).toContain("vitest-rf");
     deleteFolder("vitest-rf");
   });
+
+  it("deleteFolder rejects root paths and rescues palettes when given a trailing slash", () => {
+    save({ name: "vitest-root-safe", colors: ["#112233"] }, "");
+    createFolder("vitest-slash");
+    save({ name: "vitest-slash-pal", colors: ["#445566"] }, "vitest-slash");
+    try {
+      expect(() => deleteFolder("/")).toThrow(/root/);
+      expect(() => deleteFolder("")).toThrow(/root/);
+      expect(list().items.find((p) => p.name === "vitest-root-safe")).toBeDefined();
+
+      deleteFolder("vitest-slash/");
+      expect(list().folders).not.toContain("vitest-slash");
+      expect(list().items.find((p) => p.name === "vitest-slash-pal")?.folder).toBe("");
+    } finally {
+      remove("vitest-root-safe", "");
+      remove("vitest-slash-pal", "");
+    }
+  });
 });

@@ -11,8 +11,9 @@ import { makeToken } from "refr/server/services/search";
 import { thumbPath } from "refr/server/services/thumbs";
 
 // deterministic test vectors
-function vec(seed: number): number[] {
-  const v = Array.from({ length: 768 }, (_, i) => Math.sin(seed * (i + 1)));
+let vecDim = 768;
+function vec(seed: number, dim = vecDim): number[] {
+  const v = Array.from({ length: dim }, (_, i) => Math.sin(seed * (i + 1)));
   const norm = Math.sqrt(v.reduce((s, x) => s + x * x, 0));
   return v.map((x) => x / norm);
 }
@@ -359,6 +360,74 @@ describe("ml (stub sidecar)", () => {
       await ml.enqueueTagVectors();
       expect(await db.tagVector.count({ where: { model: `${mlModel()}|norm:w=0.5`, tag: { name: { in: names } } } })).toBe(501);
     } finally { await db.tag.deleteMany({ where: { name: { in: names } } }); }
+  });
+
+  it("suggestImagesWithinParent excludes hidden duplicates", async () => {
+    const model = mlModel();
+    const ids = ["ml-par-vis", "ml-par-dup", "ml-par-keeper"];
+    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.fileEmbedding.createMany({
+      data: ids.map((id, i) => ({ fileId: id, vector: Buffer.from(new Float32Array(vec(10 + i)).buffer), model })),
+    });
+    await setTags(["ml-par-vis", "ml-par-dup"], ["mlparent"], []);
+    await setTags(["ml-par-keeper"], ["mlparent/child"], []);
+    await db.fileMeta.create({ data: { fileId: "ml-par-dup", duplicateOf: "ml-par-keeper" } });
+    try {
+      const res = await ml.suggestImagesWithinParent("mlparent/child");
+      expect(res.map((r) => r.fileId)).toEqual(["ml-par-vis"]);
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: { in: ["mlparent", "mlparent/child"] } } });
+    }
+  });
+
+  it("supports non-768-dim models without NaN in tag vectors and suggestions", async () => {
+    const prevModel = config.get().ml.model;
+    vecDim = 512;
+    config.patch({ ml: { model: "ViT-B-32" } });
+    const model = mlModel();
+    const id = "ml-dim-512";
+    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.fileEmbedding.create({ data: { fileId: id, vector: Buffer.from(new Float32Array(vec(13, 512)).buffer), model } });
+    await setTags([id], ["dim512a"], []);
+    await db.tag.create({ data: { name: "dim512b" } });
+    try {
+      const tv = await ml.tagVectorByName("dim512a");
+      expect(tv).not.toBeNull();
+      expect(tv!.length).toBe(512);
+      expect(tv!.every(Number.isFinite)).toBe(true);
+      await ml.tagVectorByName("dim512b");
+      const out = await ml.suggestTagsForFiles([id]);
+      expect(out.length).toBeGreaterThan(0);
+      expect(out.every((s) => Number.isFinite(s.score))).toBe(true);
+    } finally {
+      vecDim = 768;
+      config.patch({ ml: { model: prevModel } });
+      await db.file.deleteMany({ where: { id } });
+      await db.tag.deleteMany({ where: { name: { in: ["dim512a", "dim512b"] } } });
+    }
+  });
+
+  it("reembedAll returns immediately while embeddings run in the background", async () => {
+    const id = "ml-reembed-bg";
+    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    const thumb = thumbPath(id);
+    fs.mkdirSync(path.dirname(thumb), { recursive: true });
+    fs.writeFileSync(thumb, "stub thumb");
+    holdImages = true;
+    try {
+      let resolved = false;
+      const p = ml.reembedAll().then(() => { resolved = true; });
+      await expect.poll(() => resolved, { timeout: 1000 }).toBe(true);
+      await p;
+    } finally {
+      holdImages = false;
+      releaseImages?.();
+      releaseImages = undefined;
+      await expect.poll(async () => (await ml.status()).embeddingRunning).toBe(false);
+      await db.file.deleteMany({ where: { id } });
+      fs.rmSync(thumb, { force: true });
+    }
   });
 });
 

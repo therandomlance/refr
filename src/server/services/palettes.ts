@@ -73,9 +73,9 @@ export function remove(name: string, folder: string) {
   fs.rmSync(fileFor(folder, name), { force: true });
 }
 
-/** normalized folder key ("a//b/" → "a/b") so same-folder checks compare like with like */
+/** normalized folder key ("a//b/" → "a/b") using on-disk safe segment names */
 function normFolder(folder: string) {
-  return folder.split("/").filter(Boolean).join("/");
+  return folder.split("/").filter(Boolean).map(safeName).join("/");
 }
 
 export function move(name: string, fromFolder: string, toFolder: string) {
@@ -90,28 +90,38 @@ export function move(name: string, fromFolder: string, toFolder: string) {
 }
 
 export function createFolder(folder: string) {
-  fs.mkdirSync(folderPath(folder), { recursive: true });
+  const norm = normFolder(folder);
+  if (!norm) throw new Error("invalid folder name");
+  fs.mkdirSync(folderPath(norm), { recursive: true });
 }
 
 export function renameFolder(from: string, to: string) {
   const f = normFolder(from), t = normFolder(to);
+  if (!f || !t) throw new Error("invalid folder name");
   if (f === t) return;
   if (t.startsWith(f + "/")) throw new Error(`can't move folder '${from}' into itself`);
-  if (!fs.existsSync(folderPath(from))) throw new Error(`folder '${from}' not found`);
-  const dst = folderPath(to);
+  if (!fs.existsSync(folderPath(f))) throw new Error(`folder '${from}' not found`);
+  const dst = folderPath(t);
   if (fs.existsSync(dst)) throw new Error(`folder '${to}' already exists`);
   fs.mkdirSync(path.dirname(dst), { recursive: true });
-  fs.renameSync(folderPath(from), dst);
+  fs.renameSync(folderPath(f), dst);
 }
 
 /** Moves the folder's palettes (incl. subfolders) to unfiled, then removes the dir. */
 export function deleteFolder(folder: string) {
-  for (const p of list().items.filter((p) => p.folder === folder || p.folder.startsWith(folder + "/"))) {
+  const norm = normFolder(folder);
+  if (!norm) throw new Error("cannot delete root palette folder");
+  const targetDir = path.resolve(folderPath(norm));
+  const rootDir = path.resolve(paths.palettes);
+  if (targetDir === rootDir || !targetDir.startsWith(rootDir + path.sep)) {
+    throw new Error("invalid palette folder");
+  }
+  for (const p of list().items.filter((p) => p.folder === norm || p.folder.startsWith(norm + "/"))) {
     const name = uniqueName("", p.name);
     writeJson(fileFor("", name), { name, colors: p.colors, sourceFileId: p.sourceFileId });
     fs.rmSync(fileFor(p.folder, p.name), { force: true });
   }
-  fs.rmSync(folderPath(folder), { recursive: true, force: true });
+  fs.rmSync(targetDir, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------- extraction

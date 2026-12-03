@@ -76,6 +76,22 @@ export async function registerNode() {
     console.error("[schema] FileMeta/DuplicateDismissal fallback failed:", e instanceof Error ? e.message : e);
   }
 
+  try {
+    // mirrors prisma/migrations/20261013000000_embedding_stamp_index
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileEmbedding_model_updatedAt_idx" ON "FileEmbedding"("model", "updatedAt")`);
+  } catch (e) {
+    console.error("[schema] FileEmbedding index fallback failed:", e instanceof Error ? e.message : e);
+  }
+
+  try {
+    // mirrors prisma/migrations/20261125000000_drop_tag_sweep
+    await db.$executeRawUnsafe(`DROP TABLE IF EXISTS "TagCandidate"`);
+    await db.$executeRawUnsafe(`DROP TABLE IF EXISTS "TagSweep"`);
+    await db.$executeRawUnsafe(`DELETE FROM "Meta" WHERE key = 'tagSweep:lastFull'`);
+  } catch (e) {
+    console.error("[schema] drop_tag_sweep fallback failed:", e instanceof Error ? e.message : e);
+  }
+
   const { watch } = await import("./server/services/config");
   watch();
   try {
@@ -87,11 +103,13 @@ export async function registerNode() {
 
   // thumbnail catch-up for any files missing thumbs. Migrate the flat layout
   // first so hasThumb() sees existing files instead of re-encoding everything.
-  const { catchUpMissingThumbs, migrateThumbLayout, setOnThumbDrain } = await import("./server/services/thumbs");
+  const { catchUpMissingThumbs, migrateThumbLayout, registerOnThumbDrain } = await import("./server/services/thumbs");
   const { bootMl, enqueueEmbeddings } = await import("./server/services/ml");
   const { catchUpDhash } = await import("./server/services/duplicates");
-  setOnThumbDrain(() => {
+  registerOnThumbDrain("embeddings", () => {
     void enqueueEmbeddings();
+  });
+  registerOnThumbDrain("dhash", () => {
     void catchUpDhash().catch((e) => console.error("[dhash] catch-up failed:", e));
   });
   const moved = await migrateThumbLayout();

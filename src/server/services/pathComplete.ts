@@ -43,6 +43,13 @@ function displayFor(lib: PathLib, dir: string): string {
   return r ? `${lib.alias}/${r}` : lib.alias;
 }
 
+/** True iff `target` is `root` itself or strictly underneath it. */
+function isUnderRoot(target: string, root: string): boolean {
+  const r = path.resolve(root);
+  const t = path.resolve(target);
+  return t === r || t.startsWith(r === path.sep ? path.sep : r + path.sep);
+}
+
 // ---------------------------------------------------------------- folder index
 
 type Folder = { name: string; key: string; count: number };
@@ -50,7 +57,7 @@ type Index = { sig: string; at: number; folders: Folder[]; byName: Map<string, F
 
 const TTL_MS = 60_000;
 let index: Index | null = null;
-let building: Promise<Index> | null = null;
+let building: { sig: string; promise: Promise<Index> } | null = null;
 
 /** Every folder (and its ancestors up to the library root) that holds indexed
  *  files, with recursive path counts. Built from FilePath, so it lists what a
@@ -65,8 +72,8 @@ async function buildIndex(libs: PathLib[], sig: string): Promise<Index> {
   );
   const counts = new Map<string, { lib: PathLib; count: number }>();
   for (const r of rows) {
-    const dir = r.dir.replace(/\/+$/, "");
-    const lib = libs.find((l) => dir === l.root || dir.startsWith(l.root + "/"));
+    const dir = r.dir.length > 1 ? r.dir.replace(/\/+$/, "") : r.dir;
+    const lib = libs.find((l) => isUnderRoot(dir, l.root));
     if (!lib) continue;
     // credit the folder and each ancestor up to (and including) the root
     for (let d = dir; ; d = path.dirname(d)) {
@@ -86,15 +93,26 @@ async function buildIndex(libs: PathLib[], sig: string): Promise<Index> {
 async function folderIndex(libs: PathLib[]): Promise<Index> {
   const sig = JSON.stringify(libs);
   if (index?.sig === sig && Date.now() - index.at < TTL_MS) return index;
-  building ??= buildIndex(libs, sig).then((i) => (index = i)).finally(() => { building = null; });
+  if (building?.sig !== sig) {
+    const p = buildIndex(libs, sig).then((i) => {
+      if (building?.promise === p) index = i;
+      return i;
+    });
+    const entry = { sig, promise: p };
+    building = entry;
+    void p.catch(() => undefined).finally(() => {
+      if (building === entry) building = null;
+    });
+  }
   // same libraries, just stale → answer from the old index while rebuilding
   if (index?.sig === sig) return index;
-  return building;
+  return building.promise;
 }
 
 /** Test hook: drop the cached folder index. */
 export function resetFolderIndex() {
   index = null;
+  building = null;
 }
 
 /** Folders whose `alias/rel` (or `libname/rel`) contains `term` — ranked like
@@ -118,8 +136,10 @@ async function navigate(typed: string, libs: PathLib[]): Promise<string[]> {
 
   if (aliasLib) {
     const rest = slash === -1 ? "" : typed.slice(slash + 1);
-    const full = rest ? path.join(aliasLib.root, rest) : aliasLib.root;
+    const full = rest ? path.resolve(aliasLib.root, rest) : path.resolve(aliasLib.root);
+    if (!isUnderRoot(full, aliasLib.root)) return [];
     const { dir, partial } = await resolveDir(full);
+    if (!isUnderRoot(dir, aliasLib.root)) return [];
     // an existing folder lists itself first, so Enter on a complete path
     // commits that folder instead of its first subfolder
     const self = partial === "" ? [displayFor(aliasLib, path.resolve(dir))] : [];
@@ -129,9 +149,11 @@ async function navigate(typed: string, libs: PathLib[]): Promise<string[]> {
 
   if (typed.startsWith("/")) {
     const t = path.normalize(typed);
-    const lib = libs.find((l) => l.root === t.replace(/\/+$/, "") || t.startsWith(l.root + "/"));
+    const trimmed = t.length > 1 ? t.replace(/\/+$/, "") : t;
+    const lib = libs.find((l) => isUnderRoot(trimmed, l.root));
     if (lib) {
       const { dir, partial } = await resolveDir(t);
+      if (!isUnderRoot(dir, lib.root)) return [];
       const self = partial === "" ? [path.resolve(dir)] : [];
       return [...self, ...(await dirSuggestions(dir, partial)).map((n) => path.join(dir, n))];
     }

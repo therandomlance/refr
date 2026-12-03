@@ -584,7 +584,13 @@ function BackgroundStatus() {
     refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
   });
   const ml = api.ml.status.useQuery(undefined, {
-    refetchInterval: (q) => (q.state.data?.enabled ? 3000 : false),
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      if (!d?.enabled) return false;
+      return d.state === "bootstrapping" || d.state === "starting" || d.embeddingRunning || d.tags?.warming
+        ? 3000
+        : false;
+    },
   });
   const rows: { label: string; detail: string }[] = [];
   if (scan.data?.running) rows.push({ label: "Scan", detail: `${scan.data.phase} — ${scan.data.processed}/${scan.data.total || "?"}` });
@@ -647,8 +653,15 @@ type MlSettings = {
 function MlControls({ ml }: { ml: MlSettings }) {
   const utils = api.useUtils();
   const patch = api.settings.patch.useMutation({ onSuccess: () => void utils.settings.get.invalidate() });
-  const setEnabled = api.ml.setEnabled.useMutation({ onSuccess: () => void utils.ml.status.invalidate() });
-  const reembed = api.ml.reembedAll.useMutation();
+  const setEnabled = api.ml.setEnabled.useMutation({
+    onSuccess: () => {
+      void utils.ml.status.invalidate();
+      void utils.settings.get.invalidate();
+    },
+  });
+  const reembed = api.ml.reembedAll.useMutation({
+    onSuccess: () => void utils.ml.status.invalidate(),
+  });
   const status = api.ml.status.useQuery(undefined, {
     refetchInterval: (q) => {
       const d = q.state.data;

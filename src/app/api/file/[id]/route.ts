@@ -26,9 +26,26 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const existing = file?.paths.map((p) => p.path).find((p) => fs.existsSync(p));
   if (!existing) return new NextResponse(null, { status: 404 });
 
-  const stat = await fs.promises.stat(existing);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(existing);
+  } catch {
+    return new NextResponse(null, { status: 404 });
+  }
   const ext = path.extname(existing).slice(1).toLowerCase();
   const type = MIME[ext] ?? "application/octet-stream";
+  const baseHeaders: Record<string, string> = {
+    "content-type": type,
+    "accept-ranges": "bytes",
+    "x-content-type-options": "nosniff",
+    // id = sha256 of the content, so a URL never changes meaning; lets viewer
+    // prefetches of neighbouring images actually be reused. private: behind auth.
+    "cache-control": "private, max-age=31536000, immutable",
+    // SVGs can embed <script>; sandbox them into an opaque origin with no scripts.
+    ...(type === "image/svg+xml"
+      ? { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" }
+      : {}),
+  };
 
   const range = req.headers.get("range");
   if (range) {
@@ -51,9 +68,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
         return new NextResponse(stream, {
           status: 206,
           headers: {
-            "content-type": type,
+            ...baseHeaders,
             "content-range": `bytes ${start}-${end}/${stat.size}`,
-            "accept-ranges": "bytes",
             "content-length": String(end - start + 1),
           },
         });
@@ -68,12 +84,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const stream = Readable.toWeb(fs.createReadStream(existing)) as ReadableStream;
   return new NextResponse(stream, {
     headers: {
-      "content-type": type,
-      "accept-ranges": "bytes",
+      ...baseHeaders,
       "content-length": String(stat.size),
-      // id = sha256 of the content, so a URL never changes meaning; lets viewer
-      // prefetches of neighbouring images actually be reused. private: behind auth.
-      "cache-control": "private, max-age=31536000, immutable",
     },
   });
 }

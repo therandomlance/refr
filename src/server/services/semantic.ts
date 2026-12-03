@@ -22,7 +22,8 @@ export async function vectorSearch(
 ) {
   const where = tokensToWhere(tagChips);
 
-  const skip = cursor ? Number(cursor) : 0;
+  const rawSkip = cursor ? Number(cursor) : 0;
+  const skip = Number.isFinite(rawSkip) && rawSkip > 0 ? Math.floor(rawSkip) : 0;
   const items: Hit[] = [];
   let consumed = skip;
   while (items.length < pageSize) {

@@ -1,6 +1,7 @@
 """refr CLIP sidecar: embeddings + in-RAM kNN. See SPEC.md §13.1."""
 import argparse
 import ctypes
+from pathlib import Path
 import sqlite3
 import sys
 import threading
@@ -9,7 +10,7 @@ import numpy as np
 import open_clip
 import torch
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from PIL import Image
 from pydantic import BaseModel
 
@@ -22,6 +23,11 @@ parser.add_argument("--port", type=int, default=3777)
 parser.add_argument("--model", default="ViT-B-16-SigLIP2")
 parser.add_argument("--pretrained", default="webli")
 args = parser.parse_args()
+DB_URI = f"{Path(args.db).resolve().as_uri()}?mode=ro"
+
+
+def ro_conn():
+    return sqlite3.connect(DB_URI, uri=True)
 
 
 def die_with_parent():
@@ -44,6 +50,7 @@ MODEL_ID = f"{args.model}__{args.pretrained}"
 model = None
 preprocess = None
 tokenizer = None
+model_lock = threading.Lock()
 state = {"status": "booting"}
 
 
@@ -62,38 +69,55 @@ def load_model():
 class KnnCache:
     def __init__(self):
         self.lock = threading.Lock()
-        self.matrix = None      # (N, 768) float32, L2-normalized rows
+        self.refresh_lock = threading.Lock()
+        self.matrix = None      # (N, D) float32, L2-normalized rows
         self.ids = []           # fileId per row
         self.index = {}         # fileId -> row
         self.stamp = None       # (count, max updatedAt)
 
+    def _query_stamp(self, conn):
+        count, mx = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updatedAt), 0) FROM FileEmbedding WHERE model = ?",
+            (MODEL_ID,),
+        ).fetchone()
+        return (count, mx)
+
     def refresh_if_needed(self):
-        conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+        conn = ro_conn()
         try:
-            count, mx = conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(updatedAt), 0) FROM FileEmbedding WHERE model = ?",
-                (MODEL_ID,),
-            ).fetchone()
-            stamp = (count, mx)
-            if stamp == self.stamp and self.matrix is not None:
-                return
-            rows = conn.execute(
-                "SELECT fileId, vector FROM FileEmbedding WHERE model = ? ORDER BY fileId",
-                (MODEL_ID,),
-            ).fetchall()
-            ids = [r[0] for r in rows]
-            mat = (
-                np.stack([np.frombuffer(r[1], dtype="<f4") for r in rows])
-                if rows
-                else np.zeros((0, 768), dtype=np.float32)
-            )
+            stamp = self._query_stamp(conn)
             with self.lock:
-                self.matrix = mat
-                self.ids = ids
-                self.index = {fid: i for i, fid in enumerate(ids)}
-                self.stamp = stamp
+                if stamp == self.stamp and self.matrix is not None:
+                    return
         finally:
             conn.close()
+
+        # Serialize full-matrix rebuilds so concurrent requests don't load
+        # multiple copies of the (N, D) matrix into RAM simultaneously.
+        with self.refresh_lock:
+            conn = ro_conn()
+            try:
+                stamp = self._query_stamp(conn)
+                with self.lock:
+                    if stamp == self.stamp and self.matrix is not None:
+                        return
+                rows = conn.execute(
+                    "SELECT fileId, vector FROM FileEmbedding WHERE model = ? ORDER BY fileId",
+                    (MODEL_ID,),
+                ).fetchall()
+                ids = [r[0] for r in rows]
+                mat = (
+                    np.stack([np.frombuffer(r[1], dtype="<f4") for r in rows])
+                    if rows
+                    else np.zeros((0, 0), dtype=np.float32)
+                )
+                with self.lock:
+                    self.matrix = mat
+                    self.ids = ids
+                    self.index = {fid: i for i, fid in enumerate(ids)}
+                    self.stamp = stamp
+            finally:
+                conn.close()
 
 
 knn_cache = KnnCache()
@@ -101,7 +125,7 @@ knn_cache = KnnCache()
 
 def tag_file_ids(tag):
     """fileIds tagged with `tag` or any descendant (§9 matching)."""
-    conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    conn = ro_conn()
     try:
         esc = tag.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pat = esc.rstrip("/") + "/%"
@@ -125,34 +149,9 @@ def parent_of(name):
     return None if i <= 0 else name[:i]
 
 
-class Membership:
-    """Tag name (any tree node) → matrix rows tagged with it or a descendant.
-    Rebuilt when FileTag or the kNN matrix change (row-count + max-rowid stamp;
-    FileTag has no timestamps)."""
-
-    def __init__(self):
-        self.stamp = None
-        self.rows = {}  # name -> np.int64 array (sorted, unique)
-
-    def refresh(self, index, matrix_stamp):
-        conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-        try:
-            ft = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM FileTag").fetchone()
-            stamp = (ft, matrix_stamp)
-            if stamp == self.stamp:
-                return self
-            acc = {}
-            for name, fid in conn.execute("SELECT t.name, ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId"):
-                r = index.get(fid)
-                if r is None:
-                    continue
-                for a in ancestors(name):
-                    acc.setdefault(a, []).append(r)
-            self.rows = {k: np.unique(np.array(v, dtype=np.int64)) for k, v in acc.items()}
-            self.stamp = stamp
-            return self
-        finally:
-            conn.close()
+class MembershipSnapshot:
+    def __init__(self, rows):
+        self.rows = rows
 
     def of(self, name):
         return self.rows.get(name, np.zeros(0, dtype=np.int64))
@@ -166,15 +165,51 @@ class Membership:
         return [k for k in self.rows if k.startswith(prefix) and "/" not in k[len(prefix):] and k != name]
 
 
+class Membership:
+    """Tag name (any tree node) → matrix rows tagged with it or a descendant.
+    Rebuilt when FileTag, Tag names, or the kNN matrix change."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stamp = None
+        self.rows = {}  # name -> np.int64 array (sorted, unique)
+
+    def snapshot(self, index, matrix_stamp):
+        with self.lock:
+            conn = ro_conn()
+            try:
+                ft = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM FileTag").fetchone()
+                # Include Tag table names so in-place tag renames invalidate membership.
+                tags = tuple(conn.execute("SELECT id, name FROM Tag ORDER BY id").fetchall())
+                stamp = (ft, tags, matrix_stamp)
+                if stamp == self.stamp:
+                    return MembershipSnapshot(self.rows)
+                acc = {}
+                for name, fid in conn.execute("SELECT t.name, ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId"):
+                    r = index.get(fid)
+                    if r is None:
+                        continue
+                    for a in ancestors(name):
+                        acc.setdefault(a, []).append(r)
+                self.rows = {k: np.unique(np.array(v, dtype=np.int64)) for k, v in acc.items()}
+                self.stamp = stamp
+                return MembershipSnapshot(self.rows)
+            finally:
+                conn.close()
+
+
 membership = Membership()
 
 
-def current_membership():
+def current_training_snapshot():
+    """Return a mutually consistent (matrix, index, membership) tuple."""
     knn_cache.refresh_if_needed()
     with knn_cache.lock:
+        mat = knn_cache.matrix
         index = knn_cache.index
         stamp = knn_cache.stamp
-    return membership.refresh(index, stamp)
+    mem = membership.snapshot(index, stamp)
+    return mat, index, mem
 
 
 class Health(BaseModel):
@@ -205,7 +240,11 @@ class KnnReq(BaseModel):
 
 
 def encode_text(texts):
-    with torch.no_grad():
+    if model is None or tokenizer is None:
+        raise HTTPException(status_code=503, detail="model not ready")
+    if not texts:
+        return np.zeros((0, 0), dtype=np.float32)
+    with model_lock, torch.no_grad():
         tokens = tokenizer(texts).to(device)
         feats = model.encode_text(tokens)
         feats = feats / feats.norm(dim=-1, keepdim=True)
@@ -219,17 +258,20 @@ def embed_text(req: TextReq):
 
 @app.post("/embed/image")
 def embed_image(req: ImageReq):
+    if model is None or preprocess is None:
+        raise HTTPException(status_code=503, detail="model not ready")
     imgs = []
     keep = []
     for i, p in enumerate(req.paths):
         try:
-            imgs.append(preprocess(Image.open(p).convert("RGB")))
+            with Image.open(p) as im:
+                imgs.append(preprocess(im.convert("RGB")))
             keep.append(i)
         except Exception:
             pass
     if not imgs:
         return {"vectors": [], "kept": []}
-    with torch.no_grad():
+    with model_lock, torch.no_grad():
         batch = torch.stack(imgs).to(device)
         feats = model.encode_image(batch)
         feats = feats / feats.norm(dim=-1, keepdim=True)
@@ -238,6 +280,10 @@ def embed_image(req: ImageReq):
 
 @app.post("/knn")
 def knn(req: KnnReq):
+    k = max(0, req.k)
+    skip = max(0, req.skip)
+    if k == 0:
+        return []
     knn_cache.refresh_if_needed()
     with knn_cache.lock:
         mat = knn_cache.matrix
@@ -245,6 +291,8 @@ def knn(req: KnnReq):
     if mat is None or len(ids) == 0:
         return []
     q = np.asarray(req.vector, dtype=np.float32)
+    if q.ndim != 1 or mat.shape[1] != q.shape[0]:
+        return []
     q = q / (np.linalg.norm(q) + 1e-12)
     scores = mat @ q
 
@@ -258,7 +306,9 @@ def knn(req: KnnReq):
     # Over-fetch by the exclusion count so filtering out already-tagged/denied
     # files doesn't shrink the returned list below k (pigeonhole: among the top
     # k + len(exclude_ids) candidates at most len(exclude_ids) are excluded).
-    over = min(req.k + req.skip + len(exclude_ids), len(ids))
+    over = min(k + skip + len(exclude_ids), len(ids))
+    if over <= 0:
+        return []
     idx = np.argpartition(-scores, over - 1)[:over]
     idx = idx[np.argsort(-scores[idx])]
     out = []
@@ -267,7 +317,7 @@ def knn(req: KnnReq):
         if fid in exclude_ids:
             continue
         out.append({"fileId": fid, "score": float(scores[i])})
-    return out[req.skip : req.k + req.skip]
+    return out[skip : k + skip]
 
 
 # ------------------------------------------------------------------ per-tag classifier
@@ -320,10 +370,7 @@ def train(req: TrainReq):
     a random sample of the rest. Classes are balanced to equal total weight.
     Sampling is seeded by the tag name so retraining unchanged data is stable.
     weights=None: too few positives."""
-    mem = current_membership()
-    with knn_cache.lock:
-        mat = knn_cache.matrix
-        index = knn_cache.index
+    mat, index, mem = current_training_snapshot()
     n = 0 if mat is None else len(mat)
     pos_all = mem.of(req.tag)
     if len(pos_all) < req.minPositives or n == 0:

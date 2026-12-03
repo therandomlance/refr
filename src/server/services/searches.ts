@@ -64,12 +64,13 @@ function migrateLegacy(): SavedNode[] {
 }
 
 function persist(items: SavedNode[]) {
-  writeJson(paths.searchesIndex, { items });
+  writeJson(paths.searchesIndex, storeSchema.parse({ items }));
 }
 
 // ---------------------------------------------------------------- search ops
 
 export function save(name: string, tokens: SavedSearchNode["tokens"], sort?: SavedSearchNode["sort"]) {
+  if (!name.trim()) throw new Error("search name cannot be empty");
   const items = list();
   const existing = findSearch(items, name);
   if (existing) {
@@ -87,9 +88,12 @@ export function remove(name: string) {
 }
 
 export function rename(oldName: string, newName: string) {
+  if (!oldName || !newName.trim()) throw new Error("search name cannot be empty");
   if (oldName === newName) return;
+  const current = list();
+  if (!findSearch(current, oldName)) return;
   // a name clash overwrites the target, matching the old per-file behavior
-  const items = filterSearches(list(), newName);
+  const items = filterSearches(current, newName);
   const target = findSearch(items, oldName);
   if (target) target.name = newName;
   persist(items);

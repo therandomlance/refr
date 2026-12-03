@@ -17,11 +17,11 @@ export const searchesRouter = createTRPCRouter({
     .mutation(({ input }) => searches.save(input.name, input.tokens, input.sort)),
 
   delete: protectedProcedure
-    .input(z.object({ name: z.string() }))
+    .input(z.object({ name: z.string().min(1) }))
     .mutation(({ input }) => searches.remove(input.name)),
 
   rename: protectedProcedure
-    .input(z.object({ oldName: z.string(), newName: z.string() }))
+    .input(z.object({ oldName: z.string().min(1), newName: z.string().min(1) }))
     .mutation(({ input }) => searches.rename(input.oldName, input.newName)),
 
   createFolder: protectedProcedure

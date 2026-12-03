@@ -13,7 +13,7 @@ const execFileP = promisify(execFile);
 
 const ML_DIR = path.resolve(process.cwd(), "ml");
 const ML_VENV = path.join(ML_DIR, ".venv");
-const DIM = 768;
+const QUERY_CHUNK = 500;
 
 /** Float32Array → owned bytes for Prisma Bytes columns. */
 function vecToBytes(v: Float32Array): Uint8Array<ArrayBuffer> {
@@ -47,6 +47,8 @@ type MlRuntime = {
   bootLog: string[];
   lastError?: string;
   child: ChildProcess | null;
+  bootstrapChild?: ChildProcess | null;
+  port?: number | null;
   healthInfo: { device?: string; model?: string };
   healthCache: { ready: boolean; t: number; model: string } | null;
   restarts: number;
@@ -101,7 +103,7 @@ export async function status(): Promise<MlStatus> {
   }
   // Live health also covers a functional sidecar reused after a dev restart.
   const h = await health();
-  if (h) checkModel(h);
+  checkModel(h);
   const live: MlStatus["state"] = h
     ? h.status === "ready" && h.model === currentModelId()
       ? "ready"
@@ -179,11 +181,17 @@ async function ensureVenv(onProgress?: () => void) {
   log("installing dependencies (this downloads several GB on first run)…");
   const pip = path.join(ML_VENV, "bin", "pip");
   const install = spawn(pip, ["install", "-r", path.join(ML_DIR, "requirements.txt")]);
+  runtime.bootstrapChild = install;
   install.stdout.on("data", (d: Buffer) => log(d.toString().trim()));
   install.stderr.on("data", (d: Buffer) => log(d.toString().trim()));
-  await new Promise<void>((resolve, reject) => {
-    install.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`pip exited ${code}`))));
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      install.on("error", reject);
+      install.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`pip exited ${code}`))));
+    });
+  } finally {
+    if (runtime.bootstrapChild === install) runtime.bootstrapChild = null;
+  }
   log("dependencies installed");
   onProgress?.();
 }
@@ -249,7 +257,7 @@ export async function isReady(): Promise<boolean> {
   const modelId = currentModelId();
   if (runtime.healthCache?.ready && runtime.healthCache.model === modelId && now - runtime.healthCache.t < HEALTH_TTL) return true;
   const h = await health();
-  if (h) checkModel(h);
+  checkModel(h);
   // A sidecar still serving another model is not ready: its vectors would be
   // stored under the configured model's id.
   const ready = h?.status === "ready" && h.model === modelId;
@@ -258,14 +266,19 @@ export async function isReady(): Promise<boolean> {
   return ready;
 }
 
-/** config.yaml's ml.model/pretrained changed under a running sidecar → restart
- *  it with the new model (the sidecar takes the model as a CLI arg). */
-function checkModel(h: { status: string; model?: string }) {
-  if (h.status !== "ready" || !h.model || h.model === currentModelId()) return;
+/** config.yaml's ml.model/pretrained/port changed under a running sidecar → restart
+ *  it with the new settings (the sidecar takes model/port as CLI args). */
+function checkModel(h: { status: string; model?: string } | null) {
   if (runtime.starting || runtime.stopping || !config.get().ml.enabled) return;
-  log(`model changed (${h.model} → ${currentModelId()}); restarting sidecar…`);
+  const portChanged = runtime.child !== null && runtime.port != null && runtime.port !== config.get().ml.port;
+  const modelChanged = h?.status === "ready" && !!h.model && h.model !== currentModelId();
+  if (!portChanged && !modelChanged) return;
+  log(portChanged
+    ? `port changed (${runtime.port} → ${config.get().ml.port}); restarting sidecar…`
+    : `model changed (${h?.model} → ${currentModelId()}); restarting sidecar…`);
   const child = runtime.child;
   runtime.child = null; // detach first so its exit isn't treated as a crash
+  runtime.port = null;
   runtime.healthCache = null;
   child?.kill();
   void start();
@@ -281,14 +294,28 @@ async function probeSidecar(): Promise<boolean> {
   }
 }
 
-/** Kill whatever process is squatting on a port (stale sidecar from a crashed
- *  previous server). Linux-only; no-op if lsof isn't available. */
+/** Kill whatever process is listening on a port (stale sidecar from a crashed
+ *  previous server). Linux-only; no-op if lsof isn't available. Uses
+ *  `-sTCP:LISTEN` and excludes `process.pid` so keep-alive client sockets to
+ *  the sidecar never cause us to kill the Next.js server itself. */
 async function killPort(port: number): Promise<void> {
   try {
-    await execFileP("bash", ["-c", `lsof -ti tcp:${port} | xargs -r kill -9`]);
+    const { stdout } = await execFileP("lsof", ["-ti", `tcp:${port}`, "-sTCP:LISTEN"], { timeout: 5000 });
+    const pids = stdout
+      .split(/\s+/)
+      .map((s) => Number(s))
+      .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid);
+    if (pids.length === 0) return;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already gone or EPERM
+      }
+    }
     await new Promise((r) => setTimeout(r, 500));
   } catch {
-    // lsof missing or no process — not fatal
+    // lsof missing or no listening process — not fatal
   }
 }
 
@@ -336,11 +363,14 @@ async function startSidecar() {
     if (runtime.stopping || !config.get().ml.enabled) return;
     runtime.state = "starting";
     log("starting sidecar…");
+    const port = config.get().ml.port;
     const child = await spawnSidecar();
     runtime.child = child;
+    runtime.port = port;
     child.on("exit", (code) => {
       if (runtime.child !== child) return;
       runtime.child = null;
+      runtime.port = null;
       runtime.healthCache = null;
       if (runtime.stopping || !config.get().ml.enabled) return;
       runtime.state = "error";
@@ -392,8 +422,11 @@ function stop() {
   runtime.stopping = true;
   if (runtime.restartTimer) clearTimeout(runtime.restartTimer);
   runtime.restartTimer = null;
+  runtime.bootstrapChild?.kill();
+  runtime.bootstrapChild = null;
   runtime.child?.kill();
   runtime.child = null;
+  runtime.port = null;
   runtime.state = "disabled";
   runtime.healthInfo = {};
   runtime.healthCache = null;
@@ -538,15 +571,12 @@ export async function knn(
   });
 }
 
-let hiddenCache: { count: number; ids: string[] } | null = null;
-/** Ids hidden as duplicates (FileMeta.duplicateOf); re-read when the count changes. */
+/** Ids hidden as duplicates (FileMeta.duplicateOf). Uses the duplicateOf index
+ *  directly so net-zero swaps (unhide one + hide another) or cross-module
+ *  writes can never serve stale exclusions. */
 async function hiddenDuplicateIds(): Promise<string[]> {
-  const count = await db.fileMeta.count({ where: { duplicateOf: { not: null } } });
-  if (hiddenCache?.count !== count) {
-    const rows = await db.fileMeta.findMany({ where: { duplicateOf: { not: null } }, select: { fileId: true } });
-    hiddenCache = { count, ids: rows.map((r) => r.fileId) };
-  }
-  return hiddenCache.ids;
+  const rows = await db.fileMeta.findMany({ where: { duplicateOf: { not: null } }, select: { fileId: true } });
+  return rows.map((r) => r.fileId);
 }
 
 export async function fileVector(fileId: string): Promise<Float32Array | null> {
@@ -583,21 +613,34 @@ export async function similar(fileId: string): Promise<{ fileId: string; score: 
  * embedding are skipped (no on-demand embedding — this runs on every board edit).
  * The caller filters its own hidden list, so hiding one doesn't refetch.
  */
+async function loadEmbeddingsForFiles(fileIds: string[], model: string): Promise<{ vector: Uint8Array }[]> {
+  const rows: { vector: Uint8Array }[] = [];
+  for (let i = 0; i < fileIds.length; i += QUERY_CHUNK) {
+    const chunk = fileIds.slice(i, i + QUERY_CHUNK);
+    const part = await db.fileEmbedding.findMany({
+      where: { fileId: { in: chunk }, model },
+      select: { vector: true },
+    });
+    rows.push(...part);
+  }
+  return rows;
+}
+
 export async function suggestForFiles(fileIds: string[], k = 100): Promise<{ fileId: string; score: number }[]> {
   if (fileIds.length === 0 || !(await isReady())) return [];
-  const rows = await db.fileEmbedding.findMany({
-    where: { fileId: { in: fileIds }, model: currentModelId() },
-    select: { vector: true },
-  });
+  const rows = await loadEmbeddingsForFiles(fileIds, currentModelId());
   if (rows.length === 0) return [];
-  const mean = new Float32Array(rows[0]!.vector.length / 4);
+  const dim = rows[0]!.vector.length / 4;
+  if (dim <= 0) return [];
+  const mean = new Float32Array(dim);
   for (const r of rows) {
-    const v = new Float32Array(r.vector.buffer, r.vector.byteOffset, r.vector.length / 4);
-    for (let i = 0; i < mean.length; i++) mean[i]! += v[i]!;
+    const v = toVec(r.vector);
+    if (v.length !== dim) continue;
+    for (let i = 0; i < dim; i++) mean[i]! += v[i]!;
   }
   const norm = Math.hypot(...mean);
   if (norm < 1e-9) return [];
-  for (let i = 0; i < mean.length; i++) mean[i]! /= norm;
+  for (let i = 0; i < dim; i++) mean[i]! /= norm;
   return knn(mean, k, 0, undefined, fileIds);
 }
 
@@ -668,8 +711,9 @@ function normalize(v: Float32Array): Float32Array {
 }
 
 function dot(a: Float32Array, b: Float32Array): number {
+  if (a.length !== b.length) return 0;
   let s = 0;
-  for (let i = 0; i < DIM; i++) s += a[i]! * b[i]!;
+  for (let i = 0; i < a.length; i++) s += a[i]! * b[i]!;
   return s;
 }
 
@@ -725,18 +769,21 @@ async function computeTagVector(
     `${tagName.replace(/[%_\\]/g, (c) => "\\" + c)}/%`,
   );
 
-  const fileCount = samples.length;
-  if (fileCount === 0) return { v: textEmb, fileCount }; // cold start
-  const sum = new Float32Array(DIM);
+  const dim = textEmb.length;
+  const sum = new Float32Array(dim);
+  let matched = 0;
   for (const s of samples) {
     const sv = toVec(s.vector);
-    for (let i = 0; i < DIM; i++) sum[i]! += sv[i]!;
+    if (sv.length !== dim) continue;
+    for (let i = 0; i < dim; i++) sum[i]! += sv[i]!;
+    matched++;
   }
+  if (matched === 0) return { v: textEmb, fileCount: 0 };
   const centroid = normalize(sum);
   const wText = params.wText;
-  const combined = new Float32Array(DIM);
-  for (let i = 0; i < DIM; i++) combined[i] = wText * textEmb[i]! + (1 - wText) * centroid[i]!;
-  return { v: normalize(combined), fileCount };
+  const combined = new Float32Array(dim);
+  for (let i = 0; i < dim; i++) combined[i] = wText * textEmb[i]! + (1 - wText) * centroid[i]!;
+  return { v: normalize(combined), fileCount: matched };
 }
 
 async function writeTagVector(tagId: number, params: VectorParams, v: Float32Array, fileCount: number) {
@@ -985,7 +1032,9 @@ export async function suggestImagesWithinParent(tagName: string) {
   const rows = await db.$queryRawUnsafe<{ fileId: string; vector: Buffer }[]>(
     `SELECT fe.fileId AS fileId, fe.vector
      FROM FileEmbedding fe
-     WHERE fe.model = ? AND fe.fileId IN (
+     WHERE fe.model = ?
+       AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe.fileId AND m.duplicateOf IS NOT NULL)
+       AND fe.fileId IN (
        SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
        WHERE t.name = ?
          AND NOT EXISTS (
@@ -1001,12 +1050,7 @@ export async function suggestImagesWithinParent(tagName: string) {
   const excluded = await getExclusions(tagName);
   const scored = rows
     .filter((r) => !excluded.has(r.fileId))
-    .map((r) => {
-      const sv = new Float32Array(r.vector.buffer, r.vector.byteOffset, r.vector.length / 4);
-      let score = 0;
-      for (let i = 0; i < DIM; i++) score += v[i]! * sv[i]!;
-      return { fileId: r.fileId, score };
-    });
+    .map((r) => ({ fileId: r.fileId, score: dot(v, toVec(r.vector)) }));
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, 60);
 }
@@ -1089,17 +1133,20 @@ export async function suggestTagsForFile(fileId: string): Promise<{ tag: string;
  *  tags the WHOLE selection already carries + their ancestors. */
 export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: string; score: number }[]> {
   if (!(await isReady()) || fileIds.length === 0) return [];
-  const rows = await db.fileEmbedding.findMany({
-    where: { fileId: { in: fileIds }, model: currentModelId() },
-    select: { vector: true },
-  });
+  const rows = await loadEmbeddingsForFiles(fileIds, currentModelId());
   if (rows.length === 0) return [];
-  const v = new Float32Array(DIM);
+  const dim = rows[0]!.vector.length / 4;
+  if (dim <= 0) return [];
+  const v = new Float32Array(dim);
+  let matched = 0;
   for (const r of rows) {
-    const sv = new Float32Array(r.vector.buffer, r.vector.byteOffset, r.vector.length / 4);
-    for (let i = 0; i < DIM; i++) v[i]! += sv[i]!;
+    const sv = toVec(r.vector);
+    if (sv.length !== dim) continue;
+    for (let i = 0; i < dim; i++) v[i]! += sv[i]!;
+    matched++;
   }
-  for (let i = 0; i < DIM; i++) v[i]! /= rows.length;
+  if (matched === 0) return [];
+  for (let i = 0; i < dim; i++) v[i]! /= matched;
   // forFiles = intersection of tags across the selection — those are no-ops to add
   const existing = await forFiles(fileIds);
   const excludeNames = new Set<string>();
@@ -1114,5 +1161,6 @@ export async function reembedAll() {
   await db.fileEmbedding.deleteMany({});
   await db.tagVector.deleteMany({});
   await db.tagClassifier.deleteMany({});
-  await enqueueEmbeddings();
+  // Run in the background so the tRPC mutation doesn't block for the entire catalog.
+  void enqueueEmbeddings();
 }

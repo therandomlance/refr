@@ -64,3 +64,9 @@ it("attaches recursive file counts", async () => {
   expect(rows.find((r) => r.name === "pcrefs/characters")?.count).toBe(3);
   expect(rows.find((r) => r.name === "pcrefs/characters/liara")?.count).toBe(2);
 });
+
+it("blocks path traversal outside aliased library roots", async () => {
+  expect(await names("pcrefs/..")).toEqual([]);
+  expect(await names("pcrefs/../../")).toEqual([]);
+  expect(await names("pcrefs/characters/../../..")).toEqual([]);
+});

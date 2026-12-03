@@ -22,18 +22,27 @@ type ThumbWorker = {
   total: number;
   processed: number;
   onDrain: (() => void) | null;
+  drainHooks?: Map<string, () => void>;
 };
 const globalForThumbs = globalThis as typeof globalThis & { refrThumbs?: ThumbWorker };
 const worker = globalForThumbs.refrThumbs ??= {
   queue: [], active: new Set<string>(), workers: 0, catchup: null, producers: 0,
-  capacityWaiters: [], total: 0, processed: 0, onDrain: null,
+  capacityWaiters: [], total: 0, processed: 0, onDrain: null, drainHooks: new Map<string, () => void>(),
 };
+const drainHooks: Map<string, () => void> = (worker.drainHooks ??= new Map<string, () => void>());
 const { queue, active, capacityWaiters } = worker;
 const CONCURRENCY = 2;
 const MAX_PENDING = 256;
 const PAGE_SIZE = 100;
+const FFPROBE_TIMEOUT_MS = 30_000;
+const FFMPEG_TIMEOUT_MS = 60_000;
 export function setOnThumbDrain(cb: (() => void) | null) {
   worker.onDrain = cb;
+}
+
+/** Register a named drain callback (idempotent by key; never clobbers other hooks). */
+export function registerOnThumbDrain(key: string, cb: () => void) {
+  drainHooks.set(key, cb);
 }
 
 /** Process-wide queue progress, including work started by instrumentation. */
@@ -77,7 +86,10 @@ export function catchUpMissingThumbs(): Promise<void> {
 
 function notifyDrain() {
   if (!queue.length && !worker.workers) {
-    if (worker.producers === 0) worker.onDrain?.();
+    if (worker.producers === 0) {
+      worker.onDrain?.();
+      for (const hook of drainHooks.values()) hook();
+    }
     for (const resolve of capacityWaiters.splice(0)) resolve();
   }
 }
@@ -181,12 +193,12 @@ async function makeThumb(job: ThumbJob) {
   const sharp = (await import("sharp")).default;
   let input = job.path;
   let tmp: string | null = null;
-  if (job.mediaType === "video") {
-    tmp = path.join(os.tmpdir(), `refr-thumb-${job.fileId}.png`);
-    if (!(await extractFrame(job.path, tmp))) return;
-    input = tmp;
-  }
   try {
+    if (job.mediaType === "video") {
+      tmp = path.join(os.tmpdir(), `refr-thumb-${job.fileId}.png`);
+      if (!(await extractFrame(job.path, tmp))) return;
+      input = tmp;
+    }
     await fsp.mkdir(shardDir(job.fileId), { recursive: true });
     await sharp(input)
       .autoOrient()
@@ -205,17 +217,23 @@ async function extractFrame(videoPath: string, out: string): Promise<boolean> {
   // seek to 10% of duration, fall back to 0
   let seek = "0";
   try {
-    const { stdout } = await execFileP("ffprobe", [
-      "-v", "quiet", "-print_format", "json", "-show_format", videoPath,
-    ]);
+    const { stdout } = await execFileP(
+      "ffprobe",
+      ["-v", "quiet", "-print_format", "json", "-show_format", videoPath],
+      { timeout: FFPROBE_TIMEOUT_MS },
+    );
     const d = parseFloat((JSON.parse(stdout) as { format?: { duration?: string } }).format?.duration ?? "0");
-    if (d > 0) seek = String(d * 0.1);
+    if (Number.isFinite(d) && d > 0) seek = String(d * 0.1);
   } catch {
-    /* ffprobe missing — try seek 0 */
+    /* ffprobe missing or timed out — try seek 0 */
   }
   for (const ss of [seek, "0"]) {
     try {
-      await execFileP("ffmpeg", ["-y", "-ss", ss, "-i", videoPath, "-frames:v", "1", out]);
+      await execFileP(
+        "ffmpeg",
+        ["-y", "-ss", ss, "-i", videoPath, "-frames:v", "1", out],
+        { timeout: FFMPEG_TIMEOUT_MS },
+      );
       if (fs.existsSync(out) && fs.statSync(out).size > 0) return true;
     } catch {
       // try next seek
