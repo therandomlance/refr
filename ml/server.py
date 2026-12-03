@@ -70,7 +70,8 @@ class KnnCache:
     def __init__(self):
         self.lock = threading.Lock()
         self.refresh_lock = threading.Lock()
-        self.matrix = None      # (N, D) float32, L2-normalized rows
+        self._buf = None        # over-allocated backing buffer (cap, D) float32
+        self.matrix = None      # view _buf[:N], (N, D) float32, L2-normalized rows
         self.ids = []           # fileId per row
         self.index = {}         # fileId -> row
         self.stamp = None       # (count, max updatedAt)
@@ -82,6 +83,65 @@ class KnnCache:
         ).fetchone()
         return (count, mx)
 
+    def _try_incremental_append(self, conn, stamp):
+        """Append newly embedded rows without reloading the full matrix from SQLite.
+        Returns True if the cache was updated in place; False to fall back to a full reload."""
+        count, mx = stamp
+        if (
+            self.stamp is None
+            or self.matrix is None
+            or len(self.ids) == 0
+            or self.matrix.ndim != 2
+            or self.matrix.shape[1] == 0
+            or count <= self.stamp[0]
+            or mx < self.stamp[1]
+        ):
+            return False
+
+        n = len(self.ids)
+        dim = self.matrix.shape[1]
+        delta = conn.execute(
+            "SELECT fileId, vector FROM FileEmbedding WHERE model = ? AND updatedAt >= ? ORDER BY fileId",
+            (MODEL_ID, self.stamp[1]),
+        ).fetchall()
+        add_ids = []
+        add_vecs = []
+        for fid, blob in delta:
+            v = np.frombuffer(blob, dtype="<f4")
+            if v.shape[0] != dim:
+                return False
+            existing = self.index.get(fid)
+            if existing is None:
+                add_ids.append(fid)
+                add_vecs.append(v)
+            elif not np.array_equal(self._buf[existing], v):
+                # Existing vector changed in place — do a clean full reload instead of mutating live views.
+                return False
+
+        if not add_ids or n + len(add_ids) != count:
+            return False
+
+        new_n = n + len(add_ids)
+        buf = self._buf
+        if buf is None or new_n > buf.shape[0]:
+            cap = max(new_n, int(n * 1.25) + 4096)
+            buf = np.empty((cap, dim), dtype=np.float32)
+            buf[:n] = self.matrix
+        # Writes go strictly to [n:new_n], untouched by any concurrent reader holding _buf[:n].
+        for j, v in enumerate(add_vecs):
+            buf[n + j] = v
+        new_ids = self.ids + add_ids
+        new_index = self.index.copy()
+        for j, fid in enumerate(add_ids):
+            new_index[fid] = n + j
+        with self.lock:
+            self._buf = buf
+            self.matrix = buf[:new_n]
+            self.ids = new_ids
+            self.index = new_index
+            self.stamp = stamp
+        return True
+
     def refresh_if_needed(self):
         conn = ro_conn()
         try:
@@ -92,7 +152,7 @@ class KnnCache:
         finally:
             conn.close()
 
-        # Serialize full-matrix rebuilds so concurrent requests don't load
+        # Serialize matrix refreshes so concurrent requests don't load
         # multiple copies of the (N, D) matrix into RAM simultaneously.
         with self.refresh_lock:
             conn = ro_conn()
@@ -101,17 +161,24 @@ class KnnCache:
                 with self.lock:
                     if stamp == self.stamp and self.matrix is not None:
                         return
+                if self._try_incremental_append(conn, stamp):
+                    return
                 rows = conn.execute(
                     "SELECT fileId, vector FROM FileEmbedding WHERE model = ? ORDER BY fileId",
                     (MODEL_ID,),
                 ).fetchall()
                 ids = [r[0] for r in rows]
-                mat = (
-                    np.stack([np.frombuffer(r[1], dtype="<f4") for r in rows])
-                    if rows
-                    else np.zeros((0, 0), dtype=np.float32)
-                )
+                if rows:
+                    dim = len(rows[0][1]) // 4
+                    buf = np.empty((len(rows) + 1024, dim), dtype=np.float32)
+                    for i, r in enumerate(rows):
+                        buf[i] = np.frombuffer(r[1], dtype="<f4")
+                    mat = buf[: len(rows)]
+                else:
+                    buf = None
+                    mat = np.zeros((0, 0), dtype=np.float32)
                 with self.lock:
+                    self._buf = buf
                     self.matrix = mat
                     self.ids = ids
                     self.index = {fid: i for i, fid in enumerate(ids)}
@@ -150,8 +217,10 @@ def parent_of(name):
 
 
 class MembershipSnapshot:
-    def __init__(self, rows):
+    def __init__(self, rows, direct_rows, hidden_rows):
         self.rows = rows
+        self.direct_rows = direct_rows
+        self.hidden_rows = hidden_rows
 
     def of(self, name):
         return self.rows.get(name, np.zeros(0, dtype=np.int64))
@@ -164,36 +233,59 @@ class MembershipSnapshot:
         prefix = parent + "/"
         return [k for k in self.rows if k.startswith(prefix) and "/" not in k[len(prefix):] and k != name]
 
+    def disjoint_tagged(self, name, exclude_rows):
+        """Visible files carrying any tag outside `name`'s ancestry and descendants."""
+        return tagmath.disjoint_tagged_rows(self.direct_rows, name, exclude_rows)
+
 
 class Membership:
-    """Tag name (any tree node) → matrix rows tagged with it or a descendant.
-    Rebuilt when FileTag, Tag names, or the kNN matrix change."""
+    """Tag name (any tree node) → visible matrix rows tagged with it or a descendant.
+    Excludes hidden duplicates (FileMeta.duplicateOf IS NOT NULL). Rebuilt when
+    FileTag, Tag names, hidden duplicates, or the kNN matrix change."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.stamp = None
-        self.rows = {}  # name -> np.int64 array (sorted, unique)
+        self.rows = {}         # name -> np.int64 array (sorted, unique, incl. descendants)
+        self.direct_rows = {}  # exact tag name -> np.int64 array (sorted, unique)
+        self.hidden_rows = np.zeros(0, dtype=np.int64)
+
+    def _hidden_duplicate_ids(self, conn):
+        try:
+            return tuple(
+                r[0] for r in conn.execute("SELECT fileId FROM FileMeta WHERE duplicateOf IS NOT NULL ORDER BY fileId")
+            )
+        except sqlite3.OperationalError:
+            return ()
 
     def snapshot(self, index, matrix_stamp):
         with self.lock:
             conn = ro_conn()
             try:
                 ft = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM FileTag").fetchone()
-                # Include Tag table names so in-place tag renames invalidate membership.
+                # Include Tag table names and hidden duplicates so renames / dupe changes invalidate membership.
                 tags = tuple(conn.execute("SELECT id, name FROM Tag ORDER BY id").fetchall())
-                stamp = (ft, tags, matrix_stamp)
+                hidden_ids = self._hidden_duplicate_ids(conn)
+                stamp = (ft, tags, hidden_ids, matrix_stamp)
                 if stamp == self.stamp:
-                    return MembershipSnapshot(self.rows)
+                    return MembershipSnapshot(self.rows, self.direct_rows, self.hidden_rows)
+                hidden_set = set(hidden_ids)
                 acc = {}
+                direct_acc = {}
                 for name, fid in conn.execute("SELECT t.name, ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId"):
+                    if fid in hidden_set:
+                        continue
                     r = index.get(fid)
                     if r is None:
                         continue
+                    direct_acc.setdefault(name, []).append(r)
                     for a in ancestors(name):
                         acc.setdefault(a, []).append(r)
                 self.rows = {k: np.unique(np.array(v, dtype=np.int64)) for k, v in acc.items()}
+                self.direct_rows = {k: np.unique(np.array(v, dtype=np.int64)) for k, v in direct_acc.items()}
+                self.hidden_rows = np.array(sorted({index[f] for f in hidden_ids if f in index}), dtype=np.int64)
                 self.stamp = stamp
-                return MembershipSnapshot(self.rows)
+                return MembershipSnapshot(self.rows, self.direct_rows, self.hidden_rows)
             finally:
                 conn.close()
 
@@ -328,13 +420,16 @@ class TrainReq(BaseModel):
     denyIds: list[str] = []
     minPositives: int = 10
     maxPositives: int = 2000
-    randomNegatives: int = 3000
-    denyWeight: float = 3.0
-    l2: float = 3e-2
+    taggedNegatives: int = 3000      # files carrying other disjoint tags (no untagged backlog)
+    minTaggedNegatives: int = 50     # fall back to untagged pool only below this count
+    fallbackNegatives: int = 500
+    denyWeightPer: float = 0.025     # dedicated negative-loss share per manual denial
+    denyWeightCap: float = 0.20      # cap on total manual-denial negative-loss share
+    l2: float = 1.5e-2
     prior: list[float] | None = None  # the tag vector to anchor to
     priorScale: float = 20.0
-    siblingNegatives: int = 0  # hard negatives: files under sibling tags (0 = off)
-    siblingWeight: float = 1.5
+    siblingNegatives: int = 1000     # hard negatives: files under sibling tags (0 = off)
+    siblingShare: float = 0.45       # share of non-denial negative loss given to siblings
 
 
 def train_logreg(x, y, sw, l2, w0):
@@ -364,41 +459,62 @@ def train_logreg(x, y, sw, l2, w0):
 @app.post("/train")
 def train(req: TrainReq):
     """Anchored per-tag classifier (see CLASSIFIER in src/server/services/ml.ts).
-    Positives = files tagged with the tag or a descendant (sampled to maxPositives);
-    negatives = manual denials (weighted denyWeight) + files under sibling tags
-    (weighted siblingWeight; the look-alike signal for characters/franchises) +
-    a random sample of the rest. Classes are balanced to equal total weight.
-    Sampling is seeded by the tag name so retraining unchanged data is stable.
-    weights=None: too few positives."""
+    Positives = visible files tagged with the tag or a descendant (sampled to maxPositives);
+    negatives = manual denials (dedicated weight budget) + files under sibling tags +
+    files carrying other disjoint tags (avoiding untagged files, which may be unlabeled
+    positives; falls back to untagged only in tiny libraries). Classes are balanced to
+    equal total weight. Sampling is seeded by the tag name so retraining unchanged data
+    is stable. weights=None: too few positives."""
     mat, index, mem = current_training_snapshot()
     n = 0 if mat is None else len(mat)
     pos_all = mem.of(req.tag)
     if len(pos_all) < req.minPositives or n == 0:
         return {"weights": None, "bias": None, "positives": int(len(pos_all)), "negatives": 0}
     rng = np.random.default_rng(tagmath.seed_for(req.tag))
-    pos = rng.choice(pos_all, req.maxPositives, replace=False) if len(pos_all) > req.maxPositives else pos_all
-    deny = np.setdiff1d(
-        np.array(sorted({index[f] for f in req.denyIds if f in index}), dtype=np.int64), pos_all
-    )
+    pos = tagmath.sample_rows(pos_all, req.maxPositives, rng)
+    deny_raw = np.array(sorted({index[f] for f in req.denyIds if f in index}), dtype=np.int64)
+    deny = np.setdiff1d(np.setdiff1d(deny_raw, pos_all), mem.hidden_rows)
+
     sib = np.zeros(0, dtype=np.int64)
     if req.siblingNegatives > 0:
         names = mem.sibling_names(req.tag)
         if names:
             rows = np.unique(np.concatenate([mem.of(k) for k in names]))
             sib = tagmath.sibling_negatives(np.setdiff1d(rows, deny), pos_all, req.siblingNegatives, rng)
-    blocked = np.zeros(n, dtype=bool)
-    blocked[pos_all] = True
-    blocked[deny] = True
-    blocked[sib] = True
-    pool = np.flatnonzero(~blocked)
-    rand = rng.choice(pool, req.randomNegatives, replace=False) if len(pool) > req.randomNegatives else pool
-    if len(deny) + len(sib) + len(rand) == 0:
+
+    exclude = np.unique(np.concatenate([pos_all, deny, sib]))
+    tagged_pool = mem.disjoint_tagged(req.tag, exclude)
+    tagged = tagmath.sample_rows(tagged_pool, req.taggedNegatives, rng)
+
+    # Only draw from untagged files if this library has almost no other tagged files yet.
+    fallback = np.zeros(0, dtype=np.int64)
+    if len(deny) + len(sib) + len(tagged) < req.minTaggedNegatives and req.fallbackNegatives > 0:
+        blocked = np.zeros(n, dtype=bool)
+        blocked[pos_all] = True
+        blocked[deny] = True
+        blocked[sib] = True
+        blocked[tagged] = True
+        blocked[mem.hidden_rows] = True
+        pool = np.flatnonzero(~blocked)
+        need = max(0, req.fallbackNegatives - (len(sib) + len(tagged)))
+        fallback = tagmath.sample_rows(pool, need, rng)
+
+    n_neg = len(deny) + len(sib) + len(tagged) + len(fallback)
+    if n_neg == 0:
         return {"weights": None, "bias": None, "positives": int(len(pos_all)), "negatives": 0}
 
-    rows = np.concatenate([pos, deny, sib, rand])
-    y = np.concatenate([np.ones(len(pos)), np.zeros(len(deny) + len(sib) + len(rand))]).astype(np.float32)
-    neg_w = np.concatenate([np.full(len(deny), req.denyWeight), np.full(len(sib), req.siblingWeight), np.ones(len(rand))])
-    sw = np.concatenate([np.full(len(pos), 0.5 / len(pos)), 0.5 * neg_w / neg_w.sum()]).astype(np.float32)
+    rows = np.concatenate([pos, deny, sib, tagged, fallback])
+    y = np.concatenate([np.ones(len(pos)), np.zeros(n_neg)]).astype(np.float32)
+    sw = tagmath.training_sample_weights(
+        len(pos),
+        len(deny),
+        len(sib),
+        len(tagged),
+        len(fallback),
+        deny_weight_per=req.denyWeightPer,
+        deny_weight_cap=req.denyWeightCap,
+        sibling_share=req.siblingShare,
+    )
     w0 = (
         req.priorScale * np.asarray(req.prior, dtype=np.float32)
         if req.prior is not None
@@ -409,7 +525,7 @@ def train(req: TrainReq):
         "weights": w.tolist(),
         "bias": b,
         "positives": int(len(pos_all)),
-        "negatives": int(len(deny) + len(sib) + len(rand)),
+        "negatives": int(n_neg),
     }
 
 

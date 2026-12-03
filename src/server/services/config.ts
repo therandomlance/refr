@@ -75,7 +75,7 @@ const configObject = z.object({
       port: z.number().int().default(3777),
       model: z.string().default("ViT-B-16-SigLIP2"),
       pretrained: z.string().default("webli"),
-      tagSuggestionTextWeight: z.number().min(0).max(1).default(0.5),
+      tagSuggestionTextWeight: z.number().min(0).max(1).default(0.25),
       /** "auto": per-tag classifiers (TagClassifier) for tags with enough images,
        *  tag vector otherwise; "vector": tag vector only. */
       tagModel: z.enum(["auto", "vector"]).default("auto"),

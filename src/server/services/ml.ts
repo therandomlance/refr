@@ -824,23 +824,26 @@ async function computeTagVectorByName(tagName: string): Promise<Float32Array | n
 // ---------------------------------------------------------------- per-tag classifiers
 
 /** ml.tagModel = "auto": a logistic regression per tag, trained in the sidecar on
- *  tagged files (positives) vs ✕ denials + files under sibling tags (hard
- *  negatives for look-alike characters/franchises) + random others (negatives),
+ *  tagged files (positives) vs ✕ denials (dedicated weight budget) + files under
+ *  sibling tags + other disjoint tagged files (avoiding untagged files, which
+ *  may be unlabeled positives; falls back to untagged only in tiny libraries),
  *  anchored to priorScale·tagVector by an L2 pull of strength l2 — it learns
- *  corrections to the tag vector rather than starting from zero (unanchored
- *  lost to the plain vector on held-out tags; anchored won slightly, mostly on
- *  broad tags). Rows live in TagClassifier only — TagVector is untouched, so
- *  turning the setting off is instant. Bump `version` when changing the rules:
- *  old rows stay in the table but are ignored. */
+ *  corrections to the tag vector rather than starting from zero. Rows live in
+ *  TagClassifier only — TagVector is untouched, so turning the setting off is
+ *  instant. Bump `version` when changing the rules: old rows stay in the table
+ *  but are ignored. */
 const CLASSIFIER = {
-  version: "anchored-v2",
+  version: "anchored-v3",
   minPositives: 10, // fewer → no classifier, the tag keeps its centroid vector
   maxPositives: 2000,
-  randomNegatives: 3000,
-  denyWeight: 3,
+  taggedNegatives: 3000, // files carrying other disjoint tags (excludes untagged backlog)
+  minTaggedNegatives: 50, // below this (e.g. brand-new library), top up from untagged pool
+  fallbackNegatives: 500,
+  denyWeightPer: 0.025, // dedicated negative-loss budget per ✕ denial, capped at denyWeightCap
+  denyWeightCap: 0.20,
   siblingNegatives: 1000, // files under other children of the tag's parent
-  siblingWeight: 1.5, // between random negatives (1) and ✕ denials (3)
-  l2: 3e-2,
+  siblingShare: 0.45, // share of non-denial negative loss given to siblings vs other tagged
+  l2: 1.5e-2,
   priorScale: 20,
 } as const;
 
@@ -863,13 +866,17 @@ async function trainClassifier(
 ): Promise<{ c: Classifier; write: () => Promise<void> }> {
   const prior = await tagVector(tag.id);
   if (!prior) throw new SidecarError("Tag vector unavailable.");
-  const { minPositives, maxPositives, randomNegatives, denyWeight, siblingNegatives, siblingWeight, l2, priorScale } = CLASSIFIER;
+  const {
+    minPositives, maxPositives, taggedNegatives, minTaggedNegatives, fallbackNegatives,
+    denyWeightPer, denyWeightCap, siblingNegatives, siblingShare, l2, priorScale,
+  } = CLASSIFIER;
   const denyIds = [...(await getExclusions(tag.name))];
   const r = await post<{ weights: number[] | null; bias: number | null; positives: number; negatives: number }>(
     "/train",
     {
-      tag: tag.name, denyIds, prior: Array.from(prior), minPositives, maxPositives, randomNegatives, denyWeight,
-      siblingNegatives, siblingWeight, l2, priorScale,
+      tag: tag.name, denyIds, prior: Array.from(prior), minPositives, maxPositives,
+      taggedNegatives, minTaggedNegatives, fallbackNegatives,
+      denyWeightPer, denyWeightCap, siblingNegatives, siblingShare, l2, priorScale,
     },
   );
   const c = r.weights && r.bias !== null ? { weights: Float32Array.from(r.weights), bias: r.bias } : null;

@@ -237,13 +237,13 @@ describe("ml (stub sidecar)", () => {
       return mixed.map((x) => x / n);
     };
     try {
-      expect(dot((await ml.tagVector(tag!.id))!, expected(0.5))).toBeCloseTo(1, 4);
+      expect(dot((await ml.tagVector(tag!.id))!, expected(0.25))).toBeCloseTo(1, 4);
       // changing the text weight makes the cached row stale
       config.patch({ ml: { tagSuggestionTextWeight: 0 } });
       expect(dot((await ml.tagVector(tag!.id))!, image)).toBeCloseTo(1, 4);
       expect((await db.tagVector.findUnique({ where: { tagId: tag!.id } }))!.model).toBe(`${mlModel()}|norm:w=0`);
     } finally {
-      config.patch({ ml: { tagSuggestionTextWeight: 0.5 } });
+      config.patch({ ml: { tagSuggestionTextWeight: 0.25 } });
     }
   });
 
@@ -260,7 +260,7 @@ describe("ml (stub sidecar)", () => {
       const v = await ml.tagVectorByName("weighted");
       expect(dot(v!, vec(42))).toBeCloseTo(1, 4); // classifier direction, not the centroid
       const row = await db.tagClassifier.findFirst({ where: { tagId: tag!.id } });
-      expect(row?.variant).toBe("anchored-v2|w=0.5");
+      expect(row?.variant).toBe("anchored-v3|w=0.25");
       expect(row?.positives).toBe(12);
       expect(Buffer.from((await db.tagVector.findUnique({ where: { tagId: tag!.id } }))!.vector).equals(centroid)).toBe(true);
 
@@ -358,7 +358,7 @@ describe("ml (stub sidecar)", () => {
     await db.tag.createMany({ data: names.map((name) => ({ name })) });
     try {
       await ml.enqueueTagVectors();
-      expect(await db.tagVector.count({ where: { model: `${mlModel()}|norm:w=0.5`, tag: { name: { in: names } } } })).toBe(501);
+      expect(await db.tagVector.count({ where: { model: `${mlModel()}|norm:w=0.25`, tag: { name: { in: names } } } })).toBe(501);
     } finally { await db.tag.deleteMany({ where: { name: { in: names } } }); }
   });
 
