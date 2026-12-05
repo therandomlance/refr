@@ -14,6 +14,7 @@ import { KEYWORD_HINTS, KEYWORD_NAMES } from "refr/lib/keywords";
 import { useSuggestionActions } from "refr/app/_components/tag-actions";
 import { Icon } from "refr/app/_components/icon";
 import type { SavedNode } from "refr/lib/saved-searches";
+import { thumbUrl } from "refr/lib/thumbs";
 
 export default function SearchPage() {
   const router = useRouter();
@@ -180,7 +181,7 @@ export default function SearchPage() {
               {t.kind === "similar" ? (
                 <>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={`/api/thumb/${t.tag}`} className="h-5 w-5 rounded object-cover" alt="" />
+                  <img src={thumbUrl(t.tag)} className="h-5 w-5 rounded object-cover" alt="" />
                   <span className="mod">↭</span>
                   Similar
                 </>

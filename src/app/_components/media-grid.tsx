@@ -21,6 +21,7 @@ import { FILE_SHORTCUTS, isTypingTarget, overlayOpen } from "refr/lib/keyboard";
 import { tileTagBadges } from "refr/lib/tagging";
 import type { GridMenuActions } from "./file-menu";
 import { moveQueueItemTo } from "refr/lib/queue-order";
+import { thumbUrl } from "refr/lib/thumbs";
 
 export type GridSource =
   | { kind: "files"; pathPrefix?: string; tag?: string }
@@ -1175,7 +1176,7 @@ function ThumbImg({ id }: { id: string }) {
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
-      src={`/api/thumb/${id}${retry > 0 ? `?r=${retry}` : ""}`}
+      src={thumbUrl(id, retry)}
       alt=""
       loading="lazy"
       draggable={false}

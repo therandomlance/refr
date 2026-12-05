@@ -517,6 +517,10 @@ function MaintenanceControls() {
   const [externalConfirm, setExternalConfirm] = useState(false);
   const purgeThumbs = api.files.purgeOrphanThumbs.useMutation();
   const [thumbsConfirm, setThumbsConfirm] = useState(false);
+  const rebuildThumbs = api.files.rebuildThumbs.useMutation({
+    onSuccess: () => void utils.settings.thumbStatus.invalidate(),
+  });
+  const [rebuildConfirm, setRebuildConfirm] = useState(false);
   return (
     <div className="maintenance-panel">
       <div>
@@ -539,6 +543,12 @@ function MaintenanceControls() {
         <button className="btn" onClick={() => setThumbsConfirm(true)}>Clear orphaned thumbnails</button>
         <span className="text-xs text-fg-subtle">
           {purgeThumbs.data !== undefined ? `Removed ${purgeThumbs.data} cached thumbnails` : "Deletes cached thumbnails with no matching image"}
+        </span>
+      </div>
+      <div>
+        <button className="btn" onClick={() => setRebuildConfirm(true)} disabled={rebuildThumbs.isPending}>Rebuild thumbnails</button>
+        <span className="text-xs text-fg-subtle">
+          {rebuildThumbs.isSuccess ? "Rebuilding thumbnails in the background" : "Re-reads photo orientation/dimensions and regenerates all thumbnails"}
         </span>
       </div>
       {purgeConfirm && (
@@ -569,6 +579,15 @@ function MaintenanceControls() {
           danger
           onConfirm={() => purgeThumbs.mutate()}
           onClose={() => setThumbsConfirm(false)}
+        />
+      )}
+      {rebuildConfirm && (
+        <ConfirmDialog
+          title="Rebuild thumbnails"
+          body="Regenerate every cached thumbnail and re-check image dimensions from your library files? Runs in the background and may take a while for large libraries."
+          confirmLabel="Rebuild"
+          onConfirm={() => rebuildThumbs.mutate()}
+          onClose={() => setRebuildConfirm(false)}
         />
       )}
     </div>

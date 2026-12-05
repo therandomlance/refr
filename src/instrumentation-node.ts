@@ -103,7 +103,7 @@ export async function registerNode() {
 
   // thumbnail catch-up for any files missing thumbs. Migrate the flat layout
   // first so hasThumb() sees existing files instead of re-encoding everything.
-  const { catchUpMissingThumbs, migrateThumbLayout, registerOnThumbDrain } = await import("./server/services/thumbs");
+  const { catchUpMissingThumbs, migrateThumbLayout, registerOnThumbDrain, repairRotatedThumbs } = await import("./server/services/thumbs");
   const { bootMl, enqueueEmbeddings } = await import("./server/services/ml");
   const { catchUpDhash } = await import("./server/services/duplicates");
   registerOnThumbDrain("embeddings", () => {
@@ -115,6 +115,7 @@ export async function registerNode() {
   const moved = await migrateThumbLayout();
   if (moved > 0) console.log(`[thumbs] migrated ${moved} thumbnails into sharded subdirs`);
   void catchUpMissingThumbs().catch((e) => console.error("[thumbs] catch-up failed:", e));
+  void repairRotatedThumbs().catch((e) => console.error("[thumbs] orientation repair failed:", e));
 
   const { startScheduler } = await import("./server/services/scheduler");
   startScheduler();

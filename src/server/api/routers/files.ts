@@ -8,7 +8,7 @@ import { executeList, listByOrderedIds, mainTimelineWhere, sourceWhere, timeline
 import { withVisible } from "refr/server/services/search";
 import { setFavorite, setMeta } from "refr/server/services/fileMeta";
 import { countExternal, countOrphans, purgeExternal, purgeOrphans } from "refr/server/services/scanner";
-import { purgeOrphanThumbs } from "refr/server/services/thumbs";
+import { purgeOrphanThumbs, rebuildAllThumbs, thumbStatus } from "refr/server/services/thumbs";
 import * as config from "refr/server/services/config";
 import { pathComplete } from "refr/server/services/pathComplete";
 import { db } from "refr/server/db";
@@ -143,6 +143,10 @@ export const filesRouter = createTRPCRouter({
   purgeExternal: protectedProcedure.mutation(() => purgeExternal()),
   countExternal: protectedProcedure.query(() => countExternal()),
   purgeOrphanThumbs: protectedProcedure.mutation(() => purgeOrphanThumbs()),
+  rebuildThumbs: protectedProcedure.mutation(() => {
+    void rebuildAllThumbs().catch((e) => console.error("[thumbs] rebuild failed:", e));
+    return thumbStatus();
+  }),
 
   pathComplete: protectedProcedure
     .input(z.object({ typed: z.string() }))

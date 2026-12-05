@@ -14,6 +14,7 @@ import { publishViewerList } from "refr/app/_components/viewer-store";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
 import { staticSuggestionOptions, useSuggestionActions } from "refr/app/_components/tag-actions";
 import { SIZE_SCALE } from "refr/lib/grid-rows";
+import { thumbUrl } from "refr/lib/thumbs";
 
 export default function BrowsePage() {
   const router = useRouter();
@@ -412,7 +413,7 @@ function SuggestionStrip({
               <div key={s.fileId} className="tile" style={{ width: thumbSize, height: thumbSize }}>
                  <button type="button" className="tile-open" aria-label="Open suggested image" onClick={() => onOpen(s.fileId)}>
                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                   <img src={`/api/thumb/${s.fileId}`} alt="" loading="lazy" decoding="async" />
+                   <img src={thumbUrl(s.fileId)} alt="" loading="lazy" decoding="async" />
                  </button>
                 <button
                   className="check review"

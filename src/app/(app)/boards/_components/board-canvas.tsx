@@ -13,6 +13,7 @@ import { GridOverlay, StudyFilterDefs } from "refr/app/_components/study-image";
 import { studyFilter, GRID_MODES, VALUE_STEPS } from "refr/app/_components/study-tools";
 import { isTypingTarget, matchViewerShortcut, overlayOpen } from "refr/lib/keyboard";
 import { zoomAt, type ZoomState } from "refr/lib/zoom";
+import { thumbUrl } from "refr/lib/thumbs";
 import {
   BOARD_ITEM_WIDTH,
   BOARD_ZOOM,
@@ -828,7 +829,7 @@ export function ImageTile({ item, height, selected, handles, full }: {
       <div className="board-img" style={item.flipX ? { transform: "scaleX(-1)" } : undefined}>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={full ? `/api/file/${item.fileId}` : `/api/thumb/${item.fileId}`}
+          src={full ? `/api/file/${item.fileId}` : thumbUrl(item.fileId)}
           alt=""
           draggable={false}
           style={{ filter: studyFilter({ flip: item.flipX, ...s }) }}

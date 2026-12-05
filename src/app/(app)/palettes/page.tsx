@@ -9,6 +9,7 @@ import { ContextMenu } from "refr/app/_components/context-menu";
 import { MAX_PALETTE_COLORS, contrast, exportPng, normalizeHex, reorderColor } from "refr/lib/palette-colors";
 import { copyText } from "refr/lib/clipboard";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
+import { thumbUrl } from "refr/lib/thumbs";
 
 type Editing = {
   name: string;
@@ -422,7 +423,7 @@ function PaletteEditor({
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       setCanvasReady(true);
     };
-    img.src = `/api/thumb/${e.sourceFileId}`;
+    img.src = thumbUrl(e.sourceFileId);
     return () => { live = false; };
   }, [picking, e.sourceFileId]);
 
@@ -600,7 +601,7 @@ function PaletteEditor({
         {e.sourceFileId && (
           <div className="relative h-full flex-none" style={{ maxWidth: "60%" }}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={`/api/thumb/${e.sourceFileId}`} className="h-full w-auto max-w-full rounded object-contain" alt="" />
+            <img src={thumbUrl(e.sourceFileId)} className="h-full w-auto max-w-full rounded object-contain" alt="" />
             {picking !== null && (
               <>
                 <canvas

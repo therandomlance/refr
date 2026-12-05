@@ -17,6 +17,7 @@ import { ZOOM_RESET, type ZoomState } from "refr/lib/zoom";
 import { studyFilter, useStudyTools } from "./study-tools";
 import { StudyFilterDefs, StudyImage } from "./study-image";
 import { Markdown } from "./markdown";
+import { thumbUrl } from "refr/lib/thumbs";
 
 /** gap between adjacent panes in the swipe track, px */
 const PANE_GAP = 16;
@@ -467,7 +468,7 @@ export function Viewer({
               >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={`/api/thumb/${it.id}`}
+                src={thumbUrl(it.id)}
                 className={it.id === currentId ? "cur" : ""}
                 alt=""
               />
@@ -520,7 +521,7 @@ export function Viewer({
                     onClick={() => { jumpTo(it.id, i); setSheetOpen(false); }}
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={`/api/thumb/${it.id}`} alt="" loading="lazy" />
+                    <img src={thumbUrl(it.id)} alt="" loading="lazy" />
                   </button>
                 );
               })}
@@ -626,14 +627,14 @@ function PaneImage({ id, mediaType }: { id: string; mediaType: FileSummary["medi
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
-      src={mediaType === "image" ? `/api/file/${id}` : `/api/thumb/${id}`}
+      src={mediaType === "image" ? `/api/file/${id}` : thumbUrl(id)}
       alt=""
       draggable={false}
       onError={(e) => {
         const img = e.currentTarget;
         if (img.dataset.fallback) return;
         img.dataset.fallback = "1";
-        img.src = `/api/thumb/${id}`;
+        img.src = thumbUrl(id);
       }}
     />
   );

@@ -2,6 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fitContain, zoomAt, zoomTo, ZOOM_RESET, type ZoomState } from "refr/lib/zoom";
 import { studyFilter, type StudyTools } from "./study-tools";
+import { thumbUrl } from "refr/lib/thumbs";
 
 /** SVG filters for the value-step (notan) view: luminance → N discrete levels.
  *  Rendered once by the viewer; referenced from CSS as url(#refr-value-N). */
@@ -154,7 +155,7 @@ export function StudyImage({
             const img = e.currentTarget;
             if (img.dataset.fallback) return;
             img.dataset.fallback = "1";
-            img.src = `/api/thumb/${id}`;
+            img.src = thumbUrl(id);
           }}
         />
         {fitted && <GridOverlay grid={tools.grid} />}

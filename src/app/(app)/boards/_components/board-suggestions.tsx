@@ -5,6 +5,7 @@ import { api } from "refr/trpc/react";
 import { Icon } from "refr/app/_components/icon";
 import { staticSuggestionOptions } from "refr/app/_components/tag-actions";
 import { usePersistentBoolean, usePersistentNumber } from "refr/lib/persistent-state";
+import { thumbUrl } from "refr/lib/thumbs";
 
 const MIN_W = 160;
 const MAX_W = 600;
@@ -105,7 +106,7 @@ export function BoardSuggestions({
             <div key={s.fileId} className="tile board-suggest-tile">
               <button type="button" className="tile-open" aria-label="Open suggested image" onClick={() => onOpen(items.map((i) => i.fileId), s.fileId)}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={`/api/thumb/${s.fileId}`} alt="" loading="lazy" decoding="async" />
+                <img src={thumbUrl(s.fileId)} alt="" loading="lazy" decoding="async" />
               </button>
               <button className="check review" title="Add to board" aria-label="Add to board" onClick={() => onAdd(s.fileId)}>
                 <Icon name="check" />

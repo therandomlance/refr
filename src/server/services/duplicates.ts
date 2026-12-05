@@ -27,7 +27,9 @@ const MAX_BUCKET = 400;
 /** dHash of an image file: 9×8 grayscale, each bit = left pixel brighter than its right neighbour. */
 export async function dhashOf(file: string): Promise<bigint> {
   const sharp = (await import("sharp")).default;
-  const px = await sharp(file).grayscale().resize(9, 8, { fit: "fill" }).raw().toBuffer();
+  // Pass bytes rather than a path so libvips's path cache never returns a
+  // pre-regeneration thumbnail after an atomic rename.
+  const px = await sharp(await fsp.readFile(file)).grayscale().resize(9, 8, { fit: "fill" }).raw().toBuffer();
   let h = 0n;
   for (let r = 0; r < 8; r++) {
     for (let c = 0; c < 8; c++) {

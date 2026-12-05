@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import Link from "next/link";
 import { api, type RouterOutputs } from "refr/trpc/react";
+import { thumbUrl } from "refr/lib/thumbs";
 
 type Pair = RouterOutputs["duplicates"]["list"]["pairs"][number];
 type PairFile = Pair["a"];
@@ -100,7 +101,7 @@ export function DuplicateReview({ fileId }: { fileId: string | null }) {
                     <div key={f.id} className="flex min-w-0 flex-col gap-2">
                       <a href={`/api/file/${f.id}`} target="_blank" rel="noopener noreferrer" className="block overflow-hidden rounded-md bg-surface-2">
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={`/api/thumb/${f.id}`} alt="" className="mx-auto block max-h-72 w-auto object-contain" loading="lazy" />
+                        <img src={thumbUrl(f.id)} alt="" className="mx-auto block max-h-72 w-auto object-contain" loading="lazy" />
                       </a>
                       <div className="text-xs text-fg-muted">
                         <div className="flex flex-wrap gap-x-3">

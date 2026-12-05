@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { db } from "refr/server/db";
 import { parseExif, type ExifInfo } from "./exif";
 import * as config from "./config";
-import { catchUpMissingThumbs, deleteThumb, registerOnThumbDrain } from "./thumbs";
+import { catchUpMissingThumbs, deleteThumb, registerOnThumbDrain, repairRotatedThumbs } from "./thumbs";
 import { enqueueEmbeddings } from "./ml";
 
 const execFileP = promisify(execFile);
@@ -243,8 +243,8 @@ async function runScan() {
     // recorded. Once per file (FileMeta.exifChecked), keyset-paged, resumable.
     progress.phase = "reading photo metadata";
     for (let after = ""; ;) {
-      const rows = await db.$queryRawUnsafe<{ id: string; path: string | null }[]>(
-        `SELECT f.id, (SELECT MIN(p.path) FROM FilePath p WHERE p.fileId = f.id) AS path
+      const rows = await db.$queryRawUnsafe<{ id: string; width: number | null; height: number | null; path: string | null }[]>(
+        `SELECT f.id, f.width, f.height, (SELECT MIN(p.path) FROM FilePath p WHERE p.fileId = f.id) AS path
          FROM File f LEFT JOIN FileMeta m ON m.fileId = f.id
          WHERE f.mediaType = 'image' AND COALESCE(m.exifChecked, 0) = 0 AND f.id > ?
          ORDER BY f.id LIMIT 200`,
@@ -255,6 +255,9 @@ async function runScan() {
       for (const r of rows) {
         if (!r.path || inUnavailable(r.path)) continue; // missing/unmounted: retry when it returns
         const probed = await probe(r.path, "image");
+        if (probed.width != null && probed.height != null && (r.width !== probed.width || r.height !== probed.height)) {
+          await db.file.update({ where: { id: r.id }, data: { width: probed.width, height: probed.height } });
+        }
         // Only mark exifChecked when sharp successfully read the image; transient
         // read errors return `{}` without `exif` so they will be retried next scan.
         if ("exif" in probed && probed.exif !== undefined) {
@@ -336,6 +339,7 @@ function enqueueMissingThumbs() {
   // for any that were skipped for lack of a thumbnail (without clobbering boot's dHash hook).
   registerOnThumbDrain("embeddings", () => { void enqueueEmbeddings(); });
   void catchUpMissingThumbs().catch((e) => console.error("[thumbs] catch-up failed:", e));
+  void repairRotatedThumbs().catch((e) => console.error("[thumbs] orientation repair failed:", e));
 }
 
 async function deleteFilesAndThumbs(ids: string[]): Promise<number> {

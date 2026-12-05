@@ -10,15 +10,25 @@ import { db } from "refr/server/db";
 
 const execFileP = promisify(execFile);
 
-export type ThumbJob = { fileId: string; mediaType: string; path: string };
+export type ThumbJob = {
+  fileId: string;
+  mediaType: string;
+  path: string;
+  /** Regenerate even when a cached thumbnail already exists (and clear derived hashes/embeddings). */
+  force?: boolean;
+  onDone?: (ok: boolean) => void;
+};
 
 type ThumbWorker = {
   queue: ThumbJob[];
   active: Set<string>;
   workers: number;
   catchup: Promise<void> | null;
+  orientationRepair?: Promise<void> | null;
+  rebuild?: Promise<void> | null;
   producers: number;
   capacityWaiters: (() => void)[];
+  idleWaiters?: (() => void)[];
   total: number;
   processed: number;
   onDrain: (() => void) | null;
@@ -26,16 +36,20 @@ type ThumbWorker = {
 };
 const globalForThumbs = globalThis as typeof globalThis & { refrThumbs?: ThumbWorker };
 const worker = globalForThumbs.refrThumbs ??= {
-  queue: [], active: new Set<string>(), workers: 0, catchup: null, producers: 0,
-  capacityWaiters: [], total: 0, processed: 0, onDrain: null, drainHooks: new Map<string, () => void>(),
+  queue: [], active: new Set<string>(), workers: 0, catchup: null, orientationRepair: null, rebuild: null,
+  producers: 0, capacityWaiters: [], idleWaiters: [], total: 0, processed: 0, onDrain: null,
+  drainHooks: new Map<string, () => void>(),
 };
 const drainHooks: Map<string, () => void> = (worker.drainHooks ??= new Map<string, () => void>());
+const idleWaiters: (() => void)[] = (worker.idleWaiters ??= []);
 const { queue, active, capacityWaiters } = worker;
 const CONCURRENCY = 2;
+const PROBE_CONCURRENCY = 8;
 const MAX_PENDING = 256;
 const PAGE_SIZE = 100;
 const FFPROBE_TIMEOUT_MS = 30_000;
 const FFMPEG_TIMEOUT_MS = 60_000;
+export const ORIENTATION_FIX_META_KEY = "thumbs:orientationFix";
 export function setOnThumbDrain(cb: (() => void) | null) {
   worker.onDrain = cb;
 }
@@ -86,12 +100,171 @@ export function catchUpMissingThumbs(): Promise<void> {
 
 function notifyDrain() {
   if (!queue.length && !worker.workers) {
+    for (const resolve of idleWaiters.splice(0)) resolve();
     if (worker.producers === 0) {
       worker.onDrain?.();
       for (const hook of drainHooks.values()) hook();
     }
     for (const resolve of capacityWaiters.splice(0)) resolve();
   }
+}
+
+async function waitForQueueIdle(): Promise<void> {
+  while (queue.length > 0 || worker.workers > 0) {
+    await new Promise<void>((resolve) => idleWaiters.push(resolve));
+  }
+}
+
+async function waitForCapacity(): Promise<void> {
+  while (queue.length + worker.workers >= MAX_PENDING) {
+    await new Promise<void>((resolve) => capacityWaiters.push(resolve));
+  }
+}
+
+async function firstAccessiblePath(filePaths: { path: string }[]): Promise<string | null> {
+  for (const fp of filePaths) {
+    if (await fsp.access(fp.path).then(() => true, () => false)) return fp.path;
+  }
+  return null;
+}
+
+/**
+ * One-time, keyset-paged repair for images indexed before `.autoOrient()` was
+ * added to thumbnail generation and probing:
+ * - Reads only image headers (`sharp().metadata()`, fast even on huge libraries).
+ * - Fixes swapped `File.width` / `File.height` in SQLite.
+ * - Regenerates thumbnails (and clears stale dHashes/embeddings) for images with
+ *   EXIF orientation > 1.
+ * Records completion in `Meta` only after all queued regenerations finish cleanly
+ * and no non-orphan files were unreachable (e.g. unmounted NAS).
+ */
+export function repairRotatedThumbs(): Promise<void> {
+  if (worker.orientationRepair) return worker.orientationRepair;
+  worker.orientationRepair = (async () => {
+    const done = await db.meta.findUnique({ where: { key: ORIENTATION_FIX_META_KEY } });
+    if (done?.value === "1") return;
+    worker.producers++;
+    let hadUnavailable = false;
+    let hadFailure = false;
+    let repaired = 0;
+    try {
+      const sharp = (await import("sharp")).default;
+      let cursor: string | undefined;
+      for (;;) {
+        const files = await db.file.findMany({
+          where: { mediaType: "image", ...(cursor ? { id: { gt: cursor } } : {}) },
+          orderBy: { id: "asc" },
+          take: PAGE_SIZE,
+          select: { id: true, width: true, height: true, paths: { select: { path: true } } },
+        });
+        if (files.length === 0) break;
+        cursor = files[files.length - 1]!.id;
+
+        for (let i = 0; i < files.length; i += PROBE_CONCURRENCY) {
+          const chunk = files.slice(i, i + PROBE_CONCURRENCY);
+          const results = await Promise.all(chunk.map(async (f) => {
+            if (f.paths.length === 0) return null; // orphan — don't block completion
+            const readable = await firstAccessiblePath(f.paths);
+            if (!readable) {
+              hadUnavailable = true;
+              return null;
+            }
+            try {
+              const meta = await sharp(readable).metadata();
+              return { f, readable, meta };
+            } catch {
+              // readable but corrupt/unsupported image — skip without blocking completion
+              return null;
+            }
+          }));
+
+          for (const r of results) {
+            if (!r) continue;
+            const { f, readable, meta } = r;
+            const ow = meta.autoOrient?.width;
+            const oh = meta.autoOrient?.height;
+            if (ow != null && oh != null && (f.width !== ow || f.height !== oh)) {
+              await db.file.update({ where: { id: f.id }, data: { width: ow, height: oh } });
+            }
+            if (meta.orientation != null && meta.orientation > 1) {
+              await waitForCapacity();
+              repaired++;
+              enqueueThumbs([{
+                fileId: f.id,
+                mediaType: "image",
+                path: readable,
+                force: true,
+                onDone: (ok) => { if (!ok) hadFailure = true; },
+              }]);
+            }
+          }
+        }
+        if (files.length < PAGE_SIZE) break;
+      }
+
+      if (repaired > 0) await waitForQueueIdle();
+      if (!hadUnavailable && !hadFailure) {
+        await db.meta.upsert({
+          where: { key: ORIENTATION_FIX_META_KEY },
+          create: { key: ORIENTATION_FIX_META_KEY, value: "1" },
+          update: { value: "1" },
+        });
+      }
+      if (repaired > 0) {
+        console.log(`[thumbs] repaired ${repaired} rotated thumbnail${repaired === 1 ? "" : "s"}`);
+      }
+    } finally {
+      worker.producers--;
+      notifyDrain();
+    }
+  })().finally(() => {
+    worker.orientationRepair = null;
+  });
+  return worker.orientationRepair;
+}
+
+/** Manual full rebuild: re-probes image dimensions and regenerates every thumbnail. */
+export function rebuildAllThumbs(): Promise<void> {
+  if (worker.rebuild) return worker.rebuild;
+  worker.producers++;
+  worker.rebuild = (async () => {
+    const sharp = (await import("sharp")).default;
+    let cursor: string | undefined;
+    for (;;) {
+      const files = await db.file.findMany({
+        ...(cursor ? { where: { id: { gt: cursor } } } : {}),
+        orderBy: { id: "asc" },
+        take: PAGE_SIZE,
+        select: { id: true, mediaType: true, width: true, height: true, paths: { select: { path: true } } },
+      });
+      if (files.length === 0) break;
+      cursor = files[files.length - 1]!.id;
+      for (const f of files) {
+        const readable = await firstAccessiblePath(f.paths);
+        if (!readable) continue;
+        if (f.mediaType === "image") {
+          try {
+            const meta = await sharp(readable).metadata();
+            const ow = meta.autoOrient?.width;
+            const oh = meta.autoOrient?.height;
+            if (ow != null && oh != null && (f.width !== ow || f.height !== oh)) {
+              await db.file.update({ where: { id: f.id }, data: { width: ow, height: oh } });
+            }
+          } catch {
+            // unreadable/corrupt image — still attempt thumb or let makeThumb skip
+          }
+        }
+        await waitForCapacity();
+        enqueueThumbs([{ fileId: f.id, mediaType: f.mediaType, path: readable, force: true }]);
+      }
+      if (files.length < PAGE_SIZE) break;
+    }
+  })().finally(() => {
+    worker.rebuild = null;
+    worker.producers--;
+    notifyDrain();
+  });
+  return worker.rebuild;
 }
 
 /** 2-hex shard: keeps any one directory to a manageable size. */
@@ -130,7 +303,21 @@ export async function migrateThumbLayout(): Promise<number> {
 export function enqueueThumbs(jobs: ThumbJob[]) {
   let added = 0;
   for (const j of jobs) {
-    if (active.has(j.fileId)) continue;
+    if (active.has(j.fileId)) {
+      // If a forced regeneration arrives while a non-forced job is still waiting in the queue,
+      // upgrade the queued job so it overwrites instead of skipping.
+      if (j.force) {
+        const queued = queue.find((q) => q.fileId === j.fileId);
+        if (queued) {
+          queued.force = true;
+          if (j.onDone) {
+            const prev = queued.onDone;
+            queued.onDone = (ok) => { prev?.(ok); j.onDone!(ok); };
+          }
+        }
+      }
+      continue;
+    }
     active.add(j.fileId);
     queue.push(j);
     added++;
@@ -144,7 +331,8 @@ function pump() {
     const job = queue.shift()!;
     worker.workers++;
     void makeThumb(job)
-      .catch(() => undefined)
+      .then((ok) => { job.onDone?.(ok); })
+      .catch(() => { job.onDone?.(false); })
       .finally(() => {
         worker.workers--;
         active.delete(job.fileId);
@@ -188,15 +376,15 @@ export async function purgeOrphanThumbs(): Promise<number> {
   return n;
 }
 
-async function makeThumb(job: ThumbJob) {
-  if (hasThumb(job.fileId)) return;
+async function makeThumb(job: ThumbJob): Promise<boolean> {
+  if (!job.force && hasThumb(job.fileId)) return true;
   const sharp = (await import("sharp")).default;
   let input = job.path;
   let tmp: string | null = null;
   try {
     if (job.mediaType === "video") {
       tmp = path.join(os.tmpdir(), `refr-thumb-${job.fileId}.png`);
-      if (!(await extractFrame(job.path, tmp))) return;
+      if (!(await extractFrame(job.path, tmp))) return false;
       input = tmp;
     }
     await fsp.mkdir(shardDir(job.fileId), { recursive: true });
@@ -206,8 +394,16 @@ async function makeThumb(job: ThumbJob) {
       .webp({ quality: 80 })
       .toFile(thumbPath(job.fileId) + ".tmp");
     await fsp.rename(thumbPath(job.fileId) + ".tmp", thumbPath(job.fileId));
+    if (job.force) {
+      // Derived dHash and embeddings were built from the old thumbnail; clear them
+      // so the drain hooks recompute them from the regenerated file.
+      await db.fileMeta.updateMany({ where: { fileId: job.fileId }, data: { dhash: null } }).catch(() => undefined);
+      await db.fileEmbedding.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
+    }
+    return true;
   } catch {
     await fsp.rm(thumbPath(job.fileId) + ".tmp", { force: true }).catch(() => undefined);
+    return false;
   } finally {
     if (tmp) await fsp.rm(tmp, { force: true }).catch(() => undefined);
   }
