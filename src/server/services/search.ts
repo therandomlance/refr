@@ -10,7 +10,7 @@ import { resolveAliasedPath } from "refr/lib/timeline";
  */
 
 export const tokenSchema = z.object({
-  kind: z.enum(["tag", "text", "similar"]).default("tag"),
+  kind: z.enum(["tag", "text", "similar", "cluster"]).default("tag"),
   tag: z.string(),
   negate: z.boolean().default(false),
   exact: z.boolean().default(false),
@@ -31,10 +31,10 @@ export function makeToken(partial: Partial<Token> & { tag: string }): Token {
 // ---------------------------------------------------------------- grammar
 
 /** Display/pretty string form. Chips are the source of truth; ?q= carries JSON.
- *  Similar chips (fileId-based) are omitted — they aren't text-expressible. */
+ *  Similar and visual-group chips (ID-based) are omitted — they aren't text-expressible. */
 export function serializeQuery(tokens: Token[]): string {
   return tokens
-    .filter((t) => t.kind !== "similar")
+    .filter((t) => t.kind !== "similar" && t.kind !== "cluster")
     .map((t) => {
       if (t.kind === "text") return `"${t.tag}"`;
       let s = "";
@@ -288,7 +288,27 @@ function valueKeywordClause(t: Token): Sql | null {
 
 export const KEYWORDS: Record<string, () => Sql> = KEYWORD_SQL;
 
-function tokenClause(t: Token): Sql {
+function tokenClause(t: Token, model?: string): Sql {
+  if (t.kind === "cluster") {
+    if (t.tag === "unclustered" || t.tag === "-1") {
+      const embedFilter = model
+        ? `EXISTS (SELECT 1 FROM FileEmbedding fe WHERE fe.fileId = f.id AND fe.model = ?)`
+        : `EXISTS (SELECT 1 FROM FileEmbedding fe WHERE fe.fileId = f.id)`;
+      const base = `${embedFilter} AND NOT EXISTS (SELECT 1 FROM VisualClusterMember vcm WHERE vcm.fileId = f.id)`;
+      return {
+        text: t.negate ? `NOT (${base})` : `(${base})`,
+        params: model ? [model] : [],
+      };
+    }
+    const cid = /^\d+$/.test(t.tag) ? Number(t.tag) : NaN;
+    if (!Number.isInteger(cid) || cid <= 0) {
+      return { text: t.negate ? "1=1" : "1=0", params: [] };
+    }
+    return {
+      text: `${t.negate ? "NOT " : ""}EXISTS (SELECT 1 FROM VisualClusterMember vcm WHERE vcm.fileId = f.id AND vcm.clusterId = ?)`,
+      params: [cid],
+    };
+  }
   const pc = pathClause(t) ?? valueKeywordClause(t);
   if (pc) return t.negate ? { text: `NOT (${pc.text})`, params: pc.params } : pc;
   const kw = KEYWORDS[t.tag];
@@ -300,30 +320,30 @@ function tokenClause(t: Token): Sql {
 }
 
 /**
- * Translate tag tokens to a WHERE clause (without leading WHERE).
+ * Translate tag & visual-group tokens to a WHERE clause (without leading WHERE).
  * AND for plain terms, one OR group for all ~terms, NOT for -terms.
  */
-export function tokensToWhere(tokens: Token[]): Sql {
-  const tagTokens = tokens.filter((t) => t.kind === "tag");
+export function tokensToWhere(tokens: Token[], opts?: { model?: string }): Sql {
+  const filterTokens = tokens.filter((t) => t.kind === "tag" || t.kind === "cluster");
   const clauses: string[] = [];
   const params: unknown[] = [];
 
-  const positive = tagTokens.filter((t) => !t.negate && !t.or);
-  const negated = tagTokens.filter((t) => t.negate);
-  const ors = tagTokens.filter((t) => !t.negate && t.or);
+  const positive = filterTokens.filter((t) => !t.negate && !t.or);
+  const negated = filterTokens.filter((t) => t.negate);
+  const ors = filterTokens.filter((t) => !t.negate && t.or);
 
   for (const t of [...positive, ...negated]) {
-    const c = tokenClause(t);
+    const c = tokenClause(t, opts?.model);
     clauses.push(c.text);
     params.push(...c.params);
   }
   if (ors.length > 0) {
-    const parts = ors.map(tokenClause);
+    const parts = ors.map((t) => tokenClause(t, opts?.model));
     clauses.push("(" + parts.map((p) => p.text).join(" OR ") + ")");
     params.push(...parts.flatMap((p) => p.params));
   }
   // hidden duplicates only appear when asked for
-  if (!tagTokens.some((t) => t.tag === DUPLICATE_KEYWORD && !t.negate)) {
+  if (!filterTokens.some((t) => t.kind === "tag" && t.tag === DUPLICATE_KEYWORD && !t.negate)) {
     clauses.push(VISIBLE_SQL.text);
     params.push(...VISIBLE_SQL.params);
   }
@@ -348,6 +368,8 @@ export type ListInput = {
   sort: Sort;
   cursor?: string | null;
   limit?: number;
+  /** When sort === "similarity" on a visual group, order by centroid proximity rank ASC. */
+  clusterId?: number;
 };
 
 export type ListResult = {
@@ -368,6 +390,19 @@ export function buildListQuery(input: ListInput): Sql {
   const limit = input.limit ?? PAGE_SIZE;
   const where = input.where?.text ?? "1=1";
   const params: unknown[] = [...(input.where?.params ?? [])];
+
+  if (input.sort === "similarity" && input.clusterId !== undefined && input.clusterId > 0) {
+    const rawOffset = input.cursor ? Number(input.cursor) : 0;
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+    return {
+      text: `SELECT ${SUMMARY_COLS} FROM File f
+             JOIN VisualClusterMember vcm ON vcm.fileId = f.id AND vcm.clusterId = ?
+             WHERE ${where}
+             ORDER BY vcm.rank ASC, f.id ASC
+             LIMIT ? OFFSET ?`,
+      params: [input.clusterId, ...params, limit + 1, offset],
+    };
+  }
 
   if (input.sort === "date" || input.sort === "similarity") {
     // cursor prefixes: plain = older (forward page), "!" = seek anchor,
@@ -422,8 +457,13 @@ export function nextCursorFor(
   items: FileSummary[],
   prevCursor: string | null | undefined,
   rawRows: { mtime?: Date }[],
+  clusterId?: number,
 ): string | null {
   if (items.length === 0) return null;
+  if (sort === "similarity" && clusterId !== undefined && clusterId > 0) {
+    const prevOffset = prevCursor ? Number(prevCursor) : 0;
+    return String(prevOffset + items.length);
+  }
   if (sort === "date" || sort === "similarity") {
     const last = rawRows[rawRows.length - 1];
     const lastId = items[items.length - 1]!.id;

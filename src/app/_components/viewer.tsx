@@ -2,7 +2,9 @@
 import { Icon } from "./icon";
 
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useRouter } from "next/navigation";
 import { api } from "refr/trpc/react";
+import { visualGroupTitle } from "refr/lib/clusters";
 import { useViewerList } from "./viewer-store";
 import { TagInput } from "./tag-input";
 import { ConfirmDialog } from "./dialog";
@@ -54,6 +56,7 @@ export function Viewer({
   overlayTop?: React.ReactNode;
 }) {
   const { items, loadMore, hasMore } = useViewerList();
+  const router = useRouter();
   const notify = useActionFeedback();
   // ponytail: side panels + carousel remember their open/closed state across viewer
   // reopens and reloads. Defaults: left closed, right open on tablet+, closed on phone,
@@ -118,6 +121,11 @@ export function Viewer({
   const suggestedQ = api.ml.suggestTagsForFile.useQuery(
     { fileId: currentId },
     { enabled: mlStatus.data?.state === "ready" },
+  );
+  const visualSummaryQ = api.clusters.summary.useQuery(undefined, { staleTime: 60_000 });
+  const visualGroupsQ = api.clusters.forFile.useQuery(
+    { fileId: currentId },
+    { enabled: (visualSummaryQ.data?.built ?? false) && (visualSummaryQ.data?.groupCount ?? 0) > 0 },
   );
   const setTags = useTagEdit();
   const utils = api.useUtils();
@@ -566,6 +574,53 @@ export function Viewer({
               ))}
             </>
           )}
+          {(visualGroupsQ.data?.length ?? 0) > 0 && (() => {
+            const primary = visualGroupsQ.data![0]!;
+            const ancestors = visualGroupsQ.data!.slice(1);
+            const thumbs = primary.previewIds.slice(0, 4);
+            const collageClass =
+              thumbs.length <= 1 ? "c1" : thumbs.length === 2 ? "c2" : thumbs.length === 3 ? "c3" : "c4";
+            return (
+              <>
+                <h3>Visual group</h3>
+                <button
+                  type="button"
+                  className="vgroup-viewer-card"
+                  onClick={() => router.push(`/browse/visual/${primary.id}`)}
+                >
+                  <div className={`vgroup-viewer-collage ${collageClass}`}>
+                    {thumbs.map((id) => (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img key={id} src={thumbUrl(id)} alt="" loading="lazy" />
+                    ))}
+                  </div>
+                  <div className="min-w-0 flex-1 text-left">
+                    <div className="truncate text-xs font-medium text-fg">
+                      {visualGroupTitle(primary.label)}
+                    </div>
+                    <div className="text-[11px] tabular-nums text-fg-subtle">
+                      {primary.size.toLocaleString()} images
+                    </div>
+                  </div>
+                </button>
+                {ancestors.length > 0 && (
+                  <div className="mt-1.5 flex flex-col gap-0.5">
+                    {ancestors.map((anc, i) => (
+                      <button
+                        key={anc.id}
+                        type="button"
+                        className="block w-full truncate text-left text-[11px] text-fg-muted hover:text-accent"
+                        onClick={() => router.push(`/browse/visual/${anc.id}`)}
+                      >
+                        {i === 0 ? "Broader: " : "Top: "}
+                        {visualGroupTitle(anc.label)} ({anc.size.toLocaleString()})
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
       )}
 

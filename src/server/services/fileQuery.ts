@@ -3,6 +3,7 @@ import { z } from "zod";
 import { db } from "refr/server/db";
 import type { TimelineBucket } from "refr/lib/timeline";
 import * as config from "./config";
+import { currentModelId } from "./ml";
 import { getRules } from "./tagRules";
 import { resolveAlias } from "refr/lib/tag-rules";
 import {
@@ -91,6 +92,7 @@ export async function executeList(input: {
   sort: Sort;
   cursor?: string | null;
   limit?: number;
+  clusterId?: number;
 }): Promise<ListResult> {
   const limit = input.limit ?? PAGE_SIZE;
   const cursor = input.cursor ?? null;
@@ -126,6 +128,7 @@ export async function executeList(input: {
       items,
       cursor,
       page.map((r) => ({ mtime: new Date(toMs(r.mtime)) })),
+      input.clusterId,
     );
   }
 
@@ -205,32 +208,57 @@ export function pathPrefixWhere(prefix: string, recursive = false): Sql {
   return pathUnderSql(prefix, { directOnly: !recursive, self: false });
 }
 
-/** WHERE for a browse source: a folder prefix or a tag (and its descendants). */
+/** WHERE for a browse source: a folder prefix, a tag (and its descendants), or a visual group. */
 export function sourceWhere(input: {
   pathPrefix?: string;
   tag?: string;
+  clusterId?: number;
+  untaggedOnly?: boolean;
   recursive?: boolean;
 }): Sql | undefined {
   const recursive = input.recursive ?? true;
+  let base: Sql | undefined;
   if (input.pathPrefix !== undefined) {
-    return pathPrefixWhere(input.pathPrefix, recursive);
-  }
-  if (input.tag !== undefined) {
+    base = pathPrefixWhere(input.pathPrefix, recursive);
+  } else if (input.tag !== undefined) {
     const tag = input.tag.replace(/[\\%_]/g, (c) => "\\" + c);
     if (recursive) {
-      return {
+      base = {
         text: `EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
                WHERE ft.fileId = f.id AND (t.name = ? OR t.name LIKE ? ESCAPE '\\'))`,
         params: [input.tag, tag + "/%"],
       };
+    } else {
+      base = {
+        text: `EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+               WHERE ft.fileId = f.id AND t.name = ?)`,
+        params: [input.tag],
+      };
     }
-    return {
-      text: `EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-             WHERE ft.fileId = f.id AND t.name = ?)`,
-      params: [input.tag],
-    };
+  } else if (input.clusterId !== undefined) {
+    if (input.clusterId === -1) {
+      const model = currentModelId();
+      base = {
+        text: `(EXISTS (SELECT 1 FROM FileEmbedding fe WHERE fe.fileId = f.id AND fe.model = ?) AND NOT EXISTS (SELECT 1 FROM VisualClusterMember vcm WHERE vcm.fileId = f.id))`,
+        params: [model],
+      };
+    } else if (input.clusterId > 0) {
+      base = {
+        text: `EXISTS (SELECT 1 FROM VisualClusterMember vcm WHERE vcm.fileId = f.id AND vcm.clusterId = ?)`,
+        params: [input.clusterId],
+      };
+    } else {
+      base = { text: "1=0", params: [] };
+    }
   }
-  return undefined;
+  if (input.untaggedOnly) {
+    const untagged = `NOT EXISTS (SELECT 1 FROM FileTag ft WHERE ft.fileId = f.id)`;
+    const scope = base ?? mainTimelineWhere();
+    return scope
+      ? { text: `(${scope.text}) AND ${untagged}`, params: scope.params }
+      : { text: untagged, params: [] };
+  }
+  return base;
 }
 
 export function idsWhere(ids: string[]): Sql {

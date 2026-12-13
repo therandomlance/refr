@@ -24,7 +24,7 @@ import { moveQueueItemTo } from "refr/lib/queue-order";
 import { thumbUrl } from "refr/lib/thumbs";
 
 export type GridSource =
-  | { kind: "files"; pathPrefix?: string; tag?: string }
+  | { kind: "files"; pathPrefix?: string; tag?: string; clusterId?: number; untaggedOnly?: boolean }
   | { kind: "search"; tokens: Token[] }
   | { kind: "ids"; ids: string[] };
 
@@ -44,6 +44,8 @@ export function MediaGrid({
   toolbarSearch,
   sort: controlledSort,
   onSortChange,
+  recursive: controlledRecursive,
+  onRecursiveChange,
   emptyState,
   header,
   hiddenIds,
@@ -62,6 +64,9 @@ export function MediaGrid({
   toolbarSearch?: React.ReactNode;
   sort?: Sort;
   onSortChange?: (s: Sort) => void;
+  /** Optional controlled recursive toggle (Subfolders / Subtags). */
+  recursive?: boolean;
+  onRecursiveChange?: (v: boolean) => void;
   emptyState?: React.ReactNode;
   header?: React.ReactNode;
   /** Remove reviewed tiles and wrap survivors at the same fixed row height. */
@@ -75,14 +80,27 @@ export function MediaGrid({
   const [internalSort, setInternalSort] = useState<Sort>("date");
   const vectorMode = source.kind === "search" && source.tokens.some(isVectorToken);
   const suggestionMode = source.kind === "search" && source.tokens.some((token) => token.kind === "tag" && token.tag.startsWith("suggest:"));
-  const sort = vectorMode ? "similarity" : controlledSort ?? internalSort;
+  const clusterSimilarityMode =
+    !vectorMode &&
+    ((source.kind === "files" && (source.clusterId ?? 0) > 0) ||
+      (source.kind === "search" &&
+        source.tokens.some((t) => {
+          if (t.kind !== "cluster" || t.negate || t.or) return false;
+          const n = Number.parseInt(t.tag, 10);
+          return Number.isInteger(n) && n > 0;
+        })));
+  const supportsSimilarity = vectorMode || clusterSimilarityMode;
+  const rawSort = vectorMode ? "similarity" : controlledSort ?? internalSort;
+  const sort: Sort = !supportsSimilarity && rawSort === "similarity" ? "date" : rawSort;
   const setSort = onSortChange ?? setInternalSort;
   const [grouping, setGrouping] = useState<Grouping>("day");
   const [layout, setLayout] = useState<Layout>("horizontal");
   const [size, setSize] = useState<TileSize>("medium");
   // include files from subfolders/subtags (default true; only relevant for
   // files sources with a pathPrefix or tag filter)
-  const [includeKids, setIncludeKids] = useState(true);
+  const [internalIncludeKids, setInternalIncludeKids] = useState(true);
+  const includeKids = controlledRecursive ?? internalIncludeKids;
+  const setIncludeKids = onRecursiveChange ?? setInternalIncludeKids;
   const settings = api.settings.get.useQuery();
   const utils = api.useUtils();
   const notify = useActionFeedback();
@@ -146,11 +164,18 @@ export function MediaGrid({
   const rowH = baseRowH * SIZE_SCALE[size];
 
   // ---------------- data
+  const sourceIds = source.kind === "ids" ? source.ids : null;
+  const sourceIdsKey = sourceIds
+    ? `${sourceIds.length}:${sourceIds[0] ?? ""}:${sourceIds[sourceIds.length - 1] ?? ""}`
+    : "";
   const filterKey = JSON.stringify({
     k: source.kind,
     p: source.kind === "files" ? source.pathPrefix : undefined,
     t: source.kind === "files" ? source.tag : undefined,
+    c: source.kind === "files" ? source.clusterId : undefined,
+    u: source.kind === "files" ? source.untaggedOnly : undefined,
     s: source.kind === "search" ? source.tokens : undefined,
+    i: source.kind === "ids" ? sourceIdsKey : undefined,
     kids: includeKids,
     sort,
   });
@@ -159,6 +184,8 @@ export function MediaGrid({
     {
       pathPrefix: source.kind === "files" ? source.pathPrefix : undefined,
       tag: source.kind === "files" ? source.tag : undefined,
+      clusterId: source.kind === "files" ? source.clusterId : undefined,
+      untaggedOnly: source.kind === "files" ? source.untaggedOnly : undefined,
       recursive: includeKids,
     },
     { enabled: source.kind === "files" && sort === "date" },
@@ -180,6 +207,8 @@ export function MediaGrid({
     {
       pathPrefix: source.kind === "files" ? source.pathPrefix : undefined,
       tag: source.kind === "files" ? source.tag : undefined,
+      clusterId: source.kind === "files" ? source.clusterId : undefined,
+      untaggedOnly: source.kind === "files" ? source.untaggedOnly : undefined,
       recursive: includeKids,
       sort,
     },
@@ -196,13 +225,87 @@ export function MediaGrid({
       getNextPageParam: (p) => p.nextCursor ?? undefined,
     },
   );
+  // Paginate explicit `ids` sources (queue, ad-hoc regroup) in 80-ID slices (~5.5 KB URL each)
+  // so large ad-hoc groups (up to 25k files) never exceed Node's HTTP header/URL limit.
+  const IDS_PAGE_SIZE = 80;
+  const idsSlices = useMemo(() => {
+    if (!sourceIds || sourceIds.length === 0) return [] as string[][];
+    const chunks: string[][] = [];
+    for (let i = 0; i < sourceIds.length; i += IDS_PAGE_SIZE) {
+      chunks.push(sourceIds.slice(i, i + IDS_PAGE_SIZE));
+    }
+    return chunks;
+  }, [sourceIds]);
+  const idsFirstSlice = useMemo(() => idsSlices[0] ?? [], [idsSlices]);
   const idsQ = api.files.list.useQuery(
-    { ids: source.kind === "ids" ? source.ids : [] },
+    { ids: source.kind === "ids" ? idsFirstSlice : [] },
     // a reorder changes the key; keep showing the old rows (re-sorted below)
     // instead of flashing an empty grid until the refetch lands
-    { enabled: source.kind === "ids", placeholderData: (prev) => prev },
+    { enabled: source.kind === "ids" && idsFirstSlice.length > 0, placeholderData: (prev) => prev },
   );
-  const sourceIds = source.kind === "ids" ? source.ids : null;
+  const [idsExtra, setIdsExtra] = useState<{
+    key: string;
+    pageCount: number;
+    items: FileSummary[];
+    fetching: boolean;
+    error: Error | null;
+  }>({ key: "", pageCount: 1, items: [], fetching: false, error: null });
+  const idsExtraActive = idsExtra.key === sourceIdsKey ? idsExtra : { key: sourceIdsKey, pageCount: 1, items: [], fetching: false, error: null };
+  const idsLoadingMoreRef = useRef(false);
+  const fetchNextIdsPage = useCallback(async () => {
+    if (source.kind !== "ids" || idsLoadingMoreRef.current) return;
+    const nextPageIdx = idsExtraActive.pageCount;
+    const slice = idsSlices[nextPageIdx];
+    if (!slice || slice.length === 0) return;
+    idsLoadingMoreRef.current = true;
+    const targetKey = sourceIdsKey;
+    setIdsExtra((prev) => ({
+      key: targetKey,
+      pageCount: prev.key === targetKey ? prev.pageCount : 1,
+      items: prev.key === targetKey ? prev.items : [],
+      fetching: true,
+      error: null,
+    }));
+    try {
+      const res = await utils.client.files.list.query({ ids: slice });
+      setIdsExtra((prev) => {
+        if (prev.key !== targetKey) return prev;
+        return {
+          key: targetKey,
+          pageCount: nextPageIdx + 1,
+          items: [...prev.items, ...res.items],
+          fetching: false,
+          error: null,
+        };
+      });
+    } catch (err) {
+      setIdsExtra((prev) => {
+        if (prev.key !== targetKey) return prev;
+        return {
+          ...prev,
+          fetching: false,
+          error: err instanceof Error ? err : new Error("Could not load images."),
+        };
+      });
+    } finally {
+      idsLoadingMoreRef.current = false;
+    }
+  }, [source.kind, idsExtraActive.pageCount, idsSlices, sourceIdsKey, utils.client.files.list]);
+  const idsFlatItems = useMemo(
+    () => [...(idsQ.data?.items ?? []), ...idsExtraActive.items],
+    [idsQ.data?.items, idsExtraActive.items],
+  );
+  const idsTargetOrder = useMemo(
+    () => (sourceIds ? sourceIds.slice(0, idsExtraActive.pageCount * IDS_PAGE_SIZE) : []),
+    [sourceIds, idsExtraActive.pageCount],
+  );
+  const idsQueryState = {
+    isLoading: idsQ.isLoading,
+    isFetching: idsQ.isFetching || idsExtraActive.fetching,
+    isError: idsQ.isError || idsExtraActive.error !== null,
+    error: idsQ.error ?? idsExtraActive.error ?? { message: "" },
+    refetch: () => (idsQ.isError ? idsQ.refetch() : fetchNextIdsPage()),
+  };
 
   const filesData = filesQ.data;
   const searchData = searchQ.data;
@@ -226,7 +329,14 @@ export function MediaGrid({
     };
     const month = { year: b.year, month: b.month };
     return source.kind === "files"
-      ? t.files.list({ pathPrefix: source.pathPrefix, tag: source.tag, recursive: includeKids, month }, options)
+      ? t.files.list({
+          pathPrefix: source.pathPrefix,
+          tag: source.tag,
+          clusterId: source.clusterId,
+          untaggedOnly: source.untaggedOnly,
+          recursive: includeKids,
+          month,
+        }, options)
       : t.search.query({ tokens: source.kind === "search" ? source.tokens : [], month }, options);
   }) : [], {
     // Start thumbnail requests from the first page while dense months load.
@@ -240,10 +350,10 @@ export function MediaGrid({
   const items: FileSummary[] = useMemo(() => {
     return (
       timelineMode ? monthQueries.flatMap((q) => q.items ?? []) : source.kind === "ids"
-        ? inIdOrder(idsQ.data?.items ?? [], sourceIds ?? [])
+        ? inIdOrder(idsFlatItems, idsTargetOrder)
         : ((source.kind === "files" ? filesData : searchData)?.pages.flatMap((p) => p.items) ?? [])
     );
-  }, [timelineMode, monthQueries, source.kind, idsQ.data, sourceIds, filesData, searchData]);
+  }, [timelineMode, monthQueries, source.kind, idsFlatItems, idsTargetOrder, filesData, searchData]);
   const favoriteIds = useMemo(() => new Set(items.filter((f) => f.favorite).map((f) => f.id)), [items]);
   const allSelectedFav = selection.size > 0 && [...selection].every((id) => favoriteIds.has(id));
   // liking a selection is usually "done with these": the selection clears
@@ -258,9 +368,17 @@ export function MediaGrid({
   });
   const visibleItems = useMemo(() => hiddenIds?.size ? items.filter((f) => !hiddenIds.has(f.id)) : items, [items, hiddenIds]);
 
-  const fetchNextPage = source.kind === "files" ? filesQ.fetchNextPage : searchQ.fetchNextPage;
-  const hasNextPage = source.kind === "ids" || timelineMode ? false : (source.kind === "files" ? filesQ : searchQ).hasNextPage;
-  const activeQuery = source.kind === "ids" ? idsQ : source.kind === "files" ? filesQ : searchQ;
+  const fetchNextPage = source.kind === "ids"
+    ? fetchNextIdsPage
+    : source.kind === "files"
+      ? filesQ.fetchNextPage
+      : searchQ.fetchNextPage;
+  const hasNextPage = timelineMode
+    ? false
+    : source.kind === "ids"
+      ? idsExtraActive.pageCount < idsSlices.length
+      : (source.kind === "files" ? filesQ : searchQ).hasNextPage;
+  const activeQuery = source.kind === "ids" ? idsQueryState : source.kind === "files" ? filesQ : searchQ;
   const firstSearchPage = searchData?.pages[0];
   const searchNotice = source.kind === "search" && firstSearchPage && "notice" in firstSearchPage && typeof firstSearchPage.notice === "string" ? firstSearchPage.notice : undefined;
   useEffect(() => {
@@ -353,6 +471,18 @@ export function MediaGrid({
     updateScrollTop(scrollRef.current?.scrollTop ?? 0);
   };
 
+  // Reset scroll to top on filter changes in non-timeline modes (e.g. switching visual groups
+  // or toggling Untagged only under default "similarity" sort).
+  const previousFilterKey = useRef(filterKey);
+  useLayoutEffect(() => {
+    if (previousFilterKey.current === filterKey) return;
+    previousFilterKey.current = filterKey;
+    if (!timelineMode && scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+      updateScrollTop(0);
+    }
+  }, [filterKey, timelineMode, updateScrollTop]);
+
   // Loading/resize changes geometry, not the month/fraction the user chose.
   const previousTimeline = useRef<{ key: string; layout: TimelineLayout; scale: number } | null>(null);
   useLayoutEffect(() => {
@@ -429,7 +559,12 @@ export function MediaGrid({
       let cursor: string | null = null;
       do {
         const page = await utils.client.files.ids.query({
-          pathPrefix: source.pathPrefix, tag: source.tag, recursive: includeKids, cursor,
+          pathPrefix: source.pathPrefix,
+          tag: source.tag,
+          clusterId: source.clusterId,
+          untaggedOnly: source.untaggedOnly,
+          recursive: includeKids,
+          cursor,
         }, { signal: controller.signal });
         if (controller.signal.aborted) return null;
         for (const id of page.ids) if (!hiddenIds?.has(id)) all.add(id);
@@ -896,7 +1031,11 @@ export function MediaGrid({
         <>
           <select aria-label="Sort images" title={vectorMode ? "Semantic searches are ranked by similarity" : undefined} disabled={vectorMode} className="input" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
             <option value="date">Date</option>
-            <option value="similarity">Similarity</option>
+            {supportsSimilarity && (
+              <option value="similarity">
+                {clusterSimilarityMode ? "Most typical" : "Similarity"}
+              </option>
+            )}
             <option value="name">Name</option>
             <option value="size">Size</option>
             <option value="random">Random</option>

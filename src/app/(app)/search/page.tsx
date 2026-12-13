@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { api } from "refr/trpc/react";
 import { MediaGrid } from "refr/app/_components/media-grid";
@@ -9,12 +9,18 @@ import { TagInput } from "refr/app/_components/tag-input";
 import { useFileContextMenu } from "refr/app/_components/file-menu";
 import { SavedSearches } from "refr/app/_components/saved-searches";
 import { PromptDialog } from "refr/app/_components/dialog";
+import { VisualGroupsStrip } from "refr/app/_components/visual-groups";
 import { commitToken, isVectorToken, parseQuery, serializeQuery, tokenSchema, type Sort, type Token } from "refr/server/services/search";
 import { KEYWORD_HINTS, KEYWORD_NAMES } from "refr/lib/keywords";
 import { useSuggestionActions } from "refr/app/_components/tag-actions";
 import { Icon } from "refr/app/_components/icon";
 import type { SavedNode } from "refr/lib/saved-searches";
 import { thumbUrl } from "refr/lib/thumbs";
+import { UNCLUSTERED_ID, visualGroupTitle, type AdHocRegroupResult, type AdHocVisualGroup } from "refr/lib/clusters";
+
+function isPositiveClusterToken(t: Token): boolean {
+  return t.kind === "cluster" && !t.negate && !t.or && /^\d+$/.test(t.tag) && Number(t.tag) > 0;
+}
 
 export default function SearchPage() {
   const router = useRouter();
@@ -22,12 +28,18 @@ export default function SearchPage() {
   const params = useSearchParams();
 
   const [tokens, setTokens] = useState<Token[]>(() => tokensFromUrl(params));
-  const [sort, setSort] = useState<Sort>("date");
+  const [sort, setSort] = useState<Sort>(() => {
+    const initial = tokensFromUrl(params);
+    return initial.some(isVectorToken) || initial.some(isPositiveClusterToken) ? "similarity" : "date";
+  });
+  const skipAutoSortRef = useRef(false);
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [savePrompt, setSavePrompt] = useState(false);
   // name of the saved search loaded via "Edit search" — Update overwrites it
   const [editingSaved, setEditingSaved] = useState<string | null>(null);
   const [hideReviewed, setHideReviewed] = useState(false);
+  const [adHocResult, setAdHocResult] = useState<AdHocRegroupResult | null>(null);
+  const [activeAdHoc, setActiveAdHoc] = useState<AdHocVisualGroup | null>(null);
   const fileMenu = useFileContextMenu(selection, setSelection);
   // click-to-edit: the chip leaves the bar and its text goes back into the input;
   // the next commit is inserted where the chip was.
@@ -51,6 +63,14 @@ export default function SearchPage() {
   // suggestion strips, scoped to that tag.
   const suggestTag = tokens.find((t) => t.kind === "tag" && t.tag.startsWith("suggest:"))?.tag.slice("suggest:".length);
   const decisions = useSuggestionActions(suggestTag ?? null);
+
+  // Clear ephemeral ad-hoc grouping when query tokens change
+  const tokensKey = JSON.stringify(tokens);
+  useEffect(() => {
+    setAdHocResult(null);
+    setActiveAdHoc(null);
+  }, [tokensKey]);
+
   // keep ?q= in sync (JSON form — shareable)
   useEffect(() => {
     const p = new URLSearchParams(params.toString());
@@ -62,9 +82,8 @@ export default function SearchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tokens]);
 
-  // reverse sync: external URL changes (e.g. file-menu "Find similar" push,
-  // back/forward) → tokens. Content-compared to avoid looping with the writer
-  // above (our own router.replace produces params that match current tokens).
+  // reverse sync: external URL changes (e.g. file-menu "Find similar" / "Show visual group" push,
+  // back/forward) → tokens.
   useEffect(() => {
     const urlTokens = tokensFromUrl(params);
     if (JSON.stringify(urlTokens) !== JSON.stringify(tokens)) setTokens(urlTokens);
@@ -72,18 +91,52 @@ export default function SearchPage() {
   }, [params]);
 
   const hasVectorChip = tokens.some(isVectorToken);
+  const hasPositiveClusterChip = tokens.some(isPositiveClusterToken);
   const mlStatus = api.ml.status.useQuery();
+  const visualTreeQ = api.clusters.tree.useQuery(undefined, {
+    staleTime: 60_000,
+  });
+  const visualById = useMemo(
+    () => new Map((visualTreeQ.data?.nodes ?? []).map((n) => [n.id, n])),
+    [visualTreeQ.data?.nodes],
+  );
+  const visualAvailable =
+    (visualTreeQ.data?.summary.built ?? false) && (visualTreeQ.data?.summary.groupCount ?? 0) > 0;
+  const visualStripEnabled = visualAvailable || mlStatus.data?.state === "ready";
+  const clusterReadinessQ = api.clusters.readiness.useQuery(undefined, {
+    enabled: visualStripEnabled && mlStatus.data?.enabled === true,
+    staleTime: 60_000,
+  });
+  const canRegroup =
+    mlStatus.data?.enabled === true &&
+    (clusterReadinessQ.data
+      ? clusterReadinessQ.data.pythonExists && clusterReadinessQ.data.evocInstalled
+      : mlStatus.data?.state === "ready");
+  const regroupDisabledReason = !mlStatus.data?.enabled
+    ? "Enable Semantic Search in Settings to regroup images."
+    : clusterReadinessQ.data && !clusterReadinessQ.data.evocInstalled
+      ? "EVoC clustering package is not installed yet."
+      : undefined;
 
-  // similarity is the natural ordering for semantic/similar search; revert to
-  // date when the vector chip is removed
+  // similarity ("Most typical" for groups) is the natural ordering for semantic/similar
+  // and visual-group searches; revert to date when neither chip is active.
+  const prevPositiveCluster = useRef(hasPositiveClusterChip);
   useEffect(() => {
+    if (skipAutoSortRef.current) {
+      skipAutoSortRef.current = false;
+      prevPositiveCluster.current = hasPositiveClusterChip;
+      return;
+    }
     if (hasVectorChip) {
       if (sort !== "similarity") setSort("similarity");
-    } else if (sort === "similarity") {
+    } else if (hasPositiveClusterChip && !prevPositiveCluster.current) {
+      if (sort !== "similarity") setSort("similarity");
+    } else if (sort === "similarity" && !hasPositiveClusterChip) {
       setSort("date");
     }
+    prevPositiveCluster.current = hasPositiveClusterChip;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasVectorChip]);
+  }, [hasVectorChip, hasPositiveClusterChip]);
 
   const addChip = useCallback(
     (raw: string, suggestion?: string) => {
@@ -91,8 +144,6 @@ export default function SearchPage() {
       editAt.current = null;
       const insert = (ts: Token[], token: Token) =>
         at === null || at > ts.length ? [...ts, token] : [...ts.slice(0, at), token, ...ts.slice(at)];
-      // quote-prefixed = semantic text chip from the autocomplete fallback row
-      // (an edited text chip may come back with extra/closing quotes)
       if (raw.startsWith('"')) {
         const value = raw.replace(/^"+/, "").replace(/"$/, "").trim();
         if (!value) return;
@@ -112,18 +163,45 @@ export default function SearchPage() {
     [],
   );
 
+  const selectVisualGroupChip = (clusterId: number) => {
+    const chip: Token = {
+      kind: "cluster",
+      tag: String(clusterId),
+      negate: false,
+      exact: false,
+      or: false,
+      wildcard: false,
+    };
+    setTokens((ts) => {
+      // Replace any existing positive visual-group chip so drilling into subgroups stays clean.
+      const rest = ts.filter((t) => !(t.kind === "cluster" && !t.negate && !t.or));
+      return [...rest, chip];
+    });
+  };
+
   const removeChip = (i: number) => {
     if (editAt.current !== null && editAt.current > i) editAt.current--;
     setTokens((ts) => ts.filter((_, j) => j !== i));
   };
   const editChip = (i: number) => {
     const t = tokens[i];
-    if (!t || t.kind === "similar") return;
-    // text chips keep only the opening quote — that's the input's semantic marker
+    if (!t || t.kind === "similar" || t.kind === "cluster") return;
     const text = t.kind === "text" ? `"${t.tag}` : serializeQuery([t]);
     setTokens((ts) => ts.filter((_, j) => j !== i));
     editAt.current = i;
     setSeed({ text, key: Date.now() });
+  };
+
+  const saveLabel = () => {
+    const text = serializeQuery(tokens);
+    if (text) return text;
+    const clusterTok = tokens.find((t) => t.kind === "cluster");
+    if (clusterTok) {
+      if (clusterTok.tag === "unclustered" || clusterTok.tag === "-1") return "Unclustered";
+      const node = visualById.get(Number(clusterTok.tag));
+      return node ? visualGroupTitle(node.label) : "Visual group";
+    }
+    return "Search";
   };
 
   return (
@@ -143,12 +221,14 @@ export default function SearchPage() {
           onOpen={(s) => {
             editAt.current = null;
             setEditingSaved(null);
+            if (s.sort) skipAutoSortRef.current = true;
             setTokens(s.tokens);
             if (s.sort) setSort(s.sort);
           }}
           onEdit={(s) => {
             editAt.current = null;
             setEditingSaved(s.name);
+            if (s.sort) skipAutoSortRef.current = true;
             setTokens(s.tokens);
             if (s.sort) setSort(s.sort);
           }}
@@ -172,36 +252,54 @@ export default function SearchPage() {
           tagBadges={{}}
           toolbarSearch={
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {tokens.map((t, i) => (
-            <span key={i} className="chip">
-              {t.kind !== "similar" && (
-                // covers the chip body (not the ×) so the whole label is clickable
-                <button type="button" className="chip-edit" aria-label={`Edit ${t.tag} filter`} title="Click to edit" onClick={() => editChip(i)} />
-              )}
-              {t.kind === "similar" ? (
-                <>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={thumbUrl(t.tag)} className="h-5 w-5 rounded object-cover" alt="" />
-                  <span className="mod">↭</span>
-                  Similar
-                </>
-              ) : (
-                <>
-                  {t.kind === "text" ? (
-                    <span className="mod">⌕</span>
-                  ) : t.kind === "tag" && t.tag.startsWith("suggest:") ? (
-                    <span className="mod">✦</span>
-                  ) : (
-                    (t.negate || t.or || t.exact) && (
-                      <span className="mod">{t.negate ? "-" : ""}{t.or ? "~" : ""}{t.exact ? "=" : ""}</span>
-                    )
-                  )}
-                  {t.tag}
-                </>
-              )}
-              <button className="x" aria-label={`Remove ${t.tag} filter`} onClick={() => removeChip(i)}><Icon name="close" /></button>
-            </span>
-          ))}
+          {tokens.map((t, i) => {
+            const clusterNode = t.kind === "cluster" ? visualById.get(Number(t.tag)) : undefined;
+            const clusterLabel =
+              t.kind === "cluster"
+                ? t.tag === "unclustered" || t.tag === "-1"
+                  ? "Unclustered"
+                  : visualGroupTitle(clusterNode?.label ?? "", "Visual group")
+                : "";
+            return (
+              <span key={i} className="chip">
+                {t.kind !== "similar" && t.kind !== "cluster" && (
+                  <button type="button" className="chip-edit" aria-label={`Edit ${t.tag} filter`} title="Click to edit" onClick={() => editChip(i)} />
+                )}
+                {t.kind === "similar" ? (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={thumbUrl(t.tag)} className="h-5 w-5 rounded object-cover" alt="" />
+                    <span className="mod">↭</span>
+                    Similar
+                  </>
+                ) : t.kind === "cluster" ? (
+                  <>
+                    {clusterNode?.previewIds[0] && (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={thumbUrl(clusterNode.previewIds[0])} className="h-5 w-5 rounded object-cover" alt="" />
+                    )}
+                    {t.negate && <span className="mod">-</span>}
+                    <span className="mod"><Icon name="clusters" size={12} /></span>
+                    {clusterLabel}
+                  </>
+                ) : (
+                  <>
+                    {t.kind === "text" ? (
+                      <span className="mod">⌕</span>
+                    ) : t.kind === "tag" && t.tag.startsWith("suggest:") ? (
+                      <span className="mod">✦</span>
+                    ) : (
+                      (t.negate || t.or || t.exact) && (
+                        <span className="mod">{t.negate ? "-" : ""}{t.or ? "~" : ""}{t.exact ? "=" : ""}</span>
+                      )
+                    )}
+                    {t.tag}
+                  </>
+                )}
+                <button className="x" aria-label={`Remove ${t.kind === "cluster" ? clusterLabel : t.tag} filter`} onClick={() => removeChip(i)}><Icon name="close" /></button>
+              </span>
+            );
+          })}
           <div className="min-w-0 basis-48 flex-1">
             <TagInput
               placeholder={tokens.length === 0 ? "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, path:<folder|alias> (= exact), suggest: for-tag, w>2000, added:7d, date:2024, tags=0)" : ""}
@@ -217,8 +315,29 @@ export default function SearchPage() {
           </div>
         </div>
           }
-          header={hasVectorChip && mlStatus.data?.state !== "ready" ? <p role="status" className="state-message">Semantic search is unavailable. Tag filters still work.</p> : undefined}
-          source={{ kind: "search", tokens }}
+          header={
+            <>
+              {hasVectorChip && mlStatus.data?.state !== "ready" && (
+                <p role="status" className="state-message">Semantic search is unavailable. Tag filters still work.</p>
+              )}
+              {!hasVectorChip && !suggestTag && (
+                <VisualGroupsStrip
+                  storageKey="refr:search:visual-strip-open"
+                  scope={{ tokens }}
+                  enabled={visualStripEnabled}
+                  hasCanonical={visualAvailable}
+                  canRegroup={canRegroup}
+                  regroupDisabledReason={regroupDisabledReason}
+                  onSelectFacet={(g) => selectVisualGroupChip(g.id)}
+                  adHocResult={adHocResult}
+                  activeAdHocId={activeAdHoc?.id ?? null}
+                  onAdHocChange={setAdHocResult}
+                  onSelectAdHoc={setActiveAdHoc}
+                />
+              )}
+            </>
+          }
+          source={activeAdHoc ? { kind: "ids", ids: activeAdHoc.fileIds } : { kind: "search", tokens }}
           sort={sort}
           onSortChange={setSort}
           selection={selection}
@@ -227,12 +346,26 @@ export default function SearchPage() {
           onFileKey={fileMenu.handleKey}
           emptyState={tokens.length === 0 ? "Type a tag to search." : "No matches."}
           hiddenIds={suggestTag && hideReviewed ? decisions.hiddenIds : undefined}
-          toolbarActions={suggestTag ? (
-            <label className="flex items-center gap-2 text-xs text-fg-muted" title="Later thumbnails shift forward without resizing">
-              <input type="checkbox" checked={hideReviewed} onChange={(e) => setHideReviewed(e.target.checked)} />
-              Hide reviewed thumbnails
-            </label>
-          ) : undefined}
+          toolbarActions={
+            suggestTag ? (
+              <label className="flex items-center gap-2 text-xs text-fg-muted" title="Later thumbnails shift forward without resizing">
+                <input type="checkbox" checked={hideReviewed} onChange={(e) => setHideReviewed(e.target.checked)} />
+                Hide reviewed thumbnails
+              </label>
+            ) : activeAdHoc ? (
+              <span className="chip">
+                {activeAdHoc.id === UNCLUSTERED_ID ? "Unclustered" : visualGroupTitle(activeAdHoc.label)}
+                <button
+                  type="button"
+                  className="x"
+                  aria-label="Show all results"
+                  onClick={() => setActiveAdHoc(null)}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </span>
+            ) : undefined
+          }
           tileActions={
             suggestTag
               ? (f) => (
@@ -268,7 +401,7 @@ export default function SearchPage() {
       {savePrompt && (
         <PromptDialog
           title="Save search"
-          label={`Name for: ${serializeQuery(tokens)}`}
+          label={`Name for: ${saveLabel()}`}
           onSubmit={(name) => saveM.mutate({ name, tokens, sort })}
           onClose={() => setSavePrompt(false)}
         />

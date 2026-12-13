@@ -1,5 +1,6 @@
 import { authRouter } from "refr/server/api/routers/auth";
 import { boardsRouter } from "refr/server/api/routers/boards";
+import { clustersRouter } from "refr/server/api/routers/clusters";
 import { duplicatesRouter } from "refr/server/api/routers/duplicates";
 import { browseRouter } from "refr/server/api/routers/browse";
 import { filesRouter } from "refr/server/api/routers/files";
@@ -28,6 +29,7 @@ export const appRouter = createTRPCRouter({
   sessions: sessionsRouter,
   palettes: palettesRouter,
   boards: boardsRouter,
+  clusters: clustersRouter,
   settings: settingsRouter,
 });
 

@@ -79,6 +79,10 @@ const configObject = z.object({
       /** "auto": per-tag classifiers (TagClassifier) for tags with enough images,
        *  tag vector otherwise; "vector": tag vector only. */
       tagModel: z.enum(["auto", "vector"]).default("auto"),
+      /** Refresh canonical visual groups automatically after nightly scans. */
+      autoCluster: z.boolean().default(true),
+      /** Visual grouping strictness preset (broad / balanced / tight). */
+      clusterStrictness: z.enum(["broad", "balanced", "tight"]).default("balanced"),
     })
     .default({}),
 });

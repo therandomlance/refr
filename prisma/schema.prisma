@@ -21,9 +21,10 @@ model File {
     addedAt   DateTime  @default(now())
     paths     FilePath[]
     tags      FileTag[]
-    embedding FileEmbedding?
-    denials   SuggestionDenial[]
-    meta      FileMeta?
+    embedding      FileEmbedding?
+    denials        SuggestionDenial[]
+    meta           FileMeta?
+    visualClusters VisualClusterMember[]
 
     @@index([mtime, id]) // keyset pagination for default sort
     @@index([mediaType])
@@ -135,4 +136,33 @@ model DuplicateDismissal {
     b String
 
     @@id([a, b])
+}
+
+/// Canonical visual group node built from CLIP embeddings (ml/cluster.py).
+/// Replaced atomically when visual groups are rebuilt.
+model VisualCluster {
+    id          Int                   @id
+    level       Int // 0 = top-level broad group, 1..2 = finer subgroups
+    parentId    Int? // VisualCluster.id of parent at level - 1 (null at root)
+    size        Int
+    label       String // auto-detected tag label, or "" when untagged
+    topTagsJson String // JSON array of { tag, count, share }
+    previewJson String // JSON array of up to 4 representative fileIds
+    members     VisualClusterMember[]
+
+    @@index([level, size])
+    @@index([parentId])
+}
+
+/// Ordered membership of a File inside a VisualCluster (rank 0 = closest to centroid).
+model VisualClusterMember {
+    clusterId Int
+    fileId    String
+    rank      Int
+    cluster   VisualCluster @relation(fields: [clusterId], references: [id], onDelete: Cascade)
+    file      File          @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+    @@id([clusterId, fileId])
+    @@index([clusterId, rank])
+    @@index([fileId])
 }

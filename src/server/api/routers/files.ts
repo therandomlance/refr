@@ -21,6 +21,8 @@ export const filesRouter = createTRPCRouter({
     .input(z.object({
       pathPrefix: z.string().optional(),
       tag: z.string().optional(),
+      clusterId: z.number().int().optional(),
+      untaggedOnly: z.boolean().optional(),
       recursive: z.boolean().optional(),
       cursor: z.string().nullish(),
       limit: z.number().int().min(1).max(1000).default(1000),
@@ -42,6 +44,8 @@ export const filesRouter = createTRPCRouter({
       z.object({
         pathPrefix: z.string().optional(),
         tag: z.string().optional(),
+        clusterId: z.number().int().optional(),
+        untaggedOnly: z.boolean().optional(),
         ids: z.array(z.string()).optional(), // explicit ids mode (queue/similar): order preserved, no pagination
         recursive: z.boolean().optional(), // include files in subfolders/subtags (default true)
         sort: sortEnum.default("date"),
@@ -59,6 +63,8 @@ export const filesRouter = createTRPCRouter({
       const where = withVisible(sourceWhere({
         pathPrefix: input.pathPrefix,
         tag: input.tag,
+        clusterId: input.clusterId,
+        untaggedOnly: input.untaggedOnly,
         recursive: input.recursive,
       }) ?? mainTimelineWhere());
       if (input.month) return timelineMonth(where, input.month);
@@ -67,6 +73,7 @@ export const filesRouter = createTRPCRouter({
         sort: input.sort,
         cursor: input.cursor ?? input.seek,
         limit: input.limit,
+        clusterId: input.clusterId && input.clusterId > 0 ? input.clusterId : undefined,
       });
     }),
 
@@ -76,6 +83,8 @@ export const filesRouter = createTRPCRouter({
       z.object({
         pathPrefix: z.string().optional(),
         tag: z.string().optional(),
+        clusterId: z.number().int().optional(),
+        untaggedOnly: z.boolean().optional(),
         recursive: z.boolean().optional(),
       }),
     )

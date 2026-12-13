@@ -6,6 +6,7 @@ import { getRules } from "refr/server/services/tagRules";
 import { executeList, mainTimelineWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
 import { searchTags } from "refr/server/services/tags";
 import { semanticSearch, similarSearch, suggestSearch } from "refr/server/services/semantic";
+import { currentModelId } from "refr/server/services/ml";
 
 const sortEnum = z.enum(["date", "name", "size", "random", "similarity"]);
 
@@ -40,7 +41,7 @@ export const searchRouter = createTRPCRouter({
         (t) => t.kind === "tag" && t.tag.startsWith("suggest:"),
       );
       const tagChips = tokens.filter(
-        (t) => t.kind === "tag" && !t.tag.startsWith("suggest:"),
+        (t) => (t.kind === "tag" && !t.tag.startsWith("suggest:")) || t.kind === "cluster",
       );
       if (textChip) {
         return semanticSearch(textChip, tagChips, input.cursor, input.limit ?? 200);
@@ -56,11 +57,16 @@ export const searchRouter = createTRPCRouter({
           input.limit ?? 200,
         );
       }
+      const clusterChip = tokens.find((t) => t.kind === "cluster" && !t.negate && !t.or);
+      const clusterId =
+        clusterChip && /^\d+$/.test(clusterChip.tag) && Number(clusterChip.tag) > 0
+          ? Number(clusterChip.tag)
+          : undefined;
       const where = tokens.length === 0
         ? withVisible(mainTimelineWhere())
-        : tokensToWhere(tokens);
+        : tokensToWhere(tokens, { model: currentModelId() });
       if (input.month) return timelineMonth(where, input.month);
-      return executeList({ where, sort: input.sort, cursor, limit: input.limit });
+      return executeList({ where, sort: input.sort, cursor, limit: input.limit, clusterId });
     }),
 
   /** Month buckets for the timeline scrubber, scoped to the same tokens as `query`. */
@@ -70,7 +76,7 @@ export const searchRouter = createTRPCRouter({
       timelineBuckets(
         input.tokens.length === 0
           ? withVisible(mainTimelineWhere())
-          : tokensToWhere(resolveTokens(input.tokens)),
+          : tokensToWhere(resolveTokens(input.tokens), { model: currentModelId() }),
       ),
     ),
 

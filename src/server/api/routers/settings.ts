@@ -41,6 +41,8 @@ export const settingsRouter = createTRPCRouter({
               pretrained: z.string(),
               tagSuggestionTextWeight: z.number().min(0).max(1),
               tagModel: z.enum(["auto", "vector"]),
+              autoCluster: z.boolean(),
+              clusterStrictness: z.enum(["broad", "balanced", "tight"]),
             })
             .partial(),
         })

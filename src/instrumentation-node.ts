@@ -92,6 +92,33 @@ export async function registerNode() {
     console.error("[schema] drop_tag_sweep fallback failed:", e instanceof Error ? e.message : e);
   }
 
+  try {
+    // mirrors prisma/migrations/20261211000000_visual_clusters
+    await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "VisualCluster" (
+    "id" INTEGER NOT NULL PRIMARY KEY,
+    "level" INTEGER NOT NULL,
+    "parentId" INTEGER,
+    "size" INTEGER NOT NULL,
+    "label" TEXT NOT NULL,
+    "topTagsJson" TEXT NOT NULL,
+    "previewJson" TEXT NOT NULL
+)`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualCluster_level_size_idx" ON "VisualCluster"("level", "size")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualCluster_parentId_idx" ON "VisualCluster"("parentId")`);
+    await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "VisualClusterMember" (
+    "clusterId" INTEGER NOT NULL,
+    "fileId" TEXT NOT NULL,
+    "rank" INTEGER NOT NULL,
+    PRIMARY KEY ("clusterId", "fileId"),
+    CONSTRAINT "VisualClusterMember_clusterId_fkey" FOREIGN KEY ("clusterId") REFERENCES "VisualCluster" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "VisualClusterMember_fileId_fkey" FOREIGN KEY ("fileId") REFERENCES "File" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+)`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualClusterMember_clusterId_rank_idx" ON "VisualClusterMember"("clusterId", "rank")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualClusterMember_fileId_idx" ON "VisualClusterMember"("fileId")`);
+  } catch (e) {
+    console.error("[schema] VisualCluster fallback failed:", e instanceof Error ? e.message : e);
+  }
+
   const { watch } = await import("./server/services/config");
   watch();
   try {

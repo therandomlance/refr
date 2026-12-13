@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 /**
  * A boolean toggle that persists across reloads in localStorage. The fallback
@@ -43,4 +43,35 @@ export function usePersistentNumber(
     try { localStorage.setItem(key, String(value)); } catch { /* ignore */ }
   }, [key, value]);
   return [value, setValue] as const;
+}
+
+/** A string enum/value that persists across reloads in localStorage (SSR-safe).
+ *  If `allowed` is provided, stored values outside the list are ignored. */
+export function usePersistentString<T extends string>(
+  key: string,
+  fallback: T,
+  allowed?: readonly T[],
+): readonly [T, (v: T) => void] {
+  const [value, setValue] = useState<T>(fallback);
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(key);
+      if (stored !== null && (!allowed || (allowed as readonly string[]).includes(stored))) {
+        setValue(stored as T);
+      } else {
+        setValue(fallback);
+      }
+    } catch {
+      setValue(fallback);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  const update = useCallback(
+    (next: T) => {
+      setValue(next);
+      try { localStorage.setItem(key, next); } catch { /* ignore */ }
+    },
+    [key],
+  );
+  return [value, update] as const;
 }

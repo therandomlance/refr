@@ -2,11 +2,13 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icon";
+import { thumbUrl } from "refr/lib/thumbs";
 
 export type TreeNodeData = {
   name: string; // display label
   key: string; // full path (folder path or tag path)
   count?: number;
+  thumbId?: string; // optional tiny preview thumbnail (used by Visual groups)
   children?: TreeNodeData[]; // undefined = not loaded yet
   hasChildren?: boolean;
 };
@@ -141,7 +143,11 @@ function TreeNode({
           {expandable ? <Icon name={open ? "down" : "right"} /> : null}
         </button>
         <button type="button" className="tree-select" onClick={() => onSelect(node.key)} aria-current={selected === node.key ? "true" : undefined}>
-          {node.name}
+          {node.thumbId && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={thumbUrl(node.thumbId)} alt="" className="tree-thumb" loading="lazy" decoding="async" />
+          )}
+          <span className="min-w-0 truncate">{node.name}</span>
         </button>
         {node.count !== undefined && <span className="count">{node.count}</span>}
         {onContext && <button type="button" className="tree-actions" aria-label={`Actions for ${node.name}`} onClick={(e) => {

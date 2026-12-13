@@ -21,6 +21,28 @@ function arm() {
   timer = setTimeout(() => {
     void scanNow()
       .then(async () => {
+        if (get().ml.enabled && get().ml.autoCluster) {
+          const { thumbStatus, registerOnThumbDrain } = await import("./thumbs");
+          const { rebuildIfStale } = await import("./clusters");
+          if (thumbStatus().running) {
+            // New files from tonight's scan are still getting thumbnails/embeddings;
+            // refresh visual groups once the thumb drain + embedding pass finishes.
+            let fired = false;
+            registerOnThumbDrain("scheduler:autoCluster", () => {
+              if (fired) return;
+              fired = true;
+              void (async () => {
+                const { enqueueEmbeddings } = await import("./ml");
+                await enqueueEmbeddings();
+                if (get().ml.enabled && get().ml.autoCluster) {
+                  await rebuildIfStale();
+                }
+              })().catch((e) => console.error("[scheduler] post-thumb visual groups refresh failed:", e));
+            });
+          } else {
+            await rebuildIfStale().catch((e) => console.error("[scheduler] visual groups refresh failed:", e));
+          }
+        }
         if (!get().backup.enabled) return;
         const { snapshotDb } = await import("./backup");
         await snapshotDb();

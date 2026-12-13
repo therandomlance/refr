@@ -6,3 +6,4 @@ uvicorn
 pillow
 numpy
 pydantic
+evoc

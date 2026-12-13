@@ -20,7 +20,7 @@ export async function vectorSearch(
   excludeId: string | null,
   fetchPage: FetchPage = ml.knn,
 ) {
-  const where = tokensToWhere(tagChips);
+  const where = tokensToWhere(tagChips, { model: ml.currentModelId() });
 
   const rawSkip = cursor ? Number(cursor) : 0;
   const skip = Number.isFinite(rawSkip) && rawSkip > 0 ? Math.floor(rawSkip) : 0;
@@ -59,7 +59,7 @@ async function fallback(tagChips: Token[], cursor: string | null | undefined, pa
     return { items: [], nextCursor: null, prevCursor: null, notice: fallbackNotice, restart: true };
   }
   const page = await executeList({
-    where: tokensToWhere(tagChips), sort: "date",
+    where: tokensToWhere(tagChips, { model: ml.currentModelId() }), sort: "date",
     cursor: cursor?.startsWith("tag:") ? cursor.slice(4) : null, limit: pageSize,
   });
   return { ...page, nextCursor: page.nextCursor ? `tag:${page.nextCursor}` : null, notice: fallbackNotice };

@@ -1,4 +1,5 @@
 import "server-only";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -160,9 +161,64 @@ async function validatePython(): Promise<string> {
   throw new Error("python ≥ 3.10 not found on PATH");
 }
 
+const REQ_FILE = path.join(ML_DIR, "requirements.txt");
+const REQ_STAMP = path.join(ML_VENV, ".requirements.sha256");
+
+function requirementsHash(): string | null {
+  if (!fs.existsSync(REQ_FILE)) return null;
+  return crypto.createHash("sha256").update(fs.readFileSync(REQ_FILE)).digest("hex");
+}
+
+async function installRequirements(py: string, message: string): Promise<void> {
+  log(message);
+  // Invoke via `python -m pip` rather than `bin/pip` so relocated venvs
+  // (whose bin/pip shebang still points at the pre-move path) keep working.
+  const install = spawn(py, ["-m", "pip", "install", "-r", REQ_FILE]);
+  runtime.bootstrapChild = install;
+  install.stdout.on("data", (d: Buffer) => log(d.toString().trim()));
+  install.stderr.on("data", (d: Buffer) => log(d.toString().trim()));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      install.on("error", reject);
+      install.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`pip exited ${code}`))));
+    });
+  } finally {
+    if (runtime.bootstrapChild === install) runtime.bootstrapChild = null;
+  }
+  const hash = requirementsHash();
+  if (hash) {
+    try {
+      fs.writeFileSync(REQ_STAMP, hash + "\n", "utf8");
+    } catch {
+      // non-fatal: next boot will re-verify
+    }
+  }
+  log("dependencies installed");
+}
+
+async function syncVenvRequirements(py: string): Promise<void> {
+  const expected = requirementsHash();
+  if (!expected) return;
+  try {
+    if (fs.existsSync(REQ_STAMP) && fs.readFileSync(REQ_STAMP, "utf8").trim() === expected) return;
+  } catch {
+    // unreadable stamp — re-sync
+  }
+  try {
+    await installRequirements(py, "syncing Python dependencies (requirements.txt updated)…");
+  } catch (e) {
+    // Non-fatal on an already-existing venv: keep the CLIP sidecar bootable even
+    // if PyPI is unreachable or a new optional dependency fails to install.
+    log(`warning: dependency sync failed (${e instanceof Error ? e.message : String(e)}); continuing with existing venv`);
+  }
+}
+
 async function ensureVenv(onProgress?: () => void) {
   const py = await pythonBin();
-  if (fs.existsSync(py)) return;
+  if (fs.existsSync(py)) {
+    await syncVenvRequirements(py);
+    return;
+  }
   // one-time: relocate a legacy data-dir venv instead of re-downloading GBs.
   // bin/python is a symlink to the system interpreter, so it survives the move.
   const legacy = path.join(paths.root, "ml-venv");
@@ -170,7 +226,10 @@ async function ensureVenv(onProgress?: () => void) {
     try {
       fs.renameSync(legacy, ML_VENV);
       log("relocated legacy venv to ml/.venv");
-      if (fs.existsSync(py)) return;
+      if (fs.existsSync(py)) {
+        await syncVenvRequirements(py);
+        return;
+      }
     } catch {
       // cross-device or partial move — fall through and recreate
     }
@@ -178,21 +237,7 @@ async function ensureVenv(onProgress?: () => void) {
   const sysPython = await validatePython();
   log("creating venv…");
   await execFileP(sysPython, ["-m", "venv", ML_VENV]);
-  log("installing dependencies (this downloads several GB on first run)…");
-  const pip = path.join(ML_VENV, "bin", "pip");
-  const install = spawn(pip, ["install", "-r", path.join(ML_DIR, "requirements.txt")]);
-  runtime.bootstrapChild = install;
-  install.stdout.on("data", (d: Buffer) => log(d.toString().trim()));
-  install.stderr.on("data", (d: Buffer) => log(d.toString().trim()));
-  try {
-    await new Promise<void>((resolve, reject) => {
-      install.on("error", reject);
-      install.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`pip exited ${code}`))));
-    });
-  } finally {
-    if (runtime.bootstrapChild === install) runtime.bootstrapChild = null;
-  }
-  log("dependencies installed");
+  await installRequirements(py, "installing dependencies (this downloads several GB on first run)…");
   onProgress?.();
 }
 
@@ -513,7 +558,7 @@ export async function enqueueEmbeddings() {
   }
 }
 
-function currentModelId(): string {
+export function currentModelId(): string {
   const cfg = config.get().ml;
   return `${cfg.model}__${cfg.pretrained}`;
 }
@@ -1165,9 +1210,14 @@ export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: str
 
 export async function reembedAll() {
   runtime.tagGeneration++;
+  const { cancelJob } = await import("./clusters");
+  cancelJob();
   await db.fileEmbedding.deleteMany({});
   await db.tagVector.deleteMany({});
   await db.tagClassifier.deleteMany({});
+  await db.visualClusterMember.deleteMany({});
+  await db.visualCluster.deleteMany({});
+  await db.meta.deleteMany({ where: { key: "visualClusters:meta" } });
   // Run in the background so the tRPC mutation doesn't block for the entire catalog.
   void enqueueEmbeddings();
 }

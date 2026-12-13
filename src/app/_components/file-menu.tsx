@@ -52,6 +52,9 @@ export function useFileContextMenu(
     // depends on state === "ready", and that can happen long after page load
     refetchInterval: (q) => (q.state.data?.enabled && q.state.data.state !== "ready" ? 3000 : false),
   });
+  const visualSummary = api.clusters.summary.useQuery(undefined, {
+    staleTime: 60_000,
+  });
 
   const setQueue = api.queue.set.useMutation({ onSuccess: () => void utils.queue.get.invalidate() });
   const sendTo = api.files.sendTo.useMutation({
@@ -227,6 +230,35 @@ export function useFileContextMenu(
               ]),
             )}`,
           ),
+      });
+    }
+    if (visualSummary.data?.built && visualSummary.data.groupCount > 0) {
+      items.push({
+        label: "Show visual group",
+        onClick: () => {
+          void utils.client.clusters.forFile
+            .query({ fileId: fileIds[0]! })
+            .then((groups) => {
+              const tightest = groups[0];
+              if (!tightest) {
+                notify({ message: "This image isn’t in a visual group yet." });
+                return;
+              }
+              router.push(
+                `/search?q=${encodeURIComponent(
+                  JSON.stringify([
+                    { kind: "cluster", tag: String(tightest.id), negate: false, exact: false, or: false, wildcard: false },
+                  ]),
+                )}`,
+              );
+            })
+            .catch((err: unknown) => {
+              notify({
+                message: err instanceof Error ? err.message : "Could not look up visual group.",
+                error: true,
+              });
+            });
+        },
       });
     }
     if (dests.length > 0) {

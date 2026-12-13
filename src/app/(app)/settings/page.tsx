@@ -1,9 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
 import { ConfirmDialog } from "refr/app/_components/dialog";
+import { useActionFeedback } from "refr/app/_components/action-feedback";
 import { THEMES, ACCENTS, DENSITIES, type Theme, type Accent, type Density } from "refr/lib/themes";
+import { formatRelativeAge, type ClusterStrictness } from "refr/lib/clusters";
 import { Icon } from "refr/app/_components/icon";
 import { Hint } from "refr/app/_components/hint";
 import { TagInput } from "refr/app/_components/tag-input";
@@ -611,6 +613,9 @@ function BackgroundStatus() {
         : false;
     },
   });
+  const clusters = api.clusters.status.useQuery(undefined, {
+    refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
+  });
   const rows: { label: string; detail: string }[] = [];
   if (scan.data?.running) rows.push({ label: "Scan", detail: `${scan.data.phase} — ${scan.data.processed}/${scan.data.total || "?"}` });
   if (thumbs.data?.running) rows.push({ label: "Thumbnails", detail: `${thumbs.data.processed}/${thumbs.data.total || "?"} generated` });
@@ -618,6 +623,9 @@ function BackgroundStatus() {
     rows.push({ label: "ML sidecar", detail: ml.data.state });
   } else if (ml.data?.embeddingRunning) {
     rows.push({ label: "Embeddings", detail: `${ml.data.embedded}/${ml.data.total}` });
+  }
+  if (clusters.data?.running) {
+    rows.push({ label: "Visual groups", detail: `${clusters.data.percent}% — ${clusters.data.message ?? "building…"}` });
   }
   return (
     <div className="rounded-lg p-3 text-xs card">
@@ -667,10 +675,12 @@ function PasswordControls({ hasPassword }: { hasPassword: boolean }) {
 type MlSettings = {
   enabled: boolean; port: number; model: string; pretrained: string;
   tagSuggestionTextWeight: number; tagModel: "auto" | "vector";
+  autoCluster: boolean; clusterStrictness: ClusterStrictness;
 };
 
 function MlControls({ ml }: { ml: MlSettings }) {
   const utils = api.useUtils();
+  const notify = useActionFeedback();
   const patch = api.settings.patch.useMutation({ onSuccess: () => void utils.settings.get.invalidate() });
   const setEnabled = api.ml.setEnabled.useMutation({
     onSuccess: () => {
@@ -679,7 +689,22 @@ function MlControls({ ml }: { ml: MlSettings }) {
     },
   });
   const reembed = api.ml.reembedAll.useMutation({
-    onSuccess: () => void utils.ml.status.invalidate(),
+    onSuccess: () => {
+      void utils.ml.status.invalidate();
+      void utils.clusters.summary.invalidate();
+      void utils.clusters.tree.invalidate();
+      void utils.clusters.status.invalidate();
+      void utils.clusters.readiness.invalidate();
+    },
+  });
+  const rebuildGroups = api.clusters.rebuild.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: () => void utils.clusters.status.invalidate(),
+    onError: (err) => notify({ message: err.message, error: true }),
+  });
+  const cancelGroups = api.clusters.cancel.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: () => void utils.clusters.status.invalidate(),
   });
   const status = api.ml.status.useQuery(undefined, {
     refetchInterval: (q) => {
@@ -687,8 +712,25 @@ function MlControls({ ml }: { ml: MlSettings }) {
       return d?.state === "bootstrapping" || d?.state === "starting" || d?.tags?.warming ? 2000 : false;
     },
   });
+  const vgSummary = api.clusters.summary.useQuery(undefined, { enabled: ml.enabled });
+  const vgStatus = api.clusters.status.useQuery(undefined, {
+    enabled: ml.enabled,
+    refetchInterval: (q) => (q.state.data?.running ? 1500 : false),
+  });
+  const prevVgRunning = useRef(false);
+  useEffect(() => {
+    const running = vgStatus.data?.running ?? false;
+    if (prevVgRunning.current && !running) {
+      void utils.clusters.summary.invalidate();
+      void utils.clusters.tree.invalidate();
+    }
+    prevVgRunning.current = running;
+  }, [vgStatus.data?.running, utils.clusters.summary, utils.clusters.tree]);
+
   const [reembedConfirm, setReembedConfirm] = useState(false);
   const st = status.data;
+  const vg = vgSummary.data;
+  const vgJob = vgStatus.data;
 
   return (
     <div className="flex flex-col gap-3">
@@ -717,6 +759,21 @@ function MlControls({ ml }: { ml: MlSettings }) {
                 {" "}/ {st.tags.total}{st.tags.warming ? " — training…" : ""}
               </b>
             </div>
+          )}
+          {vg && (
+            <div className="kv">
+              <span>Visual groups</span>
+              <b>
+                {vgJob?.running
+                  ? `building… ${vgJob.percent}%`
+                  : vg.built
+                    ? `${vg.groupCount.toLocaleString()} groups${vg.builtAt ? ` (${formatRelativeAge(vg.builtAt)}${vg.staleModel ? " · model changed" : vg.staleStrictness ? " · strictness changed" : vg.staleCount > 0 ? ` · ${vg.staleCount.toLocaleString()} changed` : ""})` : ""}`
+                    : "not built yet"}
+              </b>
+            </div>
+          )}
+          {vgJob?.error && !vgJob.running && (
+            <p className="mt-1.5 text-xs text-danger">{vgJob.error}</p>
           )}
           {(st.state === "bootstrapping" || st.state === "starting") && st.log.length > 0 && (
             <pre className="scroll-thin mt-2 max-h-32 overflow-y-auto text-[10px] text-fg-subtle">
@@ -749,8 +806,52 @@ function MlControls({ ml }: { ml: MlSettings }) {
               <option value="vector">Tag vector only</option>
             </select>
           </label>
-          <div>
+          <label className="flex items-center gap-2 text-sm">
+            Visual grouping
+            <select
+              className="input w-auto"
+              title="Controls how strictly images are grouped in Browse → Visual and Search"
+              value={ml.clusterStrictness}
+              onChange={(e) =>
+                patch.mutate(
+                  { ml: { clusterStrictness: e.target.value as ClusterStrictness } },
+                  {
+                    onSuccess: () => {
+                      void utils.clusters.summary.invalidate();
+                      void utils.clusters.tree.invalidate();
+                    },
+                  },
+                )
+              }
+            >
+              <option value="broad">Broad — include more images per group</option>
+              <option value="balanced">Balanced</option>
+              <option value="tight">Tight — cleaner groups, more unclustered</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={ml.autoCluster}
+              onChange={(e) => patch.mutate({ ml: { autoCluster: e.target.checked } })}
+            />
+            Refresh visual groups after nightly scan
+          </label>
+          <div className="flex flex-wrap gap-2">
             <button className="btn" onClick={() => setReembedConfirm(true)}>Re-embed all</button>
+            {vgJob?.running ? (
+              <button className="btn danger" disabled={cancelGroups.isPending} onClick={() => cancelGroups.mutate()}>
+                Cancel grouping
+              </button>
+            ) : (
+              <button
+                className="btn"
+                disabled={rebuildGroups.isPending || (vg?.currentModelEmbedded ?? 0) < 4}
+                onClick={() => rebuildGroups.mutate()}
+              >
+                {vg?.built ? "Rebuild visual groups" : "Build visual groups"}
+              </button>
+            )}
           </div>
         </>
       )}

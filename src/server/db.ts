@@ -9,6 +9,7 @@ const createPrismaClient = () => {
   });
   void client.$queryRawUnsafe("PRAGMA journal_mode=WAL").catch(() => undefined);
   void client.$queryRawUnsafe("PRAGMA foreign_keys=ON").catch(() => undefined);
+  void client.$queryRawUnsafe("PRAGMA busy_timeout=30000").catch(() => undefined);
   return client;
 };
 
@@ -16,6 +17,12 @@ const globalForPrisma = globalThis as unknown as {
   prisma: ReturnType<typeof createPrismaClient> | undefined;
 };
 
-export const db = globalForPrisma.prisma ?? createPrismaClient();
+// Drop a stale dev singleton after `prisma generate` adds a model while `next dev` is running.
+const cached = globalForPrisma.prisma;
+const hasCurrentSchema = Boolean(cached && "visualCluster" in cached);
+if (cached && !hasCurrentSchema) {
+  void cached.$disconnect().catch(() => undefined);
+}
+export const db = cached && hasCurrentSchema ? cached : createPrismaClient();
 
 if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = db;
