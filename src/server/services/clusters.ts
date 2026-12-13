@@ -670,9 +670,9 @@ export async function rebuild(opts?: { strictness?: ClusterStrictness }): Promis
     }
     if (runtime.child !== child) return;
     runtime.child = null;
-    runtime.running = false;
 
     if (runtime.cancelled) {
+      runtime.running = false;
       runtime.stage = "cancelled";
       runtime.message = "Visual grouping cancelled.";
       runtime.error = null;
@@ -681,19 +681,29 @@ export async function rebuild(opts?: { strictness?: ClusterStrictness }): Promis
     }
 
     if (code === 0 && completed) {
-      runtime.stage = "done";
-      runtime.percent = 100;
-      runtime.error = null;
-      runtime.lastCompletedAt = Date.now();
+      // Finish label propagation BEFORE marking the build complete so the UI's
+      // immediate `clusters.tree` refetch already includes all `*` propagated labels.
+      runtime.stage = "saving";
+      runtime.percent = 96;
+      runtime.message = "Updating group labels…";
       globalForClusters.refrClusterCentroids = undefined;
-      void reconcilePropagatedLabels().catch((e) =>
-        console.error("[clusters] post-build label propagation failed:", e),
-      );
-    } else {
-      runtime.stage = "error";
-      runtime.error = reportedError ?? `Visual grouping exited (${code ?? signal ?? "unknown"})`;
-      runtime.message = runtime.error;
+      void reconcilePropagatedLabels()
+        .catch((e) => console.error("[clusters] post-build label propagation failed:", e))
+        .finally(() => {
+          runtime.running = false;
+          runtime.stage = "done";
+          runtime.percent = 100;
+          runtime.error = null;
+          runtime.lastCompletedAt = Date.now();
+          resolveWaiters();
+        });
+      return;
     }
+
+    runtime.running = false;
+    runtime.stage = "error";
+    runtime.error = reportedError ?? `Visual grouping exited (${code ?? signal ?? "unknown"})`;
+    runtime.message = runtime.error;
     resolveWaiters();
   });
 

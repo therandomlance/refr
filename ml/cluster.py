@@ -687,6 +687,8 @@ def write_canonical_to_db(
     """Atomically replace VisualCluster, VisualClusterMember, and visualClusters:meta in SQLite."""
     conn = sqlite3.connect(db_path, timeout=30.0)
     try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
         with conn:
