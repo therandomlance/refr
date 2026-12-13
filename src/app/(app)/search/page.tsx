@@ -9,14 +9,13 @@ import { TagInput } from "refr/app/_components/tag-input";
 import { useFileContextMenu } from "refr/app/_components/file-menu";
 import { SavedSearches } from "refr/app/_components/saved-searches";
 import { PromptDialog } from "refr/app/_components/dialog";
-import { VisualGroupsStrip } from "refr/app/_components/visual-groups";
 import { commitToken, isVectorToken, parseQuery, serializeQuery, tokenSchema, type Sort, type Token } from "refr/server/services/search";
 import { KEYWORD_HINTS, KEYWORD_NAMES } from "refr/lib/keywords";
 import { useSuggestionActions } from "refr/app/_components/tag-actions";
 import { Icon } from "refr/app/_components/icon";
 import type { SavedNode } from "refr/lib/saved-searches";
 import { thumbUrl } from "refr/lib/thumbs";
-import { UNCLUSTERED_ID, visualGroupTitle, type AdHocRegroupResult, type AdHocVisualGroup } from "refr/lib/clusters";
+import { visualGroupTitle } from "refr/lib/clusters";
 
 function isPositiveClusterToken(t: Token): boolean {
   return t.kind === "cluster" && !t.negate && !t.or && /^\d+$/.test(t.tag) && Number(t.tag) > 0;
@@ -38,8 +37,6 @@ export default function SearchPage() {
   // name of the saved search loaded via "Edit search" — Update overwrites it
   const [editingSaved, setEditingSaved] = useState<string | null>(null);
   const [hideReviewed, setHideReviewed] = useState(false);
-  const [adHocResult, setAdHocResult] = useState<AdHocRegroupResult | null>(null);
-  const [activeAdHoc, setActiveAdHoc] = useState<AdHocVisualGroup | null>(null);
   const fileMenu = useFileContextMenu(selection, setSelection);
   // click-to-edit: the chip leaves the bar and its text goes back into the input;
   // the next commit is inserted where the chip was.
@@ -64,13 +61,6 @@ export default function SearchPage() {
   const suggestTag = tokens.find((t) => t.kind === "tag" && t.tag.startsWith("suggest:"))?.tag.slice("suggest:".length);
   const decisions = useSuggestionActions(suggestTag ?? null);
 
-  // Clear ephemeral ad-hoc grouping when query tokens change
-  const tokensKey = JSON.stringify(tokens);
-  useEffect(() => {
-    setAdHocResult(null);
-    setActiveAdHoc(null);
-  }, [tokensKey]);
-
   // keep ?q= in sync (JSON form — shareable)
   useEffect(() => {
     const p = new URLSearchParams(params.toString());
@@ -91,32 +81,17 @@ export default function SearchPage() {
   }, [params]);
 
   const hasVectorChip = tokens.some(isVectorToken);
+  const hasClusterChip = tokens.some((t) => t.kind === "cluster");
   const hasPositiveClusterChip = tokens.some(isPositiveClusterToken);
   const mlStatus = api.ml.status.useQuery();
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
+    enabled: hasClusterChip,
     staleTime: 60_000,
   });
   const visualById = useMemo(
     () => new Map((visualTreeQ.data?.nodes ?? []).map((n) => [n.id, n])),
     [visualTreeQ.data?.nodes],
   );
-  const visualAvailable =
-    (visualTreeQ.data?.summary.built ?? false) && (visualTreeQ.data?.summary.groupCount ?? 0) > 0;
-  const visualStripEnabled = visualAvailable || mlStatus.data?.state === "ready";
-  const clusterReadinessQ = api.clusters.readiness.useQuery(undefined, {
-    enabled: visualStripEnabled && mlStatus.data?.enabled === true,
-    staleTime: 60_000,
-  });
-  const canRegroup =
-    mlStatus.data?.enabled === true &&
-    (clusterReadinessQ.data
-      ? clusterReadinessQ.data.pythonExists && clusterReadinessQ.data.evocInstalled
-      : mlStatus.data?.state === "ready");
-  const regroupDisabledReason = !mlStatus.data?.enabled
-    ? "Enable Semantic Search in Settings to regroup images."
-    : clusterReadinessQ.data && !clusterReadinessQ.data.evocInstalled
-      ? "EVoC clustering package is not installed yet."
-      : undefined;
 
   // similarity ("Most typical" for groups) is the natural ordering for semantic/similar
   // and visual-group searches; revert to date when neither chip is active.
@@ -162,22 +137,6 @@ export default function SearchPage() {
     },
     [],
   );
-
-  const selectVisualGroupChip = (clusterId: number) => {
-    const chip: Token = {
-      kind: "cluster",
-      tag: String(clusterId),
-      negate: false,
-      exact: false,
-      or: false,
-      wildcard: false,
-    };
-    setTokens((ts) => {
-      // Replace any existing positive visual-group chip so drilling into subgroups stays clean.
-      const rest = ts.filter((t) => !(t.kind === "cluster" && !t.negate && !t.or));
-      return [...rest, chip];
-    });
-  };
 
   const removeChip = (i: number) => {
     if (editAt.current !== null && editAt.current > i) editAt.current--;
@@ -316,28 +275,11 @@ export default function SearchPage() {
         </div>
           }
           header={
-            <>
-              {hasVectorChip && mlStatus.data?.state !== "ready" && (
-                <p role="status" className="state-message">Semantic search is unavailable. Tag filters still work.</p>
-              )}
-              {!hasVectorChip && !suggestTag && (
-                <VisualGroupsStrip
-                  storageKey="refr:search:visual-strip-open"
-                  scope={{ tokens }}
-                  enabled={visualStripEnabled}
-                  hasCanonical={visualAvailable}
-                  canRegroup={canRegroup}
-                  regroupDisabledReason={regroupDisabledReason}
-                  onSelectFacet={(g) => selectVisualGroupChip(g.id)}
-                  adHocResult={adHocResult}
-                  activeAdHocId={activeAdHoc?.id ?? null}
-                  onAdHocChange={setAdHocResult}
-                  onSelectAdHoc={setActiveAdHoc}
-                />
-              )}
-            </>
+            hasVectorChip && mlStatus.data?.state !== "ready" ? (
+              <p role="status" className="state-message">Semantic search is unavailable. Tag filters still work.</p>
+            ) : undefined
           }
-          source={activeAdHoc ? { kind: "ids", ids: activeAdHoc.fileIds } : { kind: "search", tokens }}
+          source={{ kind: "search", tokens }}
           sort={sort}
           onSortChange={setSort}
           selection={selection}
@@ -352,18 +294,6 @@ export default function SearchPage() {
                 <input type="checkbox" checked={hideReviewed} onChange={(e) => setHideReviewed(e.target.checked)} />
                 Hide reviewed thumbnails
               </label>
-            ) : activeAdHoc ? (
-              <span className="chip">
-                {activeAdHoc.id === UNCLUSTERED_ID ? "Unclustered" : visualGroupTitle(activeAdHoc.label)}
-                <button
-                  type="button"
-                  className="x"
-                  aria-label="Show all results"
-                  onClick={() => setActiveAdHoc(null)}
-                >
-                  <Icon name="close" size={12} />
-                </button>
-              </span>
             ) : undefined
           }
           tileActions={
