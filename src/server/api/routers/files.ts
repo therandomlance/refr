@@ -92,7 +92,20 @@ export const filesRouter = createTRPCRouter({
       },
     });
     if (!file) throw new TRPCError({ code: "NOT_FOUND" });
-    return file;
+    return {
+      ...file,
+      size: Number(file.size),
+      mtime: file.mtime.getTime(),
+      addedAt: file.addedAt.getTime(),
+      paths: file.paths.map((p) => ({
+        ...p,
+        size: Number(p.size),
+        mtime: p.mtime.getTime(),
+      })),
+      meta: file.meta
+        ? { ...file.meta, takenAt: file.meta.takenAt?.getTime() ?? null }
+        : null,
+    };
   }),
 
   setMeta: protectedProcedure

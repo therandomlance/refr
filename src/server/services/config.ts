@@ -33,7 +33,7 @@ const configObject = z.object({
     .array(z.union([z.string(), librarySchema]))
     .default([])
     .transform((libs) =>
-      libs.map((l) =>
+      libs.map((l): Library =>
         typeof l === "string"
           ? { path: l }
           : { path: l.path, alias: l.alias },
