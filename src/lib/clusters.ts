@@ -14,16 +14,30 @@ export const clusterTagStatSchema = z.object({
 });
 export type ClusterTagStat = z.infer<typeof clusterTagStatSchema>;
 
+export type VisualGroupLabelSource = "manual" | "propagated" | "auto" | "none";
+
 export type VisualGroupNode = {
   id: number;
   level: number;
   parentId: number | null;
   size: number;
-  /** Auto-detected tag label (e.g. "reference/figure · portrait"), or "" when untagged. */
+  /** Group display label (manual, propagated, or auto-detected from tags), or "" when untitled. */
   label: string;
+  labelSource: VisualGroupLabelSource;
+  /** Present when `labelSource === "propagated"`. */
+  propagatedFrom?: { id: number; score: number };
   topTags: ClusterTagStat[];
   previewIds: string[];
   childIds: number[];
+};
+
+export type SimilarVisualGroup = {
+  id: number;
+  label: string;
+  labelSource: VisualGroupLabelSource;
+  size: number;
+  previewIds: string[];
+  score: number;
 };
 
 export const visualClusterMetaSchema = z.object({
@@ -106,10 +120,20 @@ export function shortenClusterTagLabel(label: string): string {
     .join(" · ");
 }
 
+/** True when a group's visible label was assigned automatically (from tags or nearby-group propagation). */
+export function isAutoVisualGroupLabel(source: VisualGroupLabelSource | undefined): boolean {
+  return source === "auto" || source === "propagated";
+}
+
 /** Human-friendly display title for a visual group (never shows numeric jargon). */
-export function visualGroupTitle(label: string, fallback = "Untitled group"): string {
+export function visualGroupTitle(
+  label: string,
+  fallback = "Untitled group",
+  source?: VisualGroupLabelSource,
+): string {
   const trimmed = label.trim();
   if (!trimmed) return fallback;
+  if (source === "manual" || source === "propagated") return trimmed;
   return shortenClusterTagLabel(trimmed) || fallback;
 }
 

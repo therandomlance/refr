@@ -33,6 +33,10 @@ export const clustersRouter = createTRPCRouter({
     .input(z.object({ fileId: z.string().min(1) }))
     .query(({ input }) => clusters.groupsForFile(input.fileId)),
 
+  similar: protectedProcedure
+    .input(z.object({ clusterId: z.number().int().positive(), limit: z.number().int().min(1).max(24).optional() }))
+    .query(({ input }) => clusters.similarGroups(input.clusterId, input.limit)),
+
   facets: protectedProcedure
     .input(scopeSchema.extend({ limit: z.number().int().min(1).max(40).optional() }))
     .query(({ input }) => clusters.facets(input)),

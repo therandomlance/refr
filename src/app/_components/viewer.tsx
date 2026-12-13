@@ -4,7 +4,7 @@ import { Icon } from "./icon";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "refr/trpc/react";
-import { visualGroupTitle } from "refr/lib/clusters";
+import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
 import { useViewerList } from "./viewer-store";
 import { TagInput } from "./tag-input";
 import { ConfirmDialog } from "./dialog";
@@ -595,8 +595,9 @@ export function Viewer({
                     ))}
                   </div>
                   <div className="min-w-0 flex-1 text-left">
-                    <div className="truncate text-xs font-medium text-fg">
-                      {visualGroupTitle(primary.label)}
+                    <div className={`truncate text-xs font-medium ${isAutoVisualGroupLabel(primary.labelSource) ? "text-fg-muted" : "text-fg"}`}>
+                      {isAutoVisualGroupLabel(primary.labelSource) && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
+                      {visualGroupTitle(primary.label, "Untitled group", primary.labelSource)}
                     </div>
                     <div className="text-[11px] tabular-nums text-fg-subtle">
                       {primary.size.toLocaleString()} images
@@ -613,7 +614,8 @@ export function Viewer({
                         onClick={() => router.push(`/browse/visual/${anc.id}`)}
                       >
                         {i === 0 ? "Broader: " : "Top: "}
-                        {visualGroupTitle(anc.label)} ({anc.size.toLocaleString()})
+                        {isAutoVisualGroupLabel(anc.labelSource) ? "*" : ""}
+                        {visualGroupTitle(anc.label, "Untitled group", anc.labelSource)} ({anc.size.toLocaleString()})
                       </button>
                     ))}
                   </div>

@@ -176,7 +176,9 @@ describe("integrated visual groups", () => {
   afterAll(async () => {
     await db.visualClusterMember.deleteMany({});
     await db.visualCluster.deleteMany({});
-    await db.meta.deleteMany({ where: { key: { in: ["visualClusters:meta", "visualClusters:customLabels"] } } });
+    await db.meta.deleteMany({
+      where: { key: { in: ["visualClusters:meta", "visualClusters:customLabels", "visualClusters:propagatedLabels"] } },
+    });
     await db.file.deleteMany({ where: { id: { startsWith: PREFIX } } });
   });
 
@@ -399,23 +401,31 @@ describe("integrated visual groups", () => {
   });
 
   it("renames any visual group, preserves custom names across tag refreshes, and restores auto-label on blank", async () => {
+    // Initially: 100 has auto tag label, 102 is untitled
+    const initialTree = await clusters.tree();
+    expect(initialTree.nodes.find((n) => n.id === 100)?.labelSource).toBe("auto");
+    expect(initialTree.nodes.find((n) => n.id === 102)?.labelSource).toBe("none");
+
     // Rename an untitled group (102)
     const r1 = await clusters.renameGroup({ clusterId: 102, name: "Warm lighting studies" });
-    expect(r1).toEqual({ clusterId: 102, label: "Warm lighting studies", custom: true });
+    expect(r1).toMatchObject({ clusterId: 102, label: "Warm lighting studies", custom: true });
 
     // Rename an already-titled group (100)
     const r2 = await clusters.renameGroup({ clusterId: 100, name: "Hero Landscapes" });
-    expect(r2).toEqual({ clusterId: 100, label: "Hero Landscapes", custom: true });
+    expect(r2).toMatchObject({ clusterId: 100, label: "Hero Landscapes", custom: true });
 
     const renamedTree = await clusters.tree();
     expect(renamedTree.nodes.find((n) => n.id === 102)?.label).toBe("Warm lighting studies");
+    expect(renamedTree.nodes.find((n) => n.id === 102)?.labelSource).toBe("manual");
     expect(renamedTree.nodes.find((n) => n.id === 100)?.label).toBe("Hero Landscapes");
+    expect(renamedTree.nodes.find((n) => n.id === 100)?.labelSource).toBe("manual");
 
     // Tagging group 102 refreshes topTags but preserves its custom name
     const tagged = await clusters.tagGroup({ clusterId: 102, add: ["vg_moody"], remove: [] });
     const afterTagTree = await clusters.tree();
     const node102 = afterTagTree.nodes.find((n) => n.id === 102);
     expect(node102?.label).toBe("Warm lighting studies");
+    expect(node102?.labelSource).toBe("manual");
     expect(node102?.topTags.some((t) => t.tag === "vg_moody")).toBe(true);
 
     // Clearing the custom name (blank) restores the auto-detected tag label
@@ -428,6 +438,93 @@ describe("integrated visual groups", () => {
     const restored100 = await clusters.renameGroup({ clusterId: 100, name: "" });
     expect(restored100.custom).toBe(false);
     expect(restored100.label).toBe("vg_landscape");
+  });
+
+  it("finds semantically close groups and propagates manual names without overwriting manual labels", async () => {
+    // Seed 2 extra independent root clusters:
+    //   200 (embedding near axis 10) and 201 (near-twin of 200, cosine ~0.99), plus 202 (orthogonal axis 15)
+    const mkVec = (pairs: [number, number][]) => {
+      const a = new Float32Array(8);
+      for (const [idx, val] of pairs) a[idx] = val;
+      let s = 0;
+      for (const x of a) s += x * x;
+      const n = Math.sqrt(s) || 1;
+      for (let i = 0; i < a.length; i++) a[i]! /= n;
+      return new Uint8Array(a.buffer);
+    };
+    const extraFiles: [string, Uint8Array<ArrayBuffer>, number][] = [
+      [`${PREFIX}sim_a`, mkVec([[6, 1.0], [7, 0.05]]), 200],
+      [`${PREFIX}sim_b`, mkVec([[6, 0.99], [7, 0.12]]), 201],
+      [`${PREFIX}sim_c`, mkVec([[5, 1.0]]), 202],
+    ];
+    for (const [fid, vec, cid] of extraFiles) {
+      await db.file.upsert({
+        where: { id: fid },
+        create: { id: fid, size: 100n, mtime: new Date(1_700_000_000_000), width: 100, height: 100, mediaType: "image" },
+        update: {},
+      });
+      await db.fileEmbedding.upsert({
+        where: { fileId: fid },
+        create: { fileId: fid, vector: vec, model: MODEL },
+        update: { vector: vec, model: MODEL },
+      });
+      await db.visualCluster.upsert({
+        where: { id: cid },
+        create: { id: cid, level: 0, parentId: null, size: 1, label: "", topTagsJson: "[]", previewJson: JSON.stringify([fid]) },
+        update: { label: "" },
+      });
+      await db.visualClusterMember.upsert({
+        where: { clusterId_fileId: { clusterId: cid, fileId: fid } },
+        create: { clusterId: cid, fileId: fid, rank: 0 },
+        update: {},
+      });
+    }
+
+    try {
+      // Cluster 200 should list 201 as semantically similar, and NOT orthogonal 202
+      const sims = await clusters.similarGroups(200, 5);
+      expect(sims.some((g) => g.id === 201)).toBe(true);
+      expect(sims.some((g) => g.id === 202)).toBe(false);
+
+      // Manually renaming 200 propagates automatically to 201 (but not distant 202)
+      const renamed = await clusters.renameGroup({ clusterId: 200, name: "Cyberpunk Neon" });
+      expect(renamed.propagatedCount).toBe(1);
+
+      const afterProp = await clusters.tree();
+      const n200 = afterProp.nodes.find((n) => n.id === 200);
+      const n201 = afterProp.nodes.find((n) => n.id === 201);
+      const n202 = afterProp.nodes.find((n) => n.id === 202);
+      expect(n200?.label).toBe("Cyberpunk Neon");
+      expect(n200?.labelSource).toBe("manual");
+      expect(n201?.label).toBe("Cyberpunk Neon");
+      expect(n201?.labelSource).toBe("propagated");
+      expect(n201?.propagatedFrom?.id).toBe(200);
+      expect(n202?.label).toBe("");
+
+      // Clearing a propagated group (201) reverts it and blocks immediate re-propagation
+      const cleared201 = await clusters.renameGroup({ clusterId: 201, name: "" });
+      expect(cleared201.custom).toBe(false);
+      expect(cleared201.label).toBe("");
+      const afterClear201 = await clusters.tree();
+      expect(afterClear201.nodes.find((n) => n.id === 201)?.labelSource).toBe("none");
+
+      // Confirming / manually naming 201 promotes it to manual and protects it from 200's later edits
+      await clusters.renameGroup({ clusterId: 201, name: "Cyberpunk Alley" });
+      await clusters.renameGroup({ clusterId: 200, name: "Cyberpunk City" });
+      const afterProtect = await clusters.tree();
+      expect(afterProtect.nodes.find((n) => n.id === 200)?.label).toBe("Cyberpunk City");
+      expect(afterProtect.nodes.find((n) => n.id === 201)?.label).toBe("Cyberpunk Alley");
+      expect(afterProtect.nodes.find((n) => n.id === 201)?.labelSource).toBe("manual");
+
+      // Clearing 200 & 201 restores clean state
+      await clusters.renameGroup({ clusterId: 200, name: "" });
+      await clusters.renameGroup({ clusterId: 201, name: "" });
+    } finally {
+      await db.visualClusterMember.deleteMany({ where: { clusterId: { in: [200, 201, 202] } } });
+      await db.visualCluster.deleteMany({ where: { id: { in: [200, 201, 202] } } });
+      await db.file.deleteMany({ where: { id: { in: extraFiles.map((f) => f[0]) } } });
+      await db.meta.deleteMany({ where: { key: { in: ["visualClusters:customLabels", "visualClusters:propagatedLabels"] } } });
+    }
   });
 
   it("detects strictness changes and updated embeddings in summary staleness", async () => {

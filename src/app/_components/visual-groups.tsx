@@ -6,17 +6,21 @@ import { Icon } from "./icon";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
 import { thumbUrl } from "refr/lib/thumbs";
 import {
+  isAutoVisualGroupLabel,
   UNCLUSTERED_ID,
   visualGroupTitle,
   type AdHocRegroupResult,
   type AdHocVisualGroup,
   type VisualGroupFacet,
+  type VisualGroupLabelSource,
 } from "refr/lib/clusters";
 import type { Token } from "refr/server/services/search";
 
 /** Clean 2x2 collage card for a visual group (used in Browse -> Visual). */
 export function VisualGroupCard({
   label,
+  labelSource,
+  labelHint,
   count,
   previewIds,
   subgroups = 0,
@@ -25,6 +29,8 @@ export function VisualGroupCard({
   onContextMenu,
 }: {
   label: string;
+  labelSource?: VisualGroupLabelSource;
+  labelHint?: string;
   count: number;
   previewIds: string[];
   subgroups?: number;
@@ -35,7 +41,9 @@ export function VisualGroupCard({
   const thumbs = previewIds.slice(0, 4);
   const collageClass =
     thumbs.length <= 1 ? "c1" : thumbs.length === 2 ? "c2" : thumbs.length === 3 ? "c3" : "c4";
-  const title = unclustered ? "Unclustered" : visualGroupTitle(label);
+  const title = unclustered ? "Unclustered" : visualGroupTitle(label, "Untitled group", labelSource);
+  const isAuto = !unclustered && isAutoVisualGroupLabel(labelSource);
+  const fullTooltip = labelHint ? `${isAuto ? `*${title}` : title} — ${labelHint}` : (label || title);
 
   return (
     <button
@@ -44,7 +52,7 @@ export function VisualGroupCard({
       onClick={onOpen}
       onContextMenu={onContextMenu}
       aria-label={`Open ${title} (${count.toLocaleString()} images)`}
-      title={label || title}
+      title={fullTooltip}
     >
       <div className="vgroup-collage-wrap">
         <div className={`vgroup-collage ${collageClass}`}>
@@ -60,7 +68,16 @@ export function VisualGroupCard({
         <span className="vgroup-count-badge">{count.toLocaleString()}</span>
       </div>
       <div className="vgroup-card-footer flex w-full items-baseline justify-between gap-2 px-2.5 py-2 text-left">
-        <span className={`min-w-0 flex-1 truncate text-[13px] ${unclustered || !label ? "font-medium text-fg-muted" : "font-semibold text-fg"}`}>
+        <span
+          className={`min-w-0 flex-1 truncate text-[13px] ${
+            unclustered || !label
+              ? "font-medium text-fg-muted"
+              : isAuto
+                ? "font-medium text-fg-muted"
+                : "font-semibold text-fg"
+          }`}
+        >
+          {isAuto && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
           {title}
         </span>
         {subgroups > 0 && (

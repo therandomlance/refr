@@ -15,7 +15,7 @@ import { useSuggestionActions } from "refr/app/_components/tag-actions";
 import { Icon } from "refr/app/_components/icon";
 import type { SavedNode } from "refr/lib/saved-searches";
 import { thumbUrl } from "refr/lib/thumbs";
-import { visualGroupTitle } from "refr/lib/clusters";
+import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
 
 function isPositiveClusterToken(t: Token): boolean {
   return t.kind === "cluster" && !t.negate && !t.or && /^\d+$/.test(t.tag) && Number(t.tag) > 0;
@@ -158,7 +158,7 @@ export default function SearchPage() {
     if (clusterTok) {
       if (clusterTok.tag === "unclustered" || clusterTok.tag === "-1") return "Unclustered";
       const node = visualById.get(Number(clusterTok.tag));
-      return node ? visualGroupTitle(node.label) : "Visual group";
+      return node ? visualGroupTitle(node.label, "Visual group", node.labelSource) : "Visual group";
     }
     return "Search";
   };
@@ -217,7 +217,7 @@ export default function SearchPage() {
               t.kind === "cluster"
                 ? t.tag === "unclustered" || t.tag === "-1"
                   ? "Unclustered"
-                  : visualGroupTitle(clusterNode?.label ?? "", "Visual group")
+                  : `${isAutoVisualGroupLabel(clusterNode?.labelSource) ? "*" : ""}${visualGroupTitle(clusterNode?.label ?? "", "Visual group", clusterNode?.labelSource)}`
                 : "";
             return (
               <span key={i} className="chip">

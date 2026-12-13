@@ -29,8 +29,10 @@ import {
   type AdHocVisualGroup,
   type ClusterStrictness,
   type ClusterTagStat,
+  type SimilarVisualGroup,
   type VisualGroupFacet,
   type VisualGroupJobStatus,
+  type VisualGroupLabelSource,
   type VisualGroupNode,
   type VisualGroupSummary,
 } from "refr/lib/clusters";
@@ -39,10 +41,19 @@ const ML_DIR = path.resolve(process.cwd(), "ml");
 const ML_VENV = path.join(ML_DIR, ".venv");
 const META_KEY = "visualClusters:meta";
 const CUSTOM_LABELS_KEY = "visualClusters:customLabels";
+const PROPAGATED_LABELS_KEY = "visualClusters:propagatedLabels";
 const QUERY_CHUNK = 500;
 const MIN_CLUSTER_FILES = 4;
 const REGROUP_MAX_FILES = 25_000;
 const REGROUP_TIMEOUT_MS = 120_000;
+const CENTROID_SAMPLE_LIMIT = 32;
+/** Semantic thresholds for propagating a manual group name to non-ancestor/non-descendant neighbors. */
+const PROPAGATE_CENTERED_MIN = 0.65;
+const PROPAGATE_RAW_MIN = 0.80;
+const PROPAGATE_SMALL_RAW_MIN = 0.85;
+/** Minimum centered cosine similarity to surface a group in the "Similar groups" browser strip. */
+const SIMILAR_CENTERED_MIN = 0.40;
+const SIMILAR_RAW_MIN = 0.60;
 
 type ClusterRuntime = {
   running: boolean;
@@ -59,9 +70,17 @@ type ClusterRuntime = {
   waiters: (() => void)[];
 };
 
+type CentroidCache = {
+  stamp: string;
+  raw: Map<number, Float32Array>;
+  centered: Map<number, Float32Array>;
+  useCentered: boolean;
+};
+
 const globalForClusters = globalThis as typeof globalThis & {
   refrClusterJob?: ClusterRuntime;
   refrClusterSchemaReady?: boolean;
+  refrClusterCentroids?: CentroidCache;
 };
 
 /** Ensure VisualCluster tables exist even if `next dev` hot-reloaded without re-running boot migrations. */
@@ -282,25 +301,49 @@ type ClusterRow = {
   previewJson: string;
 };
 
+type PropagatedEntry = { label: string; fromId: number; score: number };
+type PropagatedStore = { entries: Record<string, PropagatedEntry>; blocked: number[] };
+
+function resolveLabelMeta(
+  id: number,
+  label: string,
+  customLabels: Record<string, string>,
+  propagated: PropagatedStore,
+): { labelSource: VisualGroupLabelSource; propagatedFrom?: { id: number; score: number } } {
+  const key = String(id);
+  if (customLabels[key]) return { labelSource: "manual" };
+  const prop = propagated.entries[key];
+  if (prop && label.trim()) {
+    return { labelSource: "propagated", propagatedFrom: { id: prop.fromId, score: prop.score } };
+  }
+  if (label.trim()) return { labelSource: "auto" };
+  return { labelSource: "none" };
+}
+
 export async function tree(): Promise<{ summary: VisualGroupSummary; nodes: VisualGroupNode[] }> {
   await ensureTables();
-  const [sum, rows] = await Promise.all([
+  const [sum, rows, customLabels, propagated] = await Promise.all([
     summary(),
     db.$queryRawUnsafe<ClusterRow[]>(
       `SELECT id, level, parentId, size, label, topTagsJson, previewJson
        FROM VisualCluster
        ORDER BY level ASC, size DESC, id ASC`,
     ),
+    loadCustomLabels(),
+    loadPropagatedStore(),
   ]);
 
   const byId = new Map<number, VisualGroupNode>();
   const nodes: VisualGroupNode[] = rows.map((r) => {
+    const id = Number(r.id);
+    const meta = resolveLabelMeta(id, r.label, customLabels, propagated);
     const node: VisualGroupNode = {
-      id: Number(r.id),
+      id,
       level: Number(r.level),
       parentId: r.parentId === null ? null : Number(r.parentId),
       size: Number(r.size),
       label: r.label,
+      ...meta,
       topTags: safeParseJson<ClusterTagStat[]>(r.topTagsJson, []),
       previewIds: safeParseJson<string[]>(r.previewJson, []),
       childIds: [],
@@ -321,24 +364,33 @@ export async function tree(): Promise<{ summary: VisualGroupSummary; nodes: Visu
 /** Visual groups containing `fileId`, ordered tightest/finest -> broadest. */
 export async function groupsForFile(fileId: string): Promise<VisualGroupNode[]> {
   await ensureTables();
-  const rows = await db.$queryRawUnsafe<ClusterRow[]>(
-    `SELECT vc.id, vc.level, vc.parentId, vc.size, vc.label, vc.topTagsJson, vc.previewJson
-     FROM VisualClusterMember vcm
-     JOIN VisualCluster vc ON vc.id = vcm.clusterId
-     WHERE vcm.fileId = ?
-     ORDER BY vc.level DESC, vc.size ASC`,
-    fileId,
-  );
-  return rows.map((r) => ({
-    id: Number(r.id),
-    level: Number(r.level),
-    parentId: r.parentId === null ? null : Number(r.parentId),
-    size: Number(r.size),
-    label: r.label,
-    topTags: safeParseJson<ClusterTagStat[]>(r.topTagsJson, []),
-    previewIds: safeParseJson<string[]>(r.previewJson, []),
-    childIds: [],
-  }));
+  const [rows, customLabels, propagated] = await Promise.all([
+    db.$queryRawUnsafe<ClusterRow[]>(
+      `SELECT vc.id, vc.level, vc.parentId, vc.size, vc.label, vc.topTagsJson, vc.previewJson
+       FROM VisualClusterMember vcm
+       JOIN VisualCluster vc ON vc.id = vcm.clusterId
+       WHERE vcm.fileId = ?
+       ORDER BY vc.level DESC, vc.size ASC`,
+      fileId,
+    ),
+    loadCustomLabels(),
+    loadPropagatedStore(),
+  ]);
+  return rows.map((r) => {
+    const id = Number(r.id);
+    const meta = resolveLabelMeta(id, r.label, customLabels, propagated);
+    return {
+      id,
+      level: Number(r.level),
+      parentId: r.parentId === null ? null : Number(r.parentId),
+      size: Number(r.size),
+      label: r.label,
+      ...meta,
+      topTags: safeParseJson<ClusterTagStat[]>(r.topTagsJson, []),
+      previewIds: safeParseJson<string[]>(r.previewJson, []),
+      childIds: [],
+    };
+  });
 }
 
 // ---------------------------------------------------------------- facets for Search / Browse
@@ -633,6 +685,10 @@ export async function rebuild(opts?: { strictness?: ClusterStrictness }): Promis
       runtime.percent = 100;
       runtime.error = null;
       runtime.lastCompletedAt = Date.now();
+      globalForClusters.refrClusterCentroids = undefined;
+      void reconcilePropagatedLabels().catch((e) =>
+        console.error("[clusters] post-build label propagation failed:", e),
+      );
     } else {
       runtime.stage = "error";
       runtime.error = reportedError ?? `Visual grouping exited (${code ?? signal ?? "unknown"})`;
@@ -928,11 +984,294 @@ async function saveCustomLabels(labels: Record<string, string>): Promise<void> {
   });
 }
 
-/** Manually rename any visual group (or pass empty string to restore auto-labeling). */
+async function loadPropagatedStore(): Promise<PropagatedStore> {
+  const row = await db.meta.findUnique({ where: { key: PROPAGATED_LABELS_KEY } });
+  if (!row) return { entries: {}, blocked: [] };
+  const parsed = safeParseJson<unknown>(row.value, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { entries: {}, blocked: [] };
+  const obj = parsed as { entries?: unknown; blocked?: unknown };
+  const entries: Record<string, PropagatedEntry> = {};
+  if (obj.entries && typeof obj.entries === "object" && !Array.isArray(obj.entries)) {
+    for (const [k, v] of Object.entries(obj.entries as Record<string, unknown>)) {
+      if (!/^\d+$/.test(k) || !v || typeof v !== "object" || Array.isArray(v)) continue;
+      const e = v as { label?: unknown; fromId?: unknown; score?: unknown };
+      if (typeof e.label === "string" && e.label.trim() && typeof e.fromId === "number" && typeof e.score === "number") {
+        entries[k] = { label: e.label.trim(), fromId: e.fromId, score: e.score };
+      }
+    }
+  }
+  const blocked = Array.isArray(obj.blocked)
+    ? [...new Set(obj.blocked.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0))]
+    : [];
+  return { entries, blocked };
+}
+
+async function savePropagatedStore(store: PropagatedStore): Promise<void> {
+  if (Object.keys(store.entries).length === 0 && store.blocked.length === 0) {
+    await db.meta.deleteMany({ where: { key: PROPAGATED_LABELS_KEY } });
+    return;
+  }
+  const value = JSON.stringify(store);
+  await db.meta.upsert({
+    where: { key: PROPAGATED_LABELS_KEY },
+    create: { key: PROPAGATED_LABELS_KEY, value },
+    update: { value },
+  });
+}
+
+function normalizeVec(v: Float32Array): Float32Array {
+  let normSq = 0;
+  for (const x of v) normSq += x * x;
+  const norm = Math.sqrt(normSq);
+  if (norm > 1e-12) {
+    for (let i = 0; i < v.length; i++) v[i]! /= norm;
+  }
+  return v;
+}
+
+function dotVec(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += a[i]! * b[i]!;
+  return sum;
+}
+
+function bufferToFloat32(buf: Buffer | Uint8Array): Float32Array {
+  const out = new Float32Array(Math.floor(buf.byteLength / 4));
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  for (let i = 0; i < out.length; i++) out[i] = view.getFloat32(i * 4, true);
+  return out;
+}
+
+function areClusterRelatives(a: number, b: number, parentOf: Map<number, number | null>): boolean {
+  if (a === b) return true;
+  let cur: number | null = a;
+  const seen = new Set<number>();
+  while (cur !== null && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur === b) return true;
+    cur = parentOf.get(cur) ?? null;
+  }
+  cur = b;
+  seen.clear();
+  while (cur !== null && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur === a) return true;
+    cur = parentOf.get(cur) ?? null;
+  }
+  return false;
+}
+
+async function getClusterCentroids(): Promise<CentroidCache> {
+  await ensureTables();
+  const metaRow = await db.meta.findUnique({ where: { key: META_KEY } });
+  const parsedMeta = metaRow ? visualClusterMetaSchema.safeParse(safeParseJson(metaRow.value, null)) : null;
+  const model = parsedMeta?.success ? parsedMeta.data.model : currentModelId();
+  const countRow = await db.$queryRawUnsafe<{ c: bigint | number }[]>(`SELECT COUNT(*) AS c FROM VisualCluster`);
+  const groupCount = Number(countRow[0]?.c ?? 0);
+  const stamp = `${model}|${parsedMeta?.success ? parsedMeta.data.builtAt : 0}|${groupCount}`;
+
+  if (globalForClusters.refrClusterCentroids?.stamp === stamp) {
+    return globalForClusters.refrClusterCentroids;
+  }
+
+  const rows = await db.$queryRawUnsafe<{ clusterId: number; vector: Buffer }[]>(
+    `SELECT vcm.clusterId AS clusterId, fe.vector AS vector
+     FROM VisualClusterMember vcm
+     JOIN FileEmbedding fe ON fe.fileId = vcm.fileId
+     WHERE vcm.rank < ? AND fe.model = ?`,
+    CENTROID_SAMPLE_LIMIT,
+    model,
+  );
+
+  const sums = new Map<number, Float32Array>();
+  let dim = 0;
+  for (const row of rows) {
+    const vec = bufferToFloat32(row.vector);
+    if (vec.length === 0) continue;
+    if (dim === 0) dim = vec.length;
+    if (vec.length !== dim) continue;
+    const cid = Number(row.clusterId);
+    let acc = sums.get(cid);
+    if (!acc) {
+      acc = new Float32Array(dim);
+      sums.set(cid, acc);
+    }
+    for (let i = 0; i < dim; i++) acc[i]! += vec[i]!;
+  }
+
+  const raw = new Map<number, Float32Array>();
+  for (const [cid, acc] of sums) {
+    raw.set(cid, normalizeVec(acc));
+  }
+
+  const centered = new Map<number, Float32Array>();
+  const useCentered = raw.size >= 4 && dim > 0;
+  if (useCentered) {
+    const mean = new Float32Array(dim);
+    for (const v of raw.values()) {
+      for (let i = 0; i < dim; i++) mean[i]! += v[i]!;
+    }
+    for (let i = 0; i < dim; i++) mean[i]! /= raw.size;
+    for (const [cid, v] of raw) {
+      const shifted = new Float32Array(dim);
+      for (let i = 0; i < dim; i++) shifted[i] = v[i]! - mean[i]!;
+      centered.set(cid, normalizeVec(shifted));
+    }
+  } else {
+    for (const [cid, v] of raw) centered.set(cid, v);
+  }
+
+  const cache: CentroidCache = { stamp, raw, centered, useCentered };
+  globalForClusters.refrClusterCentroids = cache;
+  return cache;
+}
+
+/** Find non-ancestor, non-descendant visual groups semantically close to `clusterId`. */
+export async function similarGroups(clusterId: number, limit = 8): Promise<SimilarVisualGroup[]> {
+  await ensureTables();
+  const capped = Math.max(1, Math.min(limit, 24));
+  const [centroids, rows, customLabels, propagated] = await Promise.all([
+    getClusterCentroids(),
+    db.$queryRawUnsafe<ClusterRow[]>(
+      `SELECT id, level, parentId, size, label, topTagsJson, previewJson FROM VisualCluster`,
+    ),
+    loadCustomLabels(),
+    loadPropagatedStore(),
+  ]);
+
+  const targetRaw = centroids.raw.get(clusterId);
+  const targetCentered = centroids.centered.get(clusterId);
+  if (!targetRaw || !targetCentered) return [];
+
+  const parentOf = new Map<number, number | null>();
+  const byId = new Map<number, ClusterRow>();
+  for (const r of rows) {
+    const id = Number(r.id);
+    parentOf.set(id, r.parentId === null ? null : Number(r.parentId));
+    byId.set(id, r);
+  }
+
+  const scored: { id: number; score: number }[] = [];
+  for (const [otherId, otherRaw] of centroids.raw) {
+    if (areClusterRelatives(clusterId, otherId, parentOf)) continue;
+    const rawSim = dotVec(targetRaw, otherRaw);
+    const centeredSim = dotVec(targetCentered, centroids.centered.get(otherId)!);
+    const passes = centroids.useCentered
+      ? centeredSim >= SIMILAR_CENTERED_MIN && rawSim >= SIMILAR_RAW_MIN
+      : rawSim >= SIMILAR_RAW_MIN;
+    if (!passes) continue;
+    scored.push({ id: otherId, score: centroids.useCentered ? centeredSim : rawSim });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.id - b.id);
+  const out: SimilarVisualGroup[] = [];
+  for (const item of scored.slice(0, capped)) {
+    const r = byId.get(item.id);
+    if (!r) continue;
+    const meta = resolveLabelMeta(item.id, r.label, customLabels, propagated);
+    out.push({
+      id: item.id,
+      label: r.label,
+      labelSource: meta.labelSource,
+      size: Number(r.size),
+      previewIds: safeParseJson<string[]>(r.previewJson, []),
+      score: Math.round(item.score * 1000) / 1000,
+    });
+  }
+  return out;
+}
+
+/**
+ * Recompute all propagated group labels from the current set of manual (`customLabels`) groups.
+ * Manual labels are never overwritten; blocked groups stay on their automatic tag label;
+ * groups that previously had a propagated label and no longer match any manual neighbor
+ * are restored to their automatic tag label.
+ */
+async function reconcilePropagatedLabels(
+  customLabelsArg?: Record<string, string>,
+  propagatedArg?: PropagatedStore,
+): Promise<{ nextEntries: Record<string, PropagatedEntry>; updatedIds: number[] }> {
+  await ensureTables();
+  const [customLabels, prevStore, centroids, rows] = await Promise.all([
+    customLabelsArg ? Promise.resolve(customLabelsArg) : loadCustomLabels(),
+    propagatedArg ? Promise.resolve(propagatedArg) : loadPropagatedStore(),
+    getClusterCentroids(),
+    db.$queryRawUnsafe<{ id: number; parentId: number | null; label: string }[]>(
+      `SELECT id, parentId, label FROM VisualCluster`,
+    ),
+  ]);
+
+  const parentOf = new Map<number, number | null>();
+  const currentLabelById = new Map<number, string>();
+  for (const r of rows) {
+    const id = Number(r.id);
+    parentOf.set(id, r.parentId === null ? null : Number(r.parentId));
+    currentLabelById.set(id, r.label);
+  }
+
+  const manualIds = Object.keys(customLabels)
+    .map(Number)
+    .filter((id) => parentOf.has(id) && centroids.raw.has(id));
+  const blockedSet = new Set(prevStore.blocked.filter((id) => parentOf.has(id) && !customLabels[String(id)]));
+  const nextEntries: Record<string, PropagatedEntry> = {};
+
+  if (manualIds.length > 0) {
+    for (const targetId of parentOf.keys()) {
+      const targetKey = String(targetId);
+      if (customLabels[targetKey] || blockedSet.has(targetId)) continue;
+      const targetRaw = centroids.raw.get(targetId);
+      const targetCentered = centroids.centered.get(targetId);
+      if (!targetRaw || !targetCentered) continue;
+
+      let best: PropagatedEntry | null = null;
+      for (const srcId of manualIds) {
+        if (areClusterRelatives(srcId, targetId, parentOf)) continue;
+        const rawSim = dotVec(centroids.raw.get(srcId)!, targetRaw);
+        const centeredSim = dotVec(centroids.centered.get(srcId)!, targetCentered);
+        const qualifies = centroids.useCentered
+          ? centeredSim >= PROPAGATE_CENTERED_MIN && rawSim >= PROPAGATE_RAW_MIN
+          : rawSim >= PROPAGATE_SMALL_RAW_MIN;
+        if (!qualifies) continue;
+        const score = Math.round((centroids.useCentered ? centeredSim : rawSim) * 1000) / 1000;
+        if (!best || score > best.score || (score === best.score && srcId < best.fromId)) {
+          best = { label: customLabels[String(srcId)]!, fromId: srcId, score };
+        }
+      }
+      if (best) nextEntries[targetKey] = best;
+    }
+  }
+
+  const nextStore: PropagatedStore = { entries: nextEntries, blocked: [...blockedSet] };
+  await savePropagatedStore(nextStore);
+
+  const updatedIds: number[] = [];
+  for (const [key, entry] of Object.entries(nextEntries)) {
+    const cid = Number(key);
+    if (currentLabelById.get(cid) !== entry.label) {
+      await db.$executeRawUnsafe(`UPDATE VisualCluster SET label = ? WHERE id = ?`, entry.label, cid);
+      updatedIds.push(cid);
+    }
+  }
+
+  // Any group that used to have a propagated label and no longer does (and isn't manual)
+  // reverts to its automatic tag-derived label.
+  for (const key of Object.keys(prevStore.entries)) {
+    const cid = Number(key);
+    if (!parentOf.has(cid) || customLabels[key] || nextEntries[key]) continue;
+    await refreshGroupTagSummary(cid, parentOf.get(cid) ?? null);
+    updatedIds.push(cid);
+  }
+
+  return { nextEntries, updatedIds };
+}
+
+/** Manually rename any visual group (or pass empty string to restore auto-labeling),
+ *  automatically propagating manual names to semantically close non-manual neighbors. */
 export async function renameGroup(input: {
   clusterId: number;
   name: string;
-}): Promise<{ clusterId: number; label: string; custom: boolean }> {
+}): Promise<{ clusterId: number; label: string; custom: boolean; propagatedCount: number }> {
   await ensureTables();
   const exists = await db.$queryRawUnsafe<{ id: number }[]>(
     `SELECT id FROM VisualCluster WHERE id = ?`,
@@ -943,28 +1282,40 @@ export async function renameGroup(input: {
   }
 
   const trimmed = input.name.trim();
-  const labels = await loadCustomLabels();
+  const [labels, propagated] = await Promise.all([loadCustomLabels(), loadPropagatedStore()]);
   const key = String(input.clusterId);
+  const wasManual = Boolean(labels[key]);
+  const wasPropagated = Boolean(propagated.entries[key]);
 
   if (trimmed.length > 0) {
     labels[key] = trimmed;
+    const nextPropagated: PropagatedStore = {
+      entries: propagated.entries,
+      blocked: propagated.blocked.filter((id) => id !== input.clusterId),
+    };
     await saveCustomLabels(labels);
     await db.$executeRawUnsafe(
       `UPDATE VisualCluster SET label = ? WHERE id = ?`,
       trimmed,
       input.clusterId,
     );
-    return { clusterId: input.clusterId, label: trimmed, custom: true };
+    const { nextEntries } = await reconcilePropagatedLabels(labels, nextPropagated);
+    const propagatedCount = Object.values(nextEntries).filter((e) => e.fromId === input.clusterId).length;
+    return { clusterId: input.clusterId, label: trimmed, custom: true, propagatedCount };
   }
 
   delete labels[key];
   await saveCustomLabels(labels);
+  const blocked = !wasManual && wasPropagated
+    ? [...new Set([...propagated.blocked, input.clusterId])]
+    : propagated.blocked;
+  await reconcilePropagatedLabels(labels, { entries: propagated.entries, blocked });
   await refreshGroupTagSummary(input.clusterId);
   const rows = await db.$queryRawUnsafe<{ label: string }[]>(
     `SELECT label FROM VisualCluster WHERE id = ?`,
     input.clusterId,
   );
-  return { clusterId: input.clusterId, label: rows[0]?.label ?? "", custom: false };
+  return { clusterId: input.clusterId, label: rows[0]?.label ?? "", custom: false, propagatedCount: 0 };
 }
 
 /** Add/remove tags on an explicit list of files and refresh affected cluster labels. */
@@ -1129,12 +1480,12 @@ async function refreshGroupTagSummary(clusterId: number, parentId: number | null
     labelParts = pickParts(qualifying);
   }
 
-  const customLabels = await loadCustomLabels();
-  const customLabel = customLabels[String(clusterId)];
+  const [customLabels, propagated] = await Promise.all([loadCustomLabels(), loadPropagatedStore()]);
+  const overrideLabel = customLabels[String(clusterId)] ?? propagated.entries[String(clusterId)]?.label;
 
   await db.$executeRawUnsafe(
     `UPDATE VisualCluster SET label = ?, topTagsJson = ? WHERE id = ?`,
-    customLabel ?? labelParts.join(" · "),
+    overrideLabel ?? labelParts.join(" · "),
     JSON.stringify(topTags),
     clusterId,
   );

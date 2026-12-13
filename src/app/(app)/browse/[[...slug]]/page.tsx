@@ -18,6 +18,7 @@ import { staticSuggestionOptions, useSuggestionActions } from "refr/app/_compone
 import { SIZE_SCALE } from "refr/lib/grid-rows";
 import { thumbUrl } from "refr/lib/thumbs";
 import {
+  isAutoVisualGroupLabel,
   UNCLUSTERED_ID,
   visualGroupTitle,
   type AdHocRegroupResult,
@@ -100,6 +101,7 @@ export default function BrowsePage() {
   const [visualMenu, setVisualMenu] = useState<{ clusterId: number; x: number; y: number } | null>(null);
   const [rootCardLimit, setRootCardLimit] = useState(60);
   const [showAllSubgroups, setShowAllSubgroups] = useState(false);
+  const [similarGroupsOpen, setSimilarGroupsOpen] = usePersistentBoolean("refr:browse:similar-groups-open", () => false);
 
   // In-place ad-hoc regrouping & recursive state for Tags/Folders mode
   const [includeKids, setIncludeKids] = useState(true);
@@ -231,9 +233,12 @@ export default function BrowsePage() {
       void utils.clusters.tree.invalidate();
       void utils.clusters.facets.invalidate();
       void utils.clusters.forFile.invalidate();
+      void utils.clusters.similar.invalidate();
       notify({
         message: r.custom
-          ? `Renamed group to “${r.label}”.`
+          ? r.propagatedCount > 0
+            ? `Renamed group to “${r.label}” (auto-labeled ${r.propagatedCount} similar ${r.propagatedCount === 1 ? "group" : "groups"}).`
+            : `Renamed group to “${r.label}”.`
           : r.label
             ? `Restored automatic name “${r.label}”.`
             : "Cleared custom group name.",
@@ -284,12 +289,29 @@ export default function BrowsePage() {
       .filter((n): n is VisualGroupNode => n !== undefined);
   }, [selectedVisualNode, visualById]);
 
+  const labelHintFor = useCallback(
+    (n: VisualGroupNode): string => {
+      if (n.labelSource === "manual") return "Manually named";
+      if (n.labelSource === "propagated") {
+        const src = n.propagatedFrom ? visualById.get(n.propagatedFrom.id) : undefined;
+        const pct = n.propagatedFrom ? Math.round(n.propagatedFrom.score * 100) : null;
+        const srcName = src ? visualGroupTitle(src.label, "another group", src.labelSource) : "a similar group";
+        return `Auto-labeled from “${srcName}”${pct !== null ? ` (${pct}% match)` : ""}`;
+      }
+      if (n.labelSource === "auto") return "Auto-labeled from tags";
+      return "Untitled group";
+    },
+    [visualById],
+  );
+
   const visualTreeRoots: TreeNodeData[] = useMemo(() => {
     const out: TreeNodeData[] = visualRoots.map((n) => ({
-      name: visualGroupTitle(n.label),
+      name: visualGroupTitle(n.label, "Untitled group", n.labelSource),
       key: String(n.id),
       count: n.size,
       thumbId: n.previewIds[0],
+      autoLabel: isAutoVisualGroupLabel(n.labelSource),
+      tooltip: `${isAutoVisualGroupLabel(n.labelSource) ? "*" : ""}${visualGroupTitle(n.label, "Untitled group", n.labelSource)} — ${labelHintFor(n)}`,
       hasChildren: n.childIds.length > 0,
     }));
     if (visualSummary && visualSummary.unclusteredCount > 0) {
@@ -302,7 +324,7 @@ export default function BrowsePage() {
       });
     }
     return out;
-  }, [visualRoots, visualSummary]);
+  }, [visualRoots, visualSummary, labelHintFor]);
 
   const visualChildren = useCallback(
     async (key: string): Promise<TreeNodeData[]> => {
@@ -314,14 +336,16 @@ export default function BrowsePage() {
         .map((cid) => visualById.get(cid))
         .filter((n): n is VisualGroupNode => n !== undefined)
         .map((n) => ({
-          name: visualGroupTitle(n.label),
+          name: visualGroupTitle(n.label, "Untitled group", n.labelSource),
           key: `${key}/${n.id}`,
           count: n.size,
           thumbId: n.previewIds[0],
+          autoLabel: isAutoVisualGroupLabel(n.labelSource),
+          tooltip: `${isAutoVisualGroupLabel(n.labelSource) ? "*" : ""}${visualGroupTitle(n.label, "Untitled group", n.labelSource)} — ${labelHintFor(n)}`,
           hasChildren: n.childIds.length > 0,
         }));
     },
-    [visualById],
+    [visualById, labelHintFor],
   );
 
   const tagChildren = useCallback(
@@ -395,7 +419,7 @@ export default function BrowsePage() {
   const visualCrumbs = useMemo(() => {
     if (mode !== "visual" || selectedVisualId === null) return [];
     if (selectedVisualId === UNCLUSTERED_ID) {
-      return [{ label: "Unclustered", key: "unclustered" }];
+      return [{ label: "Unclustered", autoLabel: false, hint: "", key: "unclustered" }];
     }
     const chain: VisualGroupNode[] = [];
     let cur: number | null = selectedVisualId;
@@ -407,8 +431,13 @@ export default function BrowsePage() {
       chain.unshift(node);
       cur = node.parentId;
     }
-    return chain.map((n) => ({ label: visualGroupTitle(n.label), key: visualKeyFor(n.id) }));
-  }, [mode, selectedVisualId, visualById, visualKeyFor]);
+    return chain.map((n) => ({
+      label: visualGroupTitle(n.label, "Untitled group", n.labelSource),
+      autoLabel: isAutoVisualGroupLabel(n.labelSource),
+      hint: labelHintFor(n),
+      key: visualKeyFor(n.id),
+    }));
+  }, [mode, selectedVisualId, visualById, visualKeyFor, labelHintFor]);
 
   const crumbs = selected && mode !== "visual" ? selected.split("/").filter(Boolean) : [];
   const crumbPath = (i: number) => {
@@ -440,6 +469,14 @@ export default function BrowsePage() {
     selectedVisualId > 0 &&
     !visualTreeQ.isLoading &&
     selectedVisualNode === null;
+  const similarGroupsQ = api.clusters.similar.useQuery(
+    { clusterId: selectedVisualId ?? 1, limit: 8 },
+    {
+      enabled: mode === "visual" && selectedVisualId !== null && selectedVisualId > 0 && !missingVisualGroup,
+      staleTime: 60_000,
+    },
+  );
+  const similarGroupsList = similarGroupsQ.data ?? [];
 
   // Active MediaGrid source (handles Tags, Folders, Visual, and active in-place ad-hoc regroup)
   const gridSource: GridSource = useMemo(() => {
@@ -465,7 +502,7 @@ export default function BrowsePage() {
   const visualTitleFor = (cid: number) => {
     if (cid === UNCLUSTERED_ID) return "Unclustered";
     const node = visualById.get(cid);
-    return node ? visualGroupTitle(node.label) : "Visual group";
+    return node ? visualGroupTitle(node.label, "Untitled group", node.labelSource) : "Visual group";
   };
 
   const visualPreviewFor = (cid: number): string[] | undefined => {
@@ -607,8 +644,10 @@ export default function BrowsePage() {
                       <span className="text-fg-subtle"><Icon name="right" size={12} /></span>
                       <button
                         className={`crumb ${i === visualCrumbs.length - 1 ? "current" : ""}`}
+                        title={c.hint || undefined}
                         onClick={() => selectNode(c.key)}
                       >
+                        {c.autoLabel && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
                         {c.label}
                       </button>
                     </span>
@@ -629,6 +668,27 @@ export default function BrowsePage() {
 
           {mode === "visual" && selectedVisualId !== null && !missingVisualGroup && (
             <div className="flex flex-wrap items-center gap-1.5">
+              {selectedVisualNode?.label &&
+                isAutoVisualGroupLabel(selectedVisualNode.labelSource) && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={renameGroupM.isPending}
+                    onClick={() =>
+                      renameGroupM.mutate({
+                        clusterId: selectedVisualNode.id,
+                        name: visualGroupTitle(
+                          selectedVisualNode.label,
+                          "",
+                          selectedVisualNode.labelSource,
+                        ),
+                      })
+                    }
+                    title={`Apply “${visualGroupTitle(selectedVisualNode.label, "", selectedVisualNode.labelSource)}” manually (locks the name and propagates to similar groups)`}
+                  >
+                    <Icon name="check" size={14} /> Confirm name
+                  </button>
+                )}
               {selectedVisualId > 0 && (
                 <button
                   type="button"
@@ -712,6 +772,8 @@ export default function BrowsePage() {
                     <VisualGroupCard
                       key={g.id}
                       label={g.label}
+                      labelSource={g.labelSource}
+                      labelHint={labelHintFor(g)}
                       count={g.size}
                       previewIds={g.previewIds}
                       subgroups={g.childIds.length}
@@ -834,6 +896,58 @@ export default function BrowsePage() {
             }
             header={
               <>
+                {mode === "visual" && selectedVisualId !== null && selectedVisualId > 0 && similarGroupsList.length > 0 && (
+                  <div className="mb-2 mt-1 rounded card">
+                    <div className="flex items-center gap-2 px-3 py-2 text-xs font-semibold">
+                      <button
+                        type="button"
+                        className="hover:underline"
+                        aria-expanded={similarGroupsOpen}
+                        onClick={() => setSimilarGroupsOpen(!similarGroupsOpen)}
+                      >
+                        <Icon name={similarGroupsOpen ? "down" : "right"} /> Similar groups
+                      </button>
+                      <span className="font-normal tabular-nums text-fg-subtle">{similarGroupsList.length}</span>
+                    </div>
+                    {similarGroupsOpen && (
+                      <div className="scroll-thin flex gap-2.5 overflow-x-auto px-3 pb-3">
+                        {similarGroupsList.map((g) => {
+                          const thumbs = g.previewIds.slice(0, 4);
+                          const collageClass =
+                            thumbs.length <= 1 ? "c1" : thumbs.length === 2 ? "c2" : thumbs.length === 3 ? "c3" : "c4";
+                          const title = visualGroupTitle(g.label, "Untitled group", g.labelSource);
+                          const isAuto = isAutoVisualGroupLabel(g.labelSource);
+                          const pct = Math.round(g.score * 100);
+                          return (
+                            <button
+                              key={g.id}
+                              type="button"
+                              className="vgroup-strip-card"
+                              title={`${isAuto ? "*" : ""}${title} — ${pct}% visual match (${g.size.toLocaleString()} images)`}
+                              onClick={() => selectNode(visualKeyFor(g.id))}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setVisualMenu({ clusterId: g.id, x: e.clientX, y: e.clientY });
+                              }}
+                            >
+                              <div className={`vgroup-strip-collage ${collageClass}`}>
+                                {thumbs.map((id) => (
+                                  // eslint-disable-next-line @next/next/no-img-element
+                                  <img key={id} src={thumbUrl(id)} alt="" loading="lazy" decoding="async" />
+                                ))}
+                                <span className="vgroup-count-badge">{pct}%</span>
+                              </div>
+                              <span className={`vgroup-strip-label ${isAuto ? "text-fg-muted" : ""}`}>
+                                {isAuto && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
+                                {title}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {mode === "visual" && visualChildNodes.length > 0 && (
                   <div className="pb-2 pt-1">
                     <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">
@@ -853,6 +967,8 @@ export default function BrowsePage() {
                         <VisualGroupCard
                           key={child.id}
                           label={child.label}
+                          labelSource={child.labelSource}
+                          labelHint={labelHintFor(child)}
                           count={child.size}
                           previewIds={child.previewIds}
                           subgroups={child.childIds.length}
@@ -973,6 +1089,11 @@ export default function BrowsePage() {
       )}
       {visualMenu && (() => {
         const scopedUntagged = visualMenu.clusterId === selectedVisualId && untaggedOnly;
+        const menuNode = visualMenu.clusterId > 0 ? visualById.get(visualMenu.clusterId) : undefined;
+        const canConfirmName =
+          menuNode !== undefined &&
+          menuNode.label.trim().length > 0 &&
+          isAutoVisualGroupLabel(menuNode.labelSource);
         return (
           <ContextMenu
             x={visualMenu.x}
@@ -981,6 +1102,18 @@ export default function BrowsePage() {
             items={[
               ...(visualMenu.clusterId > 0
                 ? [{ label: "Rename…", onClick: () => setVisualRenameTarget(visualMenu.clusterId) }]
+                : []),
+              ...(canConfirmName
+                ? [
+                    {
+                      label: "Confirm name",
+                      onClick: () =>
+                        renameGroupM.mutate({
+                          clusterId: menuNode.id,
+                          name: visualGroupTitle(menuNode.label, "", menuNode.labelSource),
+                        }),
+                    },
+                  ]
                 : []),
               { label: scopedUntagged ? "Tag untagged…" : "Tag all…", onClick: () => setVisualTagTarget(visualMenu.clusterId) },
               { label: scopedUntagged ? "Create board (untagged)…" : "Create board…", onClick: () => setVisualBoardTarget(visualMenu.clusterId) },

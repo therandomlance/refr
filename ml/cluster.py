@@ -795,6 +795,8 @@ def write_canonical_to_db(
                     )
                 else:
                     conn.execute("DELETE FROM Meta WHERE key = 'visualClusters:customLabels'")
+            # Propagated labels are recomputed from fresh centroids by Node right after rebuild finishes.
+            conn.execute("DELETE FROM Meta WHERE key = 'visualClusters:propagatedLabels'")
     finally:
         conn.close()
 

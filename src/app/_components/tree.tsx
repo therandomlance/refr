@@ -9,6 +9,10 @@ export type TreeNodeData = {
   key: string; // full path (folder path or tag path)
   count?: number;
   thumbId?: string; // optional tiny preview thumbnail (used by Visual groups)
+  /** Visual distinction for automatically assigned labels (prefixed with `*`). */
+  autoLabel?: boolean;
+  /** Optional tooltip describing the node or label origin. */
+  tooltip?: string;
   children?: TreeNodeData[]; // undefined = not loaded yet
   hasChildren?: boolean;
 };
@@ -142,12 +146,21 @@ function TreeNode({
         >
           {expandable ? <Icon name={open ? "down" : "right"} /> : null}
         </button>
-        <button type="button" className="tree-select" onClick={() => onSelect(node.key)} aria-current={selected === node.key ? "true" : undefined}>
+        <button
+          type="button"
+          className="tree-select"
+          title={node.tooltip ?? node.name}
+          onClick={() => onSelect(node.key)}
+          aria-current={selected === node.key ? "true" : undefined}
+        >
           {node.thumbId && (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={thumbUrl(node.thumbId)} alt="" className="tree-thumb" loading="lazy" decoding="async" />
           )}
-          <span className="min-w-0 truncate">{node.name}</span>
+          <span className={`min-w-0 truncate ${node.autoLabel ? "text-fg-muted" : ""}`}>
+            {node.autoLabel && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
+            {node.name}
+          </span>
         </button>
         {node.count !== undefined && <span className="count">{node.count}</span>}
         {onContext && <button type="button" className="tree-actions" aria-label={`Actions for ${node.name}`} onClick={(e) => {
