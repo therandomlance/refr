@@ -703,29 +703,16 @@ export default function BrowsePage() {
               <button
                 type="button"
                 className="btn sm"
-                disabled={tagGroupM.isPending}
-                onClick={() => setVisualTagTarget(selectedVisualId)}
-                title={untaggedOnly ? "Tag untagged images in this group" : "Tag all images in this group"}
+                onClick={() => {
+                  const tag = selectedVisualId === UNCLUSTERED_ID ? "unclustered" : String(selectedVisualId);
+                  const tokens: Token[] = [
+                    { kind: "cluster", tag, negate: false, exact: false, or: false, wildcard: false },
+                  ];
+                  router.push(`/search?q=${encodeURIComponent(JSON.stringify(tokens))}`);
+                }}
+                title="Open this visual group in Search"
               >
-                <Icon name="tag" size={14} /> {untaggedOnly ? "Tag untagged" : "Tag"}
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={createBoardM.isPending}
-                onClick={() => setVisualBoardTarget(selectedVisualId)}
-                title={untaggedOnly ? "Create a board from untagged images in this group" : "Create a board from this group"}
-              >
-                <Icon name="board" size={14} /> {untaggedOnly ? "Board (untagged)" : "Board"}
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={addToQueueM.isPending}
-                onClick={() => addToQueueM.mutate({ clusterId: selectedVisualId, untaggedOnly })}
-                title={untaggedOnly ? "Add untagged images in this group to the queue" : "Add this group to the queue"}
-              >
-                <Icon name="queue" size={14} /> {untaggedOnly ? "Queue (untagged)" : "Queue"}
+                <Icon name="search" size={14} /> Search
               </button>
             </div>
           )}

@@ -244,13 +244,7 @@ export function useFileContextMenu(
                 notify({ message: "This image isn’t in a visual group yet." });
                 return;
               }
-              router.push(
-                `/search?q=${encodeURIComponent(
-                  JSON.stringify([
-                    { kind: "cluster", tag: String(tightest.id), negate: false, exact: false, or: false, wildcard: false },
-                  ]),
-                )}`,
-              );
+              router.push(`/browse/visual/${tightest.id}`);
             })
             .catch((err: unknown) => {
               notify({
