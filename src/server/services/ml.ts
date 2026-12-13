@@ -1217,7 +1217,7 @@ export async function reembedAll() {
   await db.tagClassifier.deleteMany({});
   await db.visualClusterMember.deleteMany({});
   await db.visualCluster.deleteMany({});
-  await db.meta.deleteMany({ where: { key: "visualClusters:meta" } });
+  await db.meta.deleteMany({ where: { key: { in: ["visualClusters:meta", "visualClusters:customLabels"] } } });
   // Run in the background so the tRPC mutation doesn't block for the entire catalog.
   void enqueueEmbeddings();
 }

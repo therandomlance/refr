@@ -176,7 +176,7 @@ describe("integrated visual groups", () => {
   afterAll(async () => {
     await db.visualClusterMember.deleteMany({});
     await db.visualCluster.deleteMany({});
-    await db.meta.deleteMany({ where: { key: "visualClusters:meta" } });
+    await db.meta.deleteMany({ where: { key: { in: ["visualClusters:meta", "visualClusters:customLabels"] } } });
     await db.file.deleteMany({ where: { id: { startsWith: PREFIX } } });
   });
 
@@ -396,6 +396,38 @@ describe("integrated visual groups", () => {
       tokens: [{ kind: "tag", tag: "suggest:vg_sky", negate: false, exact: false, or: false, wildcard: false }],
     });
     expect(suggestFacets.groups).toEqual([]);
+  });
+
+  it("renames any visual group, preserves custom names across tag refreshes, and restores auto-label on blank", async () => {
+    // Rename an untitled group (102)
+    const r1 = await clusters.renameGroup({ clusterId: 102, name: "Warm lighting studies" });
+    expect(r1).toEqual({ clusterId: 102, label: "Warm lighting studies", custom: true });
+
+    // Rename an already-titled group (100)
+    const r2 = await clusters.renameGroup({ clusterId: 100, name: "Hero Landscapes" });
+    expect(r2).toEqual({ clusterId: 100, label: "Hero Landscapes", custom: true });
+
+    const renamedTree = await clusters.tree();
+    expect(renamedTree.nodes.find((n) => n.id === 102)?.label).toBe("Warm lighting studies");
+    expect(renamedTree.nodes.find((n) => n.id === 100)?.label).toBe("Hero Landscapes");
+
+    // Tagging group 102 refreshes topTags but preserves its custom name
+    const tagged = await clusters.tagGroup({ clusterId: 102, add: ["vg_moody"], remove: [] });
+    const afterTagTree = await clusters.tree();
+    const node102 = afterTagTree.nodes.find((n) => n.id === 102);
+    expect(node102?.label).toBe("Warm lighting studies");
+    expect(node102?.topTags.some((t) => t.tag === "vg_moody")).toBe(true);
+
+    // Clearing the custom name (blank) restores the auto-detected tag label
+    const restored = await clusters.renameGroup({ clusterId: 102, name: "   " });
+    expect(restored.custom).toBe(false);
+    expect(restored.label).toBe("vg_moody");
+
+    // Restore group 100 and undo the temporary tag so later tests stay clean
+    await clusters.undoGroupTags(tagged.changes);
+    const restored100 = await clusters.renameGroup({ clusterId: 100, name: "" });
+    expect(restored100.custom).toBe(false);
+    expect(restored100.label).toBe("vg_landscape");
   });
 
   it("detects strictness changes and updated embeddings in summary staleness", async () => {

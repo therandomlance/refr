@@ -725,6 +725,28 @@ def write_canonical_to_db(
                 final_meta["groupCount"] = len(live_nodes)
                 final_meta["rootCount"] = sum(1 for n in live_nodes if n["parentId"] is None)
 
+            # Preserve any user-assigned custom names for surviving stable cluster IDs.
+            custom_row = conn.execute(
+                "SELECT value FROM Meta WHERE key = 'visualClusters:customLabels'"
+            ).fetchone()
+            custom_labels: dict[str, str] = {}
+            if custom_row and custom_row[0]:
+                try:
+                    raw_custom = json.loads(custom_row[0])
+                    if isinstance(raw_custom, dict):
+                        for k, v in raw_custom.items():
+                            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                                custom_labels[k] = v.strip()
+                except Exception:
+                    custom_labels = {}
+
+            surviving_custom: dict[str, str] = {}
+            for n in live_nodes:
+                key = str(n["id"])
+                if key in custom_labels:
+                    n["label"] = custom_labels[key]
+                    surviving_custom[key] = custom_labels[key]
+
             conn.execute("DELETE FROM VisualClusterMember")
             conn.execute("DELETE FROM VisualCluster")
             conn.executemany(
@@ -764,6 +786,15 @@ def write_canonical_to_db(
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                 ("visualClusters:meta", json.dumps(final_meta, separators=(",", ":"))),
             )
+            if custom_labels:
+                if surviving_custom:
+                    conn.execute(
+                        """INSERT INTO Meta (key, value) VALUES (?, ?)
+                           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                        ("visualClusters:customLabels", json.dumps(surviving_custom, separators=(",", ":"))),
+                    )
+                else:
+                    conn.execute("DELETE FROM Meta WHERE key = 'visualClusters:customLabels'")
     finally:
         conn.close()
 

@@ -94,24 +94,30 @@ export function PromptDialog({
   title,
   label,
   initial = "",
+  allowEmpty = false,
   onSubmit,
   onClose,
 }: {
   title: string;
   label: string;
   initial?: string;
+  allowEmpty?: boolean;
   onSubmit: (value: string) => void;
   onClose: () => void;
 }) {
   const [value, setValue] = useState(initial);
   const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => ref.current?.focus(), []);
+  useEffect(() => {
+    ref.current?.focus();
+    ref.current?.select();
+  }, []);
   return (
     <Dialog title={title} onClose={onClose}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (value.trim()) { onSubmit(value.trim()); onClose(); }
+          const trimmed = value.trim();
+          if (allowEmpty || trimmed) { onSubmit(trimmed); onClose(); }
         }}
       >
         <label className="mb-1 block text-xs text-fg-subtle">{label}</label>

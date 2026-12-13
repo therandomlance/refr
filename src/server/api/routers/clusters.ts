@@ -65,6 +65,24 @@ export const clustersRouter = createTRPCRouter({
       }
     }),
 
+  rename: protectedProcedure
+    .input(
+      z.object({
+        clusterId: z.number().int().positive(),
+        name: z.string().max(200),
+      }),
+    )
+    .mutation(async ({ input }) => {
+      try {
+        return await clusters.renameGroup(input);
+      } catch (err) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: err instanceof Error ? err.message : "Could not rename visual group.",
+        });
+      }
+    }),
+
   tagGroup: protectedProcedure
     .input(
       z.object({

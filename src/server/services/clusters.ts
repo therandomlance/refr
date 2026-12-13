@@ -38,6 +38,7 @@ import {
 const ML_DIR = path.resolve(process.cwd(), "ml");
 const ML_VENV = path.join(ML_DIR, ".venv");
 const META_KEY = "visualClusters:meta";
+const CUSTOM_LABELS_KEY = "visualClusters:customLabels";
 const QUERY_CHUNK = 500;
 const MIN_CLUSTER_FILES = 4;
 const REGROUP_MAX_FILES = 25_000;
@@ -902,6 +903,70 @@ export async function undoGroupTags(changes: TagChange[]): Promise<{ count: numb
 
 export { TagUndoConflict };
 
+async function loadCustomLabels(): Promise<Record<string, string>> {
+  const row = await db.meta.findUnique({ where: { key: CUSTOM_LABELS_KEY } });
+  if (!row) return {};
+  const parsed = safeParseJson<unknown>(row.value, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (/^\d+$/.test(k) && typeof v === "string" && v.trim()) out[k] = v.trim();
+  }
+  return out;
+}
+
+async function saveCustomLabels(labels: Record<string, string>): Promise<void> {
+  if (Object.keys(labels).length === 0) {
+    await db.meta.deleteMany({ where: { key: CUSTOM_LABELS_KEY } });
+    return;
+  }
+  const value = JSON.stringify(labels);
+  await db.meta.upsert({
+    where: { key: CUSTOM_LABELS_KEY },
+    create: { key: CUSTOM_LABELS_KEY, value },
+    update: { value },
+  });
+}
+
+/** Manually rename any visual group (or pass empty string to restore auto-labeling). */
+export async function renameGroup(input: {
+  clusterId: number;
+  name: string;
+}): Promise<{ clusterId: number; label: string; custom: boolean }> {
+  await ensureTables();
+  const exists = await db.$queryRawUnsafe<{ id: number }[]>(
+    `SELECT id FROM VisualCluster WHERE id = ?`,
+    input.clusterId,
+  );
+  if (exists.length === 0) {
+    throw new Error("Visual group not found.");
+  }
+
+  const trimmed = input.name.trim();
+  const labels = await loadCustomLabels();
+  const key = String(input.clusterId);
+
+  if (trimmed.length > 0) {
+    labels[key] = trimmed;
+    await saveCustomLabels(labels);
+    await db.$executeRawUnsafe(
+      `UPDATE VisualCluster SET label = ? WHERE id = ?`,
+      trimmed,
+      input.clusterId,
+    );
+    return { clusterId: input.clusterId, label: trimmed, custom: true };
+  }
+
+  delete labels[key];
+  await saveCustomLabels(labels);
+  await refreshGroupTagSummary(input.clusterId);
+  const rows = await db.$queryRawUnsafe<{ label: string }[]>(
+    `SELECT label FROM VisualCluster WHERE id = ?`,
+    input.clusterId,
+  );
+  return { clusterId: input.clusterId, label: rows[0]?.label ?? "", custom: false };
+}
+
 /** Add/remove tags on an explicit list of files and refresh affected cluster labels. */
 export async function tagGroupFiles(input: {
   fileIds: string[];
@@ -1064,9 +1129,12 @@ async function refreshGroupTagSummary(clusterId: number, parentId: number | null
     labelParts = pickParts(qualifying);
   }
 
+  const customLabels = await loadCustomLabels();
+  const customLabel = customLabels[String(clusterId)];
+
   await db.$executeRawUnsafe(
     `UPDATE VisualCluster SET label = ?, topTagsJson = ? WHERE id = ?`,
-    labelParts.join(" · "),
+    customLabel ?? labelParts.join(" · "),
     JSON.stringify(topTags),
     clusterId,
   );

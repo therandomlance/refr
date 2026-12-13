@@ -96,6 +96,7 @@ export default function BrowsePage() {
   const [untaggedOnly, setUntaggedOnly] = useState(false);
   const [visualTagTarget, setVisualTagTarget] = useState<number | null>(null);
   const [visualBoardTarget, setVisualBoardTarget] = useState<number | null>(null);
+  const [visualRenameTarget, setVisualRenameTarget] = useState<number | null>(null);
   const [visualMenu, setVisualMenu] = useState<{ clusterId: number; x: number; y: number } | null>(null);
   const [rootCardLimit, setRootCardLimit] = useState(60);
   const [showAllSubgroups, setShowAllSubgroups] = useState(false);
@@ -222,6 +223,23 @@ export default function BrowsePage() {
               : "All images in this group are already in the queue.",
       });
     },
+  });
+
+  const renameGroupM = api.clusters.rename.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: (r) => {
+      void utils.clusters.tree.invalidate();
+      void utils.clusters.facets.invalidate();
+      void utils.clusters.forFile.invalidate();
+      notify({
+        message: r.custom
+          ? `Renamed group to “${r.label}”.`
+          : r.label
+            ? `Restored automatic name “${r.label}”.`
+            : "Cleared custom group name.",
+      });
+    },
+    onError: (err) => notify({ message: err.message, error: true }),
   });
 
   const renameM = api.tags.rename.useMutation({ onSuccess: () => void utils.browse.tagTree.invalidate() });
@@ -611,6 +629,17 @@ export default function BrowsePage() {
 
           {mode === "visual" && selectedVisualId !== null && !missingVisualGroup && (
             <div className="flex flex-wrap items-center gap-1.5">
+              {selectedVisualId > 0 && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={renameGroupM.isPending}
+                  onClick={() => setVisualRenameTarget(selectedVisualId)}
+                  title="Rename this visual group"
+                >
+                  <Icon name="pencil" size={14} /> Rename
+                </button>
+              )}
               <button
                 type="button"
                 className="btn sm"
@@ -950,6 +979,9 @@ export default function BrowsePage() {
             y={visualMenu.y}
             onClose={() => setVisualMenu(null)}
             items={[
+              ...(visualMenu.clusterId > 0
+                ? [{ label: "Rename…", onClick: () => setVisualRenameTarget(visualMenu.clusterId) }]
+                : []),
               { label: scopedUntagged ? "Tag untagged…" : "Tag all…", onClick: () => setVisualTagTarget(visualMenu.clusterId) },
               { label: scopedUntagged ? "Create board (untagged)…" : "Create board…", onClick: () => setVisualBoardTarget(visualMenu.clusterId) },
               {
@@ -964,6 +996,21 @@ export default function BrowsePage() {
           />
         );
       })()}
+      {visualRenameTarget !== null && (
+        <PromptDialog
+          title="Rename visual group"
+          label="Name (leave blank to restore auto-label)"
+          initial={visualById.get(visualRenameTarget)?.label ?? ""}
+          allowEmpty
+          onSubmit={(name) =>
+            renameGroupM.mutate({
+              clusterId: visualRenameTarget,
+              name,
+            })
+          }
+          onClose={() => setVisualRenameTarget(null)}
+        />
+      )}
       {visualTagTarget !== null && (
         <TagPromptDialog
           title={`Tag ${visualTitleFor(visualTagTarget)}`}

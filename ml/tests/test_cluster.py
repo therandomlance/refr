@@ -172,6 +172,10 @@ class ClusterTest(unittest.TestCase):
             )
             # Only f0 and f1 still exist; f2 was deleted mid-run
             conn.executemany("INSERT INTO File (id) VALUES (?)", [("f0",), ("f1",)])
+            # Seed custom labels for cluster 1 (survives) and cluster 2 (dropped)
+            conn.execute(
+                "INSERT INTO Meta (key, value) VALUES ('visualClusters:customLabels', '{\"1\":\"My Custom Name\",\"2\":\"Will Prune\"}')"
+            )
             conn.commit()
             conn.close()
 
@@ -189,12 +193,14 @@ class ClusterTest(unittest.TestCase):
             )
 
             conn = sqlite3.connect(db_path)
-            saved_clusters = conn.execute("SELECT id, size, previewJson FROM VisualCluster ORDER BY id").fetchall()
+            saved_clusters = conn.execute("SELECT id, label, size, previewJson FROM VisualCluster ORDER BY id").fetchall()
             saved_members = conn.execute("SELECT clusterId, fileId, rank FROM VisualClusterMember ORDER BY clusterId, rank").fetchall()
+            saved_custom = conn.execute("SELECT value FROM Meta WHERE key = 'visualClusters:customLabels'").fetchone()
             conn.close()
-            # Cluster 2 became empty and was dropped; cluster 1 shrank to 2 members without FK error.
-            self.assertEqual(saved_clusters, [(1, 2, '["f0","f1"]')])
+            # Cluster 2 became empty and was dropped; cluster 1 shrank to 2 members and kept its custom label.
+            self.assertEqual(saved_clusters, [(1, "My Custom Name", 2, '["f0","f1"]')])
             self.assertEqual(saved_members, [(1, "f0", 0), (1, "f1", 1)])
+            self.assertEqual(saved_custom[0], '{"1":"My Custom Name"}')
 
 
 if __name__ == "__main__":

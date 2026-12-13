@@ -36,6 +36,7 @@ const shapes = {
   popout: <><path d="M14 4h6v6M20 4l-8 8" /><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" /></>,
   gridlines: <><rect x="3" y="3" width="18" height="18" rx="2.5" /><path d="M9 3v18M15 3v18M3 9h18M3 15h18" /></>,
   clusters: <><circle cx="7" cy="7.5" r="3" /><circle cx="17" cy="6.5" r="2.5" /><circle cx="15.5" cy="16.5" r="3.5" /><circle cx="6.5" cy="17" r="2" /><path d="M9.6 8.8 12.6 13.8M14.7 8 9.9 7.6" opacity=".45" /></>,
+  pencil: <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />,
 };
 
 export type IconName = keyof typeof shapes;
