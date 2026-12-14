@@ -2,7 +2,7 @@
 import { Icon } from "refr/app/_components/icon";
 
 import { useCallback, useMemo, useState, useEffect, useRef } from "react";
-import { usePathname, useRouter, useParams, useSearchParams } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { api } from "refr/trpc/react";
 import { MediaGrid, type GridSource } from "refr/app/_components/media-grid";
 import { SidePanel } from "refr/app/_components/side-panel";
@@ -33,9 +33,20 @@ const VISUAL_SORTS: readonly Sort[] = ["similarity", "date", "name", "size", "ra
 export default function BrowsePage() {
   const router = useRouter();
   const pathname = usePathname();
-  const urlParams = useParams<{ slug?: string[] }>();
-  const searchParams = useSearchParams();
   const notify = useActionFeedback();
+
+  // Client-side browse path synced with `window.history.pushState` / `popstate`
+  // so clicking tree rows, cards, or breadcrumbs updates immediately without a
+  // `force-dynamic` Next.js RSC round-trip.
+  const [browsePath, setBrowsePath] = useState(pathname);
+  useEffect(() => {
+    if (window.location.pathname === pathname) setBrowsePath(pathname);
+  }, [pathname]);
+  useEffect(() => {
+    const onPop = () => setBrowsePath(window.location.pathname);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
 
   // Derive mode + selected from the URL path:
   //   /browse/tags/reference/figure  → tags, "reference/figure"
@@ -43,13 +54,25 @@ export default function BrowsePage() {
   //   /browse/visual/12              → visual, clusterId 12
   //   /browse/visual/unclustered     → visual, UNCLUSTERED_ID (-1)
   //   /browse                        → tags (default), null
-  const slug = (urlParams.slug ?? []).map((s) => {
-    try {
-      return decodeURIComponent(s);
-    } catch {
-      return s;
-    }
-  });
+  const slug = useMemo(() => {
+    const rest =
+      browsePath === "/browse" || browsePath === "/browse/"
+        ? ""
+        : browsePath.startsWith("/browse/")
+          ? browsePath.slice("/browse/".length)
+          : "";
+    if (!rest) return [];
+    return rest
+      .split("/")
+      .filter(Boolean)
+      .map((s) => {
+        try {
+          return decodeURIComponent(s);
+        } catch {
+          return s;
+        }
+      });
+  }, [browsePath]);
   const mode: BrowseMode =
     slug[0] === "folders" ? "folders" : slug[0] === "visual" ? "visual" : "tags";
   const selectedPath = slug.slice(1).join("/");
@@ -66,14 +89,16 @@ export default function BrowsePage() {
     return null;
   }, [mode, slug]);
 
-  // Navigate while preserving query params (especially ?v= for the viewer)
-  const push = useCallback(
-    (path: string) => {
-      const qs = searchParams.toString();
-      router.push(qs ? `${path}?${qs}` : path);
-    },
-    [router, searchParams],
-  );
+  // Navigate within /browse without triggering a server RSC round-trip while
+  // preserving query params (especially ?v= for the viewer).
+  const push = useCallback((path: string) => {
+    const qs = window.location.search;
+    const nextUrl = qs ? `${path}${qs}` : path;
+    if (window.location.pathname !== path) {
+      window.history.pushState(null, "", nextUrl);
+    }
+    setBrowsePath(path);
+  }, []);
   const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
   const selectNode = useCallback(
     (key: string | null) => {
@@ -112,7 +137,7 @@ export default function BrowsePage() {
     setActiveAdHoc(null);
   }, [mode, selected, includeKids]);
   useEffect(() => {
-    setSelection(new Set());
+    setSelection((prev) => (prev.size === 0 ? prev : new Set()));
     setShowAllSubgroups(false);
   }, [mode, selected, selectedVisualId, untaggedOnly, activeAdHoc]);
 
@@ -123,10 +148,21 @@ export default function BrowsePage() {
   const [deleteOf, setDeleteOf] = useState<string | null>(null);
 
   const utils = api.useUtils();
-  const folders = api.browse.folderTree.useQuery();
-  const tags = api.browse.tagTree.useQuery();
+  const folders = api.browse.folderTree.useQuery(undefined, {
+    enabled: mode === "folders",
+    staleTime: 60_000,
+  });
+  const tags = api.browse.tagTree.useQuery(undefined, {
+    enabled: mode === "tags",
+    staleTime: 60_000,
+  });
   const mlStatus = api.ml.status.useQuery();
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
+    enabled: mode === "visual",
+    staleTime: 60_000,
+  });
+  const visualSummaryQ = api.clusters.summary.useQuery(undefined, {
+    enabled: mode !== "visual",
     staleTime: 60_000,
   });
   const clusterStatusQ = api.clusters.status.useQuery(undefined, {
@@ -247,16 +283,22 @@ export default function BrowsePage() {
     onError: (err) => notify({ message: err.message, error: true }),
   });
 
-  const renameM = api.tags.rename.useMutation({ onSuccess: () => void utils.browse.tagTree.invalidate() });
-  const mergeM = api.tags.merge.useMutation({ onSuccess: () => void utils.browse.tagTree.invalidate() });
-  const deleteM = api.tags.delete.useMutation({ onSuccess: () => void utils.browse.tagTree.invalidate() });
+  const invalidateAfterTagStructure = () => {
+    void utils.browse.tagTree.invalidate();
+    void utils.tags.invalidate();
+    void utils.files.invalidate();
+    void utils.search.invalidate();
+  };
+  const renameM = api.tags.rename.useMutation({ onSuccess: invalidateAfterTagStructure });
+  const mergeM = api.tags.merge.useMutation({ onSuccess: invalidateAfterTagStructure });
+  const deleteM = api.tags.delete.useMutation({ onSuccess: invalidateAfterTagStructure });
   const decisions = useSuggestionActions(mode === "tags" ? selected : null);
 
   const tagNames = useMemo(() => (tags.data ?? []).filter((t) => t.count > 0).map((t) => t.name), [tags.data]);
   const tagCounts = useMemo(() => new Map((tags.data ?? []).map((t) => [t.name, t.count])), [tags.data]);
 
   // Visual group lookups & path keys (e.g. "1/5/12") so Tree auto-expands ancestors cleanly.
-  const visualSummary = visualTreeQ.data?.summary;
+  const visualSummary = mode === "visual" ? visualTreeQ.data?.summary : visualSummaryQ.data;
   const visualNodes = useMemo(() => visualTreeQ.data?.nodes ?? [], [visualTreeQ.data?.nodes]);
   const visualById = useMemo(() => new Map(visualNodes.map((n) => [n.id, n])), [visualNodes]);
   const visualKeyFor = useCallback(
@@ -357,7 +399,7 @@ export default function BrowsePage() {
 
   const folderChildren = useCallback(
     async (key: string): Promise<TreeNodeData[]> => {
-      const client = await utils.browse.children.fetch({ path: key });
+      const client = await utils.browse.children.fetch({ path: key }, { staleTime: 60_000 });
       return client.map((c) => ({ name: c.name, key: c.path, hasChildren: c.hasChildren, count: c.count }));
     },
     [utils],
@@ -380,7 +422,14 @@ export default function BrowsePage() {
       setChildCards([]);
       return;
     }
-    void (mode === "folders" ? folderChildren(selected) : tagChildren(selected)).then(setChildCards);
+    let cancelled = false;
+    setChildCards([]);
+    void (mode === "folders" ? folderChildren(selected) : tagChildren(selected)).then((cards) => {
+      if (!cancelled) setChildCards(cards);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [selected, mode, folderChildren, tagChildren]);
 
   // suggested strips for tag mode.
@@ -405,8 +454,8 @@ export default function BrowsePage() {
     publishViewerList({ items: items.map((s) => ({ id: s.fileId, mediaType: "image", width: null, height: null, duration: null, mtime: 0 })), loadMore: null, hasMore: false });
     const p = new URLSearchParams(window.location.search);
     p.set("v", id);
-    router.push(`${pathname}?${p.toString()}`);
-  }, [router, pathname]);
+    window.history.pushState(null, "", `${window.location.pathname}?${p.toString()}`);
+  }, []);
 
   const suggestedItems = (suggestions.data ?? []).filter((s) => !decisions.hiddenIds.has(s.fileId));
   const parentItems = (withinParent.data ?? []).filter((s) => !decisions.hiddenIds.has(s.fileId));
@@ -472,11 +521,21 @@ export default function BrowsePage() {
   const similarGroupsQ = api.clusters.similar.useQuery(
     { clusterId: selectedVisualId ?? 1, limit: 8 },
     {
-      enabled: mode === "visual" && selectedVisualId !== null && selectedVisualId > 0 && !missingVisualGroup,
+      // Load lazily when expanded so switching visual groups never stalls on centroid computation.
+      enabled: mode === "visual" && similarGroupsOpen && selectedVisualId !== null && selectedVisualId > 0 && !missingVisualGroup,
       staleTime: 60_000,
     },
   );
   const similarGroupsList = similarGroupsQ.data ?? [];
+
+  const onTagContext = useCallback((key: string, x: number, y: number) => {
+    setTagMenu({ key, x, y });
+  }, []);
+  const onVisualContext = useCallback((key: string, x: number, y: number) => {
+    const tail = key.split("/").pop();
+    const cid = tail === "unclustered" ? UNCLUSTERED_ID : Number.parseInt(tail ?? "", 10);
+    if (Number.isInteger(cid)) setVisualMenu({ clusterId: cid, x, y });
+  }, []);
 
   // Active MediaGrid source (handles Tags, Folders, Visual, and active in-place ad-hoc regroup)
   const gridSource: GridSource = useMemo(() => {
@@ -567,7 +626,7 @@ export default function BrowsePage() {
               loadChildren={tagChildren}
               selected={selected}
               onSelect={selectNode}
-              onContext={(key, x, y) => setTagMenu({ key, x, y })}
+              onContext={onTagContext}
             />
           )}
           {mode === "visual" && (
@@ -577,11 +636,7 @@ export default function BrowsePage() {
                 loadChildren={visualChildren}
                 selected={selectedVisualTreeKey}
                 onSelect={selectNode}
-                onContext={(key, x, y) => {
-                  const tail = key.split("/").pop();
-                  const cid = tail === "unclustered" ? UNCLUSTERED_ID : Number.parseInt(tail ?? "", 10);
-                  if (Number.isInteger(cid)) setVisualMenu({ clusterId: cid, x, y });
-                }}
+                onContext={onVisualContext}
               />
             ) : (
               <p className="px-2 py-2 text-xs text-fg-subtle">
@@ -883,7 +938,7 @@ export default function BrowsePage() {
             }
             header={
               <>
-                {mode === "visual" && selectedVisualId !== null && selectedVisualId > 0 && similarGroupsList.length > 0 && (
+                {mode === "visual" && selectedVisualId !== null && selectedVisualId > 0 && (visualSummary?.groupCount ?? 0) > 1 && (
                   <div className="mb-2 mt-1 rounded card">
                     <div className="flex items-center gap-2 px-3 py-2 text-xs font-semibold">
                       <button
@@ -894,44 +949,54 @@ export default function BrowsePage() {
                       >
                         <Icon name={similarGroupsOpen ? "down" : "right"} /> Similar groups
                       </button>
-                      <span className="font-normal tabular-nums text-fg-subtle">{similarGroupsList.length}</span>
+                      {similarGroupsOpen && (
+                        <span className="font-normal tabular-nums text-fg-subtle">
+                          {similarGroupsQ.isLoading ? "…" : similarGroupsList.length}
+                        </span>
+                      )}
                     </div>
                     {similarGroupsOpen && (
-                      <div className="scroll-thin flex gap-2.5 overflow-x-auto px-3 pb-3">
-                        {similarGroupsList.map((g) => {
-                          const thumbs = g.previewIds.slice(0, 4);
-                          const collageClass =
-                            thumbs.length <= 1 ? "c1" : thumbs.length === 2 ? "c2" : thumbs.length === 3 ? "c3" : "c4";
-                          const title = visualGroupTitle(g.label, "Untitled group", g.labelSource);
-                          const isAuto = isAutoVisualGroupLabel(g.labelSource);
-                          const pct = Math.round(g.score * 100);
-                          return (
-                            <button
-                              key={g.id}
-                              type="button"
-                              className="vgroup-strip-card"
-                              title={`${isAuto ? "*" : ""}${title} — ${pct}% visual match (${g.size.toLocaleString()} images)`}
-                              onClick={() => selectNode(visualKeyFor(g.id))}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                setVisualMenu({ clusterId: g.id, x: e.clientX, y: e.clientY });
-                              }}
-                            >
-                              <div className={`vgroup-strip-collage ${collageClass}`}>
-                                {thumbs.map((id) => (
-                                  // eslint-disable-next-line @next/next/no-img-element
-                                  <img key={id} src={thumbUrl(id)} alt="" loading="lazy" decoding="async" />
-                                ))}
-                                <span className="vgroup-count-badge">{pct}%</span>
-                              </div>
-                              <span className={`vgroup-strip-label ${isAuto ? "text-fg-muted" : ""}`}>
-                                {isAuto && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
-                                {title}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      similarGroupsQ.isLoading ? (
+                        <p className="px-3 pb-3 text-xs text-fg-subtle">Loading similar groups…</p>
+                      ) : similarGroupsList.length > 0 ? (
+                        <div className="scroll-thin flex gap-2.5 overflow-x-auto px-3 pb-3">
+                          {similarGroupsList.map((g) => {
+                            const thumbs = g.previewIds.slice(0, 4);
+                            const collageClass =
+                              thumbs.length <= 1 ? "c1" : thumbs.length === 2 ? "c2" : thumbs.length === 3 ? "c3" : "c4";
+                            const title = visualGroupTitle(g.label, "Untitled group", g.labelSource);
+                            const isAuto = isAutoVisualGroupLabel(g.labelSource);
+                            const pct = Math.round(g.score * 100);
+                            return (
+                              <button
+                                key={g.id}
+                                type="button"
+                                className="vgroup-strip-card"
+                                title={`${isAuto ? "*" : ""}${title} — ${pct}% visual match (${g.size.toLocaleString()} images)`}
+                                onClick={() => selectNode(visualKeyFor(g.id))}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  setVisualMenu({ clusterId: g.id, x: e.clientX, y: e.clientY });
+                                }}
+                              >
+                                <div className={`vgroup-strip-collage ${collageClass}`}>
+                                  {thumbs.map((id) => (
+                                    // eslint-disable-next-line @next/next/no-img-element
+                                    <img key={id} src={thumbUrl(id)} alt="" loading="lazy" decoding="async" />
+                                  ))}
+                                  <span className="vgroup-count-badge">{pct}%</span>
+                                </div>
+                                <span className={`vgroup-strip-label ${isAuto ? "text-fg-muted" : ""}`}>
+                                  {isAuto && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
+                                  {title}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="px-3 pb-3 text-xs text-fg-subtle">No similar groups found.</p>
+                      )
                     )}
                   </div>
                 )}

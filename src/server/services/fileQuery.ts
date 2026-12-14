@@ -86,6 +86,31 @@ async function existsNewer(where: Sql | undefined, mtime: number, id: string): P
   return rows.length > 0;
 }
 
+/** Attach sorted tag names to a batch of file summaries in one query per 500 IDs,
+ *  eliminating per-tile N+1 `tags.forFiles` queries in the grid. */
+async function attachTags(items: FileSummary[]): Promise<FileSummary[]> {
+  if (items.length === 0) return items;
+  const byFile = new Map<string, string[]>();
+  const CHUNK = 500;
+  for (let i = 0; i < items.length; i += CHUNK) {
+    const ids = items.slice(i, i + CHUNK).map((f) => f.id);
+    const rows = await db.$queryRawUnsafe<{ fileId: string; name: string }[]>(
+      `SELECT ft.fileId AS fileId, t.name AS name
+       FROM FileTag ft
+       JOIN Tag t ON t.id = ft.tagId
+       WHERE ft.fileId IN (${ids.map(() => "?").join(",")})
+       ORDER BY t.name ASC`,
+      ...ids,
+    );
+    for (const r of rows) {
+      const list = byFile.get(r.fileId);
+      if (list) list.push(r.name);
+      else byFile.set(r.fileId, [r.name]);
+    }
+  }
+  return items.map((f) => ({ ...f, tags: byFile.get(f.id) ?? [] }));
+}
+
 /** Execute the shared list query (§9.4) against the DB. */
 export async function executeList(input: {
   where?: Sql;
@@ -110,15 +135,17 @@ export async function executeList(input: {
   if (backward) page.reverse();
   const toMs = (v: number | bigint | Date | undefined): number =>
     v === undefined ? 0 : typeof v === "object" ? v.getTime() : Number(v);
-  const items: FileSummary[] = page.map((r) => ({
-    id: r.id,
-    mediaType: r.mediaType,
-    width: r.width,
-    height: r.height,
-    duration: r.duration,
-    mtime: toMs(r.mtime),
-    favorite: Boolean(r.favorite),
-  }));
+  const items: FileSummary[] = await attachTags(
+    page.map((r) => ({
+      id: r.id,
+      mediaType: r.mediaType,
+      width: r.width,
+      height: r.height,
+      duration: r.duration,
+      mtime: toMs(r.mtime),
+      favorite: Boolean(r.favorite),
+    })),
+  );
 
   // nextCursor (older) only for forward pages; a backward page's "more" is newer
   let nextCursor: string | null = null;
@@ -159,8 +186,15 @@ export async function timelineMonth(where: Sql | undefined, month: z.infer<typeo
     ...(where?.params ?? []), start.getTime(), end.getTime(),
   );
   // ponytail: whole-month metadata, like Immich; page within a month if a single month exhausts memory.
+  const items = await attachTags(
+    rows.map((r) => ({
+      ...r,
+      mtime: r.mtime instanceof Date ? r.mtime.getTime() : Number(r.mtime),
+      favorite: Boolean(r.favorite),
+    })),
+  );
   return {
-    items: rows.map((r) => ({ ...r, mtime: r.mtime instanceof Date ? r.mtime.getTime() : Number(r.mtime), favorite: Boolean(r.favorite) })),
+    items,
     nextCursor: null, prevCursor: null,
   };
 }
@@ -224,14 +258,14 @@ export function sourceWhere(input: {
     const tag = input.tag.replace(/[\\%_]/g, (c) => "\\" + c);
     if (recursive) {
       base = {
-        text: `EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-               WHERE ft.fileId = f.id AND (t.name = ? OR t.name LIKE ? ESCAPE '\\'))`,
+        text: `f.id IN (SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+               WHERE t.name = ? OR t.name LIKE ? ESCAPE '\\')`,
         params: [input.tag, tag + "/%"],
       };
     } else {
       base = {
-        text: `EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-               WHERE ft.fileId = f.id AND t.name = ?)`,
+        text: `f.id IN (SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+               WHERE t.name = ?)`,
         params: [input.tag],
       };
     }
@@ -244,7 +278,7 @@ export function sourceWhere(input: {
       };
     } else if (input.clusterId > 0) {
       base = {
-        text: `EXISTS (SELECT 1 FROM VisualClusterMember vcm WHERE vcm.fileId = f.id AND vcm.clusterId = ?)`,
+        text: `f.id IN (SELECT vcm.fileId FROM VisualClusterMember vcm WHERE vcm.clusterId = ?)`,
         params: [input.clusterId],
       };
     } else {
@@ -281,7 +315,7 @@ export async function listByOrderedIds(ids: string[]): Promise<FileSummary[]> {
     });
     for (const { meta, ...r } of rows) byId.set(r.id, { ...r, mtime: r.mtime.getTime(), favorite: meta?.favorite ?? false });
   }
-  return ids.map((id) => byId.get(id)).filter((r): r is FileSummary => r !== undefined);
+  return attachTags(ids.map((id) => byId.get(id)).filter((r): r is FileSummary => r !== undefined));
 }
 
 /** Half-open path range covering every descendant of `dir` — index-friendly,
@@ -302,20 +336,45 @@ export async function folderFileCount(dir: string): Promise<number> {
   return Number(rows[0]?.c ?? 0);
 }
 
-/** Recursive distinct-file counts for each immediate subfolder of `dir`, keyed
- *  by subfolder name — one range scan instead of a query per child. */
-export async function subfolderFileCounts(dir: string): Promise<Map<string, number>> {
+/** Whether any indexed file lives in a subdirectory beneath `dir`. */
+export async function folderHasIndexedSubdir(dir: string): Promise<boolean> {
+  const [lo, hi] = descendantRange(dir);
+  const start = lo.length + 1;
+  const rows = await db.$queryRawUnsafe<unknown[]>(
+    `SELECT 1 FROM FilePath WHERE path >= ? AND path < ? AND instr(substr(path, ?), '/') > 0 LIMIT 1`,
+    lo,
+    hi,
+    start,
+  );
+  return rows.length > 0;
+}
+
+/** Recursive distinct-file counts AND whether each immediate subfolder contains
+ *  any deeper indexed subfolder — one index range scan instead of a query or
+ *  filesystem readdir per child. */
+export async function subfolderStats(dir: string): Promise<Map<string, { count: number; hasSubdir: boolean }>> {
   const [lo, hi] = descendantRange(dir);
   const start = lo.length + 1; // 1-based offset of the segment after "<dir>/"
-  const rows = await db.$queryRawUnsafe<{ seg: string; c: bigint | number }[]>(
-    `SELECT substr(path, ?, instr(substr(path, ?), '/') - 1) AS seg, COUNT(DISTINCT fileId) AS c
+  const rows = await db.$queryRawUnsafe<{ seg: string; c: bigint | number; hasSubdir: bigint | number }[]>(
+    `SELECT substr(path, ?, instr(substr(path, ?), '/') - 1) AS seg,
+            COUNT(DISTINCT fileId) AS c,
+            MAX(instr(substr(path, ? + instr(substr(path, ?), '/')), '/') > 0) AS hasSubdir
      FROM FilePath WHERE path >= ? AND path < ? AND instr(substr(path, ?), '/') > 0
      GROUP BY seg`,
+    start,
+    start,
     start,
     start,
     lo,
     hi,
     start,
   );
-  return new Map(rows.map((r) => [r.seg, Number(r.c)]));
+  return new Map(rows.map((r) => [r.seg, { count: Number(r.c), hasSubdir: Boolean(r.hasSubdir) }]));
+}
+
+/** Recursive distinct-file counts for each immediate subfolder of `dir`, keyed
+ *  by subfolder name — one range scan instead of a query per child. */
+export async function subfolderFileCounts(dir: string): Promise<Map<string, number>> {
+  const stats = await subfolderStats(dir);
+  return new Map([...stats].map(([seg, s]) => [seg, s.count]));
 }

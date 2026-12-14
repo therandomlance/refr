@@ -161,16 +161,23 @@ function readFile(): Config {
   return configSchema.parse(parsed ?? {});
 }
 
+function configMtime(): number {
+  try {
+    return fs.statSync(paths.config).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
 export function get(): Config {
   // Next dev/prod creates multiple module instances (RSC, route handlers,
   // instrumentation) — re-read when the file changed on disk. statSync is
   // ~µs; the YAML parse only happens on actual change.
   if (cache) {
-    const mtime = fs.existsSync(paths.config) ? fs.statSync(paths.config).mtimeMs : 0;
-    if (mtime === cacheMtime) return cache;
+    if (configMtime() === cacheMtime) return cache;
   }
   cache = readFile();
-  cacheMtime = fs.existsSync(paths.config) ? fs.statSync(paths.config).mtimeMs : 0;
+  cacheMtime = configMtime();
   return cache;
 }
 

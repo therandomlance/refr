@@ -134,8 +134,14 @@ function tagCond(token: Token): Sql {
 }
 
 function existsClause(cond: Sql, negate: boolean): Sql {
+  if (negate) {
+    return {
+      text: `NOT EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ft.fileId = f.id AND ${cond.text})`,
+      params: cond.params,
+    };
+  }
   return {
-    text: `${negate ? "NOT " : ""}EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ft.fileId = f.id AND ${cond.text})`,
+    text: `f.id IN (SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ${cond.text})`,
     params: cond.params,
   };
 }
@@ -145,9 +151,12 @@ function existsClause(cond: Sql, negate: boolean): Sql {
  *  matching is case-sensitive like the filesystem (LIKE is not, for ASCII) and
  *  the range can use the FilePath.path index. "0" is the character after "/".
  *  Client-safe (pure SQL text), shared with fileQuery's folder/library filters. */
-export function pathUnderSql(dir: string, opts: { directOnly?: boolean; self?: boolean } = {}): Sql {
+export function pathUnderSql(dir: string, opts: { directOnly?: boolean; self?: boolean; negate?: boolean } = {}): Sql {
   const cond = fpUnderSql(dir, opts);
-  return { text: `EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id AND ${cond.text})`, params: cond.params };
+  if (opts.negate) {
+    return { text: `NOT EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id AND ${cond.text})`, params: cond.params };
+  }
+  return { text: `f.id IN (SELECT fp.fileId FROM FilePath fp WHERE ${cond.text})`, params: cond.params };
 }
 
 /** The per-row condition behind `pathUnderSql`: FilePath `fp` is at/under `dir`. */
@@ -173,7 +182,7 @@ function pathClause(t: Token): Sql | null {
   if (t.wildcard || !t.tag.startsWith("path:")) return null;
   const p = t.tag.slice(5);
   if (!p) return null;
-  return pathUnderSql(p, { directOnly: t.exact });
+  return pathUnderSql(p, { directOnly: t.exact, negate: t.negate });
 }
 
 /** Rewrite `path:<alias>` and `path:<alias>/<sub>` tokens to their resolved
@@ -304,13 +313,21 @@ function tokenClause(t: Token, model?: string): Sql {
     if (!Number.isInteger(cid) || cid <= 0) {
       return { text: t.negate ? "1=1" : "1=0", params: [] };
     }
+    if (t.negate) {
+      return {
+        text: `NOT EXISTS (SELECT 1 FROM VisualClusterMember vcm WHERE vcm.fileId = f.id AND vcm.clusterId = ?)`,
+        params: [cid],
+      };
+    }
     return {
-      text: `${t.negate ? "NOT " : ""}EXISTS (SELECT 1 FROM VisualClusterMember vcm WHERE vcm.fileId = f.id AND vcm.clusterId = ?)`,
+      text: `f.id IN (SELECT vcm.fileId FROM VisualClusterMember vcm WHERE vcm.clusterId = ?)`,
       params: [cid],
     };
   }
-  const pc = pathClause(t) ?? valueKeywordClause(t);
-  if (pc) return t.negate ? { text: `NOT (${pc.text})`, params: pc.params } : pc;
+  const pc = pathClause(t);
+  if (pc) return pc;
+  const vc = valueKeywordClause(t);
+  if (vc) return t.negate ? { text: `NOT (${vc.text})`, params: vc.params } : vc;
   const kw = KEYWORDS[t.tag];
   if (kw && !t.exact && !t.wildcard) {
     const k = kw();
@@ -361,6 +378,7 @@ export type FileSummary = {
   duration: number | null;
   mtime: number; // ms epoch — grids group by it
   favorite?: boolean;
+  tags?: string[];
 };
 
 export type ListInput = {

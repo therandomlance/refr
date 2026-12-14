@@ -1086,10 +1086,11 @@ async function getClusterCentroids(): Promise<CentroidCache> {
   }
 
   const rows = await db.$queryRawUnsafe<{ clusterId: number; vector: Buffer }[]>(
-    `SELECT vcm.clusterId AS clusterId, fe.vector AS vector
-     FROM VisualClusterMember vcm
-     JOIN FileEmbedding fe ON fe.fileId = vcm.fileId
-     WHERE vcm.rank < ? AND fe.model = ?`,
+    `SELECT vc.id AS clusterId, fe.vector AS vector
+     FROM VisualCluster vc
+     CROSS JOIN VisualClusterMember vcm ON vcm.clusterId = vc.id AND vcm.rank < ?
+     CROSS JOIN FileEmbedding fe ON fe.fileId = vcm.fileId
+     WHERE fe.model = ?`,
     CENTROID_SAMPLE_LIMIT,
     model,
   );

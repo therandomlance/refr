@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Icon } from "./icon";
 import { thumbUrl } from "refr/lib/thumbs";
 
@@ -16,6 +16,15 @@ export type TreeNodeData = {
   children?: TreeNodeData[]; // undefined = not loaded yet
   hasChildren?: boolean;
 };
+
+/** Scope `selected` to nodes on the active path so unrelated branches keep
+ *  `selected={null}` and skip re-rendering under `React.memo` on every click. */
+function selectedForBranch(selected: string | null, key: string): string | null {
+  if (selected === null) return null;
+  if (selected === key) return selected;
+  if (key === "/") return selected.startsWith("/") ? selected : null;
+  return selected.startsWith(key + "/") ? selected : null;
+}
 
 /**
  * Lazy expandable tree (§10.2). Caller supplies loadChildren(key) → child nodes;
@@ -43,7 +52,7 @@ export function Tree({
           node={n}
           depth={0}
           loadChildren={loadChildren}
-          selected={selected}
+          selected={selectedForBranch(selected, n.key)}
           onSelect={onSelect}
           onContext={onContext}
         />
@@ -52,7 +61,7 @@ export function Tree({
   );
 }
 
-function TreeNode({
+const TreeNode = memo(function TreeNode({
   node,
   depth,
   loadChildren,
@@ -70,32 +79,43 @@ function TreeNode({
   const [open, setOpen] = useState(false);
   const [children, setChildren] = useState<TreeNodeData[] | null>(node.children ?? null);
   const expandable = node.hasChildren !== false;
+  const isSelected = selected === node.key;
   const rowRef = useRef<HTMLDivElement>(null);
+  const loadingRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  // scroll the selected row into view once it mounts (ancestors auto-expand and
-  // load children async, so the selected node may appear well after page load)
   useEffect(() => {
-    if (selected === node.key && rowRef.current) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // scroll the selected row into view once it mounts or becomes selected
+  useEffect(() => {
+    if (isSelected && rowRef.current) {
       rowRef.current.scrollIntoView({ block: "nearest" });
     }
-  }, [selected, node.key]);
+  }, [isSelected]);
 
   // auto-expand the selected node and its ancestors so the full path is
   // visible on page load / URL navigation
-  const shouldAutoExpand =
-    selected !== null &&
-    expandable &&
-    (selected === node.key || selected.startsWith(node.key + "/"));
+  const shouldAutoExpand = selected !== null && expandable;
   useEffect(() => {
-    if (!shouldAutoExpand || open) return;
-    let cancelled = false;
-    if (children === null) {
-      void loadChildren(node.key).then((c) => {
-        if (!cancelled) setChildren(c);
-      });
+    if (!shouldAutoExpand) return;
+    if (children === null && !loadingRef.current) {
+      loadingRef.current = true;
+      void loadChildren(node.key).then(
+        (c) => {
+          loadingRef.current = false;
+          if (mountedRef.current) setChildren(c);
+        },
+        () => {
+          loadingRef.current = false;
+        },
+      );
     }
-    setOpen(true);
-    return () => { cancelled = true; };
+    if (!open) setOpen(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shouldAutoExpand]);
 
@@ -110,23 +130,40 @@ function TreeNode({
     if (!hasLoaded) return;
     let cancelled = false;
     void loadChildren(node.key).then((c) => {
-      if (!cancelled) setChildren(c);
+      if (!cancelled && mountedRef.current) setChildren(c);
     });
     return () => { cancelled = true; };
   }, [loadChildren, hasLoaded, node.key]);
 
-  const toggle = async () => {
-    if (!open && children === null) {
-      setChildren(await loadChildren(node.key));
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
     }
-    setOpen(!open);
+    setOpen(true);
+    if (children === null && !loadingRef.current) {
+      loadingRef.current = true;
+      void loadChildren(node.key).then(
+        (c) => {
+          loadingRef.current = false;
+          if (mountedRef.current) setChildren(c);
+        },
+        () => {
+          loadingRef.current = false;
+        },
+      );
+    }
   };
 
   return (
     <div>
       <div
         ref={rowRef}
-        className={`trow ${selected === node.key ? "sel" : ""}`}
+        className={`trow ${isSelected ? "sel" : ""}`}
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          onSelect(node.key);
+        }}
         onContextMenu={(e) => {
           if (!onContext) return;
           e.preventDefault();
@@ -141,7 +178,7 @@ function TreeNode({
           disabled={!expandable}
           onClick={(e) => {
             e.stopPropagation();
-            if (expandable) void toggle();
+            if (expandable) toggle();
           }}
         >
           {expandable ? <Icon name={open ? "down" : "right"} /> : null}
@@ -151,7 +188,7 @@ function TreeNode({
           className="tree-select"
           title={node.tooltip ?? node.name}
           onClick={() => onSelect(node.key)}
-          aria-current={selected === node.key ? "true" : undefined}
+          aria-current={isSelected ? "true" : undefined}
         >
           {node.thumbId && (
             // eslint-disable-next-line @next/next/no-img-element
@@ -176,7 +213,7 @@ function TreeNode({
               node={c}
               depth={depth + 1}
               loadChildren={loadChildren}
-              selected={selected}
+              selected={selectedForBranch(selected, c.key)}
               onSelect={onSelect}
               onContext={onContext}
             />
@@ -185,7 +222,7 @@ function TreeNode({
       )}
     </div>
   );
-}
+});
 
 /** Split a path into child segments directly under `prefix`. Used by Browse trees. */
 export function childSegments(names: string[], prefix: string | null): TreeNodeData[] {

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { api } from "refr/trpc/react";
 import type { FileSummary, Sort, Token } from "refr/server/services/search";
 import { isVectorToken } from "refr/server/services/search";
@@ -318,7 +318,7 @@ export function MediaGrid({
     return items?.length ? { items, nextCursor: null, prevCursor: null } : undefined;
   }), [buckets, firstPageItems]);
   // Let an in-flight first page seed complete months before creating their queries.
-  const monthQueries = api.useQueries((t) => timelineMode && !waitingForFirstPage ? (buckets ?? []).map((b, i) => {
+  const monthQueriesRaw = api.useQueries((t) => timelineMode && !waitingForFirstPage ? (buckets ?? []).map((b, i) => {
     const preview = previewMonths[i];
     const options = {
       enabled: (visibleMonths.key === filterKey ? visibleMonths.indices : [0]).includes(i),
@@ -347,6 +347,23 @@ export function MediaGrid({
       refetch: q.refetch,
     })),
   });
+  // Keep referential stability across scroll/selection renders when no month's data changed;
+  // otherwise timelineLayout, items, and the scroll-restoring useLayoutEffect rerun on every scroll tick.
+  const prevMonthQueriesRef = useRef<typeof monthQueriesRaw | null>(null);
+  const monthQueries = useMemo(() => {
+    const prev = prevMonthQueriesRef.current;
+    if (
+      prev?.length === monthQueriesRaw.length &&
+      prev.every((p, i) => {
+        const cur = monthQueriesRaw[i]!;
+        return p.items === cur.items && p.partial === cur.partial && p.error === cur.error;
+      })
+    ) {
+      return prev;
+    }
+    prevMonthQueriesRef.current = monthQueriesRaw;
+    return monthQueriesRaw;
+  }, [monthQueriesRaw]);
   const items: FileSummary[] = useMemo(() => {
     return (
       timelineMode ? monthQueries.flatMap((q) => q.items ?? []) : source.kind === "ids"
@@ -687,8 +704,6 @@ export function MediaGrid({
   const tagAdded = useRef(false);
   const setTags = useTagEdit();
 
-  const router = useRouter();
-  const pathname = usePathname();
   const params = useSearchParams();
   const viewerId = params.get("v");
 
@@ -797,14 +812,14 @@ export function MediaGrid({
   }, [viewerId, selMenu, tagPrompt]);
 
   const openViewer = (id: string) => {
-    const p = new URLSearchParams(params.toString());
+    const p = new URLSearchParams(window.location.search);
     p.set("v", id);
-    router.push(`${pathname}?${p.toString()}`);
+    window.history.pushState(null, "", `${window.location.pathname}?${p.toString()}`);
   };
   const closeViewer = () => {
-    const p = new URLSearchParams(params.toString());
+    const p = new URLSearchParams(window.location.search);
     p.delete("v");
-    router.push(p.size ? `${pathname}?${p.toString()}` : pathname);
+    window.history.pushState(null, "", p.size ? `${window.location.pathname}?${p.toString()}` : window.location.pathname);
   };
 
   const onTileClick = (e: React.MouseEvent, f: FileSummary, index: number) => {
@@ -1008,7 +1023,7 @@ export function MediaGrid({
             }}
           ><Icon name="more" /></button>
         )}
-        {tagBadges && <TileTags id={f.id} context={tagBadges.context} />}
+        {tagBadges && <TileTags id={f.id} tags={f.tags} context={tagBadges.context} />}
         {f.mediaType === "video" && (
           <div className="badge">{formatDuration(f.duration)}</div>
         )}
@@ -1249,12 +1264,13 @@ export function MediaGrid({
   }
 }
 
-/** A thumbnail's tags as badges along its bottom edge. One tiny query per
- *  rendered (virtualized) tile; tRPC batches them, and it shares the viewer's
- *  cache so tag edits refresh it. */
-function TileTags({ id, context }: { id: string; context?: string | null }) {
-  const q = api.tags.forFiles.useQuery({ fileIds: [id] }, { staleTime: 60_000 });
-  const badges = useMemo(() => tileTagBadges(q.data ?? [], context), [q.data, context]);
+/** A thumbnail's tags as badges along its bottom edge. Uses tags embedded in
+ *  `FileSummary` (fetched in one batched query per grid page); falls back to
+ *  `tags.forFiles` only when a caller omits them. */
+function TileTags({ id, tags, context }: { id: string; tags?: string[]; context?: string | null }) {
+  const q = api.tags.forFiles.useQuery({ fileIds: [id] }, { enabled: tags === undefined, staleTime: 60_000 });
+  const raw = tags ?? q.data;
+  const badges = useMemo(() => tileTagBadges(raw ?? [], context), [raw, context]);
   if (!badges.length) return null;
   return (
     <div className="tile-tags">
@@ -1317,7 +1333,7 @@ function ThumbImg({ id }: { id: string }) {
     <img
       src={thumbUrl(id, retry)}
       alt=""
-      loading="lazy"
+      decoding="async"
       draggable={false}
       onError={() => setMissing(true)}
     />

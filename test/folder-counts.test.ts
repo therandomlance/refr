@@ -1,8 +1,8 @@
 import { expect, it } from "vitest";
 import { db } from "refr/server/db";
-import { folderFileCount, subfolderFileCounts } from "refr/server/services/fileQuery";
+import { folderFileCount, folderHasIndexedSubdir, subfolderFileCounts, subfolderStats } from "refr/server/services/fileQuery";
 
-it("counts distinct files recursively per folder", async () => {
+it("counts distinct files recursively per folder and detects indexed subdirectories", async () => {
   const root = "/fc-lib";
   const rows: [string, string][] = [
     ["fc1", `${root}/a/one.png`],
@@ -20,6 +20,14 @@ it("counts distinct files recursively per folder", async () => {
 
   expect(await folderFileCount(root)).toBe(3);
   expect(await folderFileCount(`${root}/a`)).toBe(2);
+  expect(await folderHasIndexedSubdir(root)).toBe(true);
+  expect(await folderHasIndexedSubdir(`${root}/a`)).toBe(true);
+  expect(await folderHasIndexedSubdir(`${root}/b`)).toBe(false);
   const subs = await subfolderFileCounts(root);
   expect(Object.fromEntries(subs)).toEqual({ a: 2, b: 1 });
+  const stats = await subfolderStats(root);
+  expect(Object.fromEntries(stats)).toEqual({
+    a: { count: 2, hasSubdir: true },
+    b: { count: 1, hasSubdir: false },
+  });
 });

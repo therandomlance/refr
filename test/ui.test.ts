@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, searchOptions: {} as { staleTime?: string }, idsQuery: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined }));
+const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined }));
 // Capture the rendered control to exercise its async handler without a DOM dependency.
 vi.mock("react/jsx-dev-runtime", async (original) => {
   const runtime = await original<typeof import("react/jsx-dev-runtime")>();
@@ -25,7 +25,7 @@ vi.mock("@tanstack/react-virtual", () => ({
   }),
 }));
 vi.mock("refr/trpc/react", () => {
-  const file = { id: "ui1", mediaType: "image", width: 100, height: 100, duration: null, mtime: 0 };
+  const file = { id: "ui1", mediaType: "image", width: 100, height: 100, duration: null, mtime: 0, tags: ["reference/pose"] };
   const query = () => ({
     data: state.failed || state.firstPagePending ? undefined : {
       items: state.extraFiles ? [file, { ...file, id: "ui2", width: 200 }, { ...file, id: "ui3", width: 50 }] : [file],
@@ -49,7 +49,11 @@ vi.mock("refr/trpc/react", () => {
     files: { list: { useQuery: query, useInfiniteQuery: query }, timeline: { useQuery: timeline }, setFavorite: { useMutation: mutation } },
     search: { query: { useInfiniteQuery: (_input: unknown, options: { staleTime?: string }) => { state.searchOptions = options; return query(); } }, timeline: { useQuery: timeline } },
     settings: { get: { useQuery: () => ({}) }, patch: { useMutation: mutation } },
-    tags: { setTags: { useMutation: mutation }, undo: { useMutation: mutation } },
+    tags: {
+      forFiles: { useQuery: (_input: unknown, options?: { enabled?: boolean }) => { state.tagQueryEnabled.push(options?.enabled ?? true); return { data: [] }; } },
+      setTags: { useMutation: mutation },
+      undo: { useMutation: mutation },
+    },
   } };
 });
 
@@ -196,4 +200,17 @@ it.each(["ids", "search"] as const)("shifts fixed-height thumbnails and restores
     expect(allHidden).not.toContain('class="ghead"');
     expect(ids(allHidden)).toEqual([]);
   } finally { state.extraFiles = false; }
+});
+
+it("renders embedded tile tags without enabling per-tile tags.forFiles queries", () => {
+  state.tagQueryEnabled.length = 0;
+  const html = renderToStaticMarkup(createElement(MediaGrid, {
+    source: { kind: "ids", ids: ["ui1"] },
+    tagBadges: {},
+    selection: new Set<string>(),
+    onSelectionChange: vi.fn(),
+  }));
+  expect(html).toContain('class="tile-tag"');
+  expect(html).toContain("reference/pose");
+  expect(state.tagQueryEnabled).toEqual([false]);
 });

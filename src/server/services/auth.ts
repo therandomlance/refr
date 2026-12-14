@@ -66,14 +66,14 @@ export function checkLogin(password: string): Promise<boolean> | null {
   return run;
 }
 
-function hmac(value: string): string {
+function hmac(value: string, passwordHash = config.get().passwordHash ?? ""): string {
   // bind to the current password hash so changing/clearing the password
   // invalidates previously issued session cookies
   return crypto
     .createHmac("sha256", getSecret())
     .update(value)
     .update("\0")
-    .update(config.get().passwordHash ?? "")
+    .update(passwordHash)
     .digest("hex");
 }
 
@@ -85,14 +85,15 @@ export function createSession(): { value: string; expires: Date } {
 }
 
 export function verifySession(value: string | undefined): boolean {
-  if (isOpen()) return true;
+  const passwordHash = config.get().passwordHash;
+  if (passwordHash === null) return true;
   if (!value) return false;
   const dot = value.indexOf(".");
   if (dot < 0) return false;
   const ts = value.slice(0, dot);
   const sig = value.slice(dot + 1);
   if (!/^\d+$/.test(ts) || !/^[0-9a-f]{64}$/.test(sig)) return false;
-  const expected = hmac(ts);
+  const expected = hmac(ts, passwordHash);
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
