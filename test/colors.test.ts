@@ -12,7 +12,7 @@ import {
 } from "refr/lib/color";
 import { buildAse, buildGpl, buildProcreateSwatches } from "refr/lib/palette-exports";
 import { parseColorKeyword, parseValueKeyword } from "refr/lib/keywords";
-import { quantizeColors, storeColors } from "refr/server/services/colors";
+import { dominantColorsForFiles, quantizeColors, storeColors } from "refr/server/services/colors";
 import { colorRankFromTokens, makeToken, tokensToWhere } from "refr/server/services/search";
 import { executeList } from "refr/server/services/fileQuery";
 import { setTags } from "refr/server/services/tags";
@@ -199,5 +199,12 @@ describe("color keyword parsing & SQL color search", () => {
     // Date-sorted multi-color palette uses the single-pass SQL path cleanly
     const datePalette = await run([makeToken({ tag: "color:#e03131,#1c7ed6" })], "date");
     expect(datePalette).toEqual(["clr-red-blue"]);
+
+    // dominantColorsForFiles works for both a single file and a multi-file selection
+    expect(await dominantColorsForFiles(["clr-red"])).toEqual(["#e03131", "#222222"]);
+    const multi = await dominantColorsForFiles(["clr-red", "clr-blue"], 2);
+    expect(multi).toHaveLength(2);
+    expect(multi.some((c) => oklabDistSq(hexToOklab(c)!, hexToOklab("#e03131")!) < 0.01)).toBe(true);
+    expect(multi.some((c) => oklabDistSq(hexToOklab(c)!, hexToOklab("#1c7ed6")!) < 0.01)).toBe(true);
   });
 });

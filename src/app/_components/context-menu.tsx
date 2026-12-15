@@ -19,6 +19,8 @@ export function ContextMenu({
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [sub, setSub] = useState<number | null>(null);
   const [pos, setPos] = useState({ x, y });
 
@@ -39,12 +41,17 @@ export function ContextMenu({
   }, []);
 
   useEffect(() => {
-    const close = () => onClose();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    // defer: React can flush this effect while the opening contextmenu event is
+    const close = () => onCloseRef.current();
+    const onPointerDown = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) close();
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    // defer: React can flush this effect while the opening contextmenu/click event is
     // still bubbling — adding listeners synchronously would close the menu instantly.
-    // contextmenu uses capture so a right-click elsewhere closes-then-reopens the menu.
+    // pointerdown + contextmenu use capture so clicking a tile (which may trigger a
+    // state update/viewer open before `click` bubbles to window) always closes the menu.
     const t = setTimeout(() => {
+      window.addEventListener("pointerdown", onPointerDown, true);
       window.addEventListener("click", close);
       window.addEventListener("contextmenu", close, true);
       window.addEventListener("keydown", onKey);
@@ -52,12 +59,13 @@ export function ContextMenu({
     }, 0);
     return () => {
       clearTimeout(t);
+      window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("click", close);
       window.removeEventListener("contextmenu", close, true);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", close);
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div ref={ref} className="ctxmenu" aria-label="Actions" style={{ left: pos.x, top: pos.y }} onClick={(e) => e.stopPropagation()}

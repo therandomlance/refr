@@ -221,7 +221,7 @@ export function useFileContextMenu(
     items.push({ label: "Find duplicates", onClick: () => router.push(`/duplicates?file=${fileIds[0]}`) });
     if (mlStatus.data?.state === "ready") {
       items.push({
-        label: "Find similar",
+        label: "Find similar (Visual)",
         onClick: () =>
           router.push(
             `/search?q=${encodeURIComponent(
@@ -232,6 +232,32 @@ export function useFileContextMenu(
           ),
       });
     }
+    items.push({
+      label: "Find similar (Color)",
+      onClick: () => {
+        void utils.client.palettes.dominantColors
+          .query({ fileIds })
+          .then((colors) => {
+            if (colors.length === 0) {
+              notify({ message: "Could not extract dominant colors for this image.", error: true });
+              return;
+            }
+            router.push(
+              `/search?q=${encodeURIComponent(
+                JSON.stringify([
+                  { kind: "tag", tag: `color:${colors.join(",")}`, negate: false, exact: false, or: false, wildcard: false },
+                ]),
+              )}`,
+            );
+          })
+          .catch((err: unknown) => {
+            notify({
+              message: err instanceof Error ? err.message : "Could not look up image colors.",
+              error: true,
+            });
+          });
+      },
+    });
     if (hasVisualGroups.data) {
       items.push({
         label: "Show visual group",

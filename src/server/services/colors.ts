@@ -1,7 +1,7 @@
 import "server-only";
 import fsp from "node:fs/promises";
 import { db } from "refr/server/db";
-import { hexToOklab, rgbToHex, rgbToOklab, type Rgb } from "refr/lib/color";
+import { hexToOklab, hexToRgb, rgbToHex, rgbToOklab, type Rgb } from "refr/lib/color";
 import { thumbPath } from "./thumbs";
 
 /**
@@ -358,6 +358,56 @@ export async function ensureColorIndex(): Promise<ColorIndexData> {
 /** Pre-warm the color index at server boot so the first color/palette search is instant. */
 export async function warmColorIndex(): Promise<void> {
   await ensureColorIndex();
+}
+
+/** Return up to `k` representative hex colors for one image or a selection of images.
+ *  Uses pre-indexed FileColor rows when available (fast, matches color-search swatches),
+ *  falling back to on-the-fly extraction from thumbnails / source files. */
+export async function dominantColorsForFiles(fileIds: string[], k = SWATCHES_PER_FILE): Promise<string[]> {
+  const unique = [...new Set(fileIds)].slice(0, 200);
+  if (unique.length === 0) return [];
+  const limit = Math.max(1, Math.min(10, k));
+
+  if (unique.length === 1) {
+    const id = unique[0]!;
+    const existing = await db.fileColor.findMany({
+      where: { fileId: id },
+      orderBy: { rank: "asc" },
+      take: limit,
+      select: { hex: true },
+    });
+    if (existing.length > 0) return [...new Set(existing.map((r) => r.hex))];
+    const thumb = thumbPath(id);
+    if (await fsp.access(thumb).then(() => true, () => false)) {
+      const swatches = await colorsOfFile(thumb, limit);
+      if (swatches.length > 0) {
+        await storeColors(id, swatches);
+        return [...new Set(swatches.map((s) => s.hex))];
+      }
+    }
+    const { extract } = await import("./palettes");
+    return extract(id, limit);
+  }
+
+  const rows = await db.fileColor.findMany({
+    where: { fileId: { in: unique } },
+    select: { hex: true, weight: true },
+  });
+  if (rows.length > 0) {
+    // Re-quantize stored weighted swatches across the selection into `limit` combined colors.
+    const samples: Rgb[] = [];
+    for (const r of rows) {
+      const rgb = hexToRgb(r.hex);
+      if (!rgb) continue;
+      const reps = Math.max(1, Math.round(r.weight * 40));
+      for (let i = 0; i < reps; i++) samples.push(rgb);
+    }
+    if (samples.length > 0) {
+      return [...new Set(quantizeColors(samples, limit).map((s) => s.hex))];
+    }
+  }
+  const { extractMany } = await import("./palettes");
+  return extractMany(unique, limit);
 }
 
 export type ColorGroupSpec = {
