@@ -68,30 +68,43 @@ describe("value keywords", () => {
 });
 
 describe("keyword groups", () => {
-  const kw = ["untagged", "type:image", "wallpaper:any", "wallpaper:16:9", "wallpaper:21:9"];
+  const kw = ["fav", "tagged:yes", "tagged:no", "filetype:image", "filetype:video", "wallpaper:any", "wallpaper:16:9", "wallpaper:21:9"];
 
-  it("collapses the namespace when nothing is typed", () => {
-    expect(keywordRowsFor(kw, "")).toEqual({ groups: ["wallpaper:"], keywords: ["untagged", "type:image"] });
+  it("collapses every namespaced keyword to its namespace initially", () => {
+    expect(keywordRowsFor(kw, "")).toEqual({
+      groups: ["tagged:", "filetype:", "wallpaper:"],
+      keywords: ["fav"],
+    });
   });
 
   it("keeps the collapsed row while typing toward it", () => {
     expect(keywordRowsFor(kw, "wall")).toEqual({ groups: ["wallpaper:"], keywords: [] });
     expect(keywordRowsFor(kw, "wallpaper")).toEqual({ groups: ["wallpaper:"], keywords: [] });
+    expect(keywordRowsFor(kw, "file")).toEqual({ groups: ["filetype:"], keywords: [] });
+    expect(keywordRowsFor(kw, "tag")).toEqual({ groups: ["tagged:"], keywords: [] });
   });
 
-  it("lists members once the prefix is filled", () => {
+  it("does not expose namespaced options until the namespace is typed or tabbed in", () => {
+    expect(keywordRowsFor(kw, "16:9")).toEqual({ groups: [], keywords: [] });
+    expect(keywordRowsFor(kw, "image")).toEqual({ groups: [], keywords: [] });
+  });
+
+  it("lists members once the namespace prefix is filled", () => {
     expect(keywordRowsFor(kw, "wallpaper:")).toEqual({ groups: [], keywords: ["wallpaper:any", "wallpaper:16:9", "wallpaper:21:9"] });
     expect(keywordRowsFor(kw, "wallpaper:21")).toEqual({ groups: [], keywords: ["wallpaper:21:9"] });
-  });
-
-  it("matches members directly on other typing", () => {
-    expect(keywordRowsFor(kw, "16:9")).toEqual({ groups: [], keywords: ["wallpaper:16:9"] });
+    expect(keywordRowsFor(kw, "filetype:")).toEqual({ groups: [], keywords: ["filetype:image", "filetype:video"] });
+    expect(keywordRowsFor(kw, "filetype:v")).toEqual({ groups: [], keywords: ["filetype:video"] });
+    expect(keywordRowsFor(kw, "tagged:")).toEqual({ groups: [], keywords: ["tagged:yes", "tagged:no"] });
   });
 
   it("the collapsed row fills instead of committing", () => {
     const rows = [{ name: "wallpaper:" }];
     expect(resolveEnter({ raw: "wall", debounced: "wall", open: true, rows, highlight: 0, showSemantic: false, navigated: false }))
       .toEqual({ kind: "fill", prefix: "wallpaper:" });
+    expect(resolveEnter({ raw: "file", debounced: "file", open: true, rows: [{ name: "filetype:" }], highlight: 0, showSemantic: false, navigated: false }))
+      .toEqual({ kind: "fill", prefix: "filetype:" });
+    expect(resolveEnter({ raw: "tag", debounced: "tag", open: true, rows: [{ name: "tagged:" }], highlight: 0, showSemantic: false, navigated: false }))
+      .toEqual({ kind: "fill", prefix: "tagged:" });
   });
 });
 

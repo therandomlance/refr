@@ -6,11 +6,10 @@ import { normalizeHex } from "./palette-colors";
  *  Keywords win over a same-named tag, so anything a user might plausibly use
  *  as a tag (`portrait`, `video`…) is namespaced. */
 export const KEYWORD_NAMES = [
-  "untagged",
-  "tagged",
-  "missing",
-  "type:image",
-  "type:video",
+  "tagged:yes",
+  "tagged:no",
+  "filetype:image",
+  "filetype:video",
   "wallpaper:any",
   "wallpaper:16:9",
   "wallpaper:16:10",
@@ -25,8 +24,15 @@ export const KEYWORD_NAMES = [
 ] as const;
 
 /** Namespaces whose keywords collapse into one fill row in the autocomplete
- *  (like `path:`): the members are listed only once the prefix is typed. */
-export const KEYWORD_GROUPS = ["wallpaper:"] as const;
+ *  (like `path:`): the members are listed only once the prefix is typed/tabbed in. */
+export const KEYWORD_GROUPS = [
+  "tagged:",
+  "filetype:",
+  "wallpaper:",
+  "orient:",
+  "is:",
+  "has:",
+] as const;
 
 /** Hidden near-duplicates (FileMeta.duplicateOf) are left out of every query
  *  unless it carries this keyword. */

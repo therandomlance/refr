@@ -16,16 +16,34 @@ export function applyModifiers(raw: string, tag: string): string {
 export const FILL_ROWS = ["suggest:", "path:", ...KEYWORD_HINTS, ...KEYWORD_GROUPS] as const;
 export const isFillRow = (name: string) => (FILL_ROWS as readonly string[]).includes(name);
 
-/** Keyword autocomplete rows for `typed` (modifiers already stripped). A
- *  grouped namespace (`wallpaper:`) shows as one fill row while the input is
- *  empty or still typing toward it; its members appear once it's filled.
- *  Other typing (`16:9`) matches members directly. */
+/** Keyword autocomplete rows for `typed` (modifiers already stripped). Every
+ *  namespaced keyword (`tagged:`, `filetype:`, `wallpaper:`, `orient:`, `is:`, `has:`)
+ *  collapses into its namespace fill row initially and while typing toward the
+ *  namespace; its options appear once that namespace is typed or tabbed in. */
 export function keywordRowsFor(keywords: readonly string[], typed: string): { groups: string[]; keywords: string[] } {
   const t = typed.toLowerCase();
-  const collapsed = KEYWORD_GROUPS.filter((g) => g.includes(t) && g !== t);
+  // Collect all namespaces present in `keywords` (in order) so new namespaced keywords
+  // automatically collapse to their namespace without drifting from KEYWORD_GROUPS.
+  const namespaces: string[] = [];
+  for (const k of keywords) {
+    const colon = k.indexOf(":");
+    if (colon > 0) {
+      const ns = k.slice(0, colon + 1);
+      if (!namespaces.includes(ns)) namespaces.push(ns);
+    }
+  }
+  const collapsed = namespaces.filter((g) => g.includes(t) && !t.startsWith(g));
   return {
     groups: collapsed,
-    keywords: keywords.filter((k) => k.includes(t) && !collapsed.some((g) => k.startsWith(g))),
+    keywords: keywords.filter((k) => {
+      const colon = k.indexOf(":");
+      if (colon > 0) {
+        const ns = k.slice(0, colon + 1);
+        // Only reveal namespaced options once the user has typed/tabbed in the namespace.
+        if (!t.startsWith(ns)) return false;
+      }
+      return k.toLowerCase().includes(t);
+    }),
   };
 }
 

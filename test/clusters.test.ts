@@ -231,10 +231,10 @@ describe("integrated visual groups", () => {
     expect(p2.items.map((f) => f.id)).toEqual([ids[1], ids[0]]);
     expect(p2.nextCursor).toBeNull();
 
-    // Composing [Visual group 100] + [untagged] in Search
+    // Composing [Visual group 100] + [tagged:no] in Search
     const composedWhere = tokensToWhere([
       { kind: "cluster", tag: "100", negate: false, exact: false, or: false, wildcard: false },
-      { kind: "tag", tag: "untagged", negate: false, exact: false, or: false, wildcard: false },
+      { kind: "tag", tag: "tagged:no", negate: false, exact: false, or: false, wildcard: false },
     ]);
     const untaggedInGroup = await executeList({
       where: composedWhere,

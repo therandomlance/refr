@@ -183,15 +183,17 @@ export function TagInput({
     commit(`"${stripModifiers(raw)}"`);
   };
 
-  // selecting a fill-row keyword ("suggest:" / "path:") fills the input (more
-  // typing expected) instead of committing a chip
+  // selecting a fill-row keyword ("suggest:" / "path:" / "filetype:"…) fills the
+  // input (more typing expected) instead of committing a chip, preserving -/~/= modifiers
   const fillKeyword = (prefix: string) => {
-    setRaw(prefix);
-    onRawChange?.(prefix);
+    const filled = applyModifiers(raw, prefix);
+    setRaw(filled);
+    setDebounced(stripModifiers(filled));
+    onRawChange?.(filled);
     setOpen(true);
     requestAnimationFrame(() => {
       const el = inputRef.current;
-      if (el) { el.focus(); el.setSelectionRange(prefix.length, prefix.length); }
+      if (el) { el.focus(); el.setSelectionRange(filled.length, filled.length); }
     });
   };
 
@@ -235,8 +237,10 @@ export function TagInput({
           }
           else if (e.key === "Tab" && open && (rows[highlight] ?? rows[0])) {
             e.preventDefault();
-            const filled = applyModifiers(raw, (rows[highlight] ?? rows[0])!.name);
+            const picked = (rows[highlight] ?? rows[0])!.name;
+            const filled = applyModifiers(raw, picked);
             setRaw(filled);
+            if (isFillRow(picked)) setDebounced(stripModifiers(filled));
             onRawChange?.(filled);
             setOpen(true);
             requestAnimationFrame(() => {

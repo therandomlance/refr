@@ -106,13 +106,13 @@ describe("SQL translation (seeded sqlite)", () => {
     expect(await idsOf(parseQuery("-*nsfw*"))).toEqual(["f1", "f2", "f3", "f4"]);
   });
 
-  it("untagged keyword", async () => {
-    expect(await idsOf(parseQuery("untagged"))).toEqual(["f4"]);
+  it("tagged:no keyword", async () => {
+    expect(await idsOf(parseQuery("tagged:no"))).toEqual(["f4"]);
   });
 
-  it("tagged keyword", async () => {
-    expect(await idsOf(parseQuery("tagged"))).toEqual(["f1", "f2", "f3"]);
-    expect(await idsOf(parseQuery("-tagged"))).toEqual(["f4"]);
+  it("tagged:yes keyword", async () => {
+    expect(await idsOf(parseQuery("tagged:yes"))).toEqual(["f1", "f2", "f3"]);
+    expect(await idsOf(parseQuery("-tagged:yes"))).toEqual(["f4"]);
   });
 
   it("setup paths", async () => {
@@ -130,7 +130,7 @@ describe("SQL translation (seeded sqlite)", () => {
   });
 
   it("OR group accepts path and metadata clauses", async () => {
-    expect(await idsOf(parseQuery("~path:/refrtest/lib ~untagged"))).toEqual(["f1", "f2", "f4"]);
+    expect(await idsOf(parseQuery("~path:/refrtest/lib ~tagged:no"))).toEqual(["f1", "f2", "f4"]);
   });
 
   it("=path: matches direct children only", async () => {
@@ -198,9 +198,9 @@ describe("metadata + value keywords", () => {
     return res.items.map((i) => i.id).sort();
   }
 
-  it("type and orientation", async () => {
-    expect(await ids("type:video")).toEqual(["kw2"]);
-    expect(await ids("type:image")).toEqual(["kw1", "kw3", "kw4"]);
+  it("filetype and orientation", async () => {
+    expect(await ids("filetype:video")).toEqual(["kw2"]);
+    expect(await ids("filetype:image")).toEqual(["kw1", "kw3", "kw4"]);
     expect(await ids("orient:landscape")).toEqual(["kw1"]);
     expect(await ids("orient:portrait")).toEqual(["kw2"]);
     expect(await ids("orient:square")).toEqual(["kw3"]);
@@ -235,9 +235,8 @@ describe("metadata + value keywords", () => {
     expect(await wpIds("wallpaper")).toEqual([]);
   });
 
-  it("missing", async () => {
-    expect(await ids("missing")).toEqual(["kw2"]);
-    expect(await ids("-missing")).toEqual(["kw1", "kw3", "kw4"]);
+  it("missing is treated as an ordinary tag (keyword removed)", async () => {
+    expect(await ids("missing")).toEqual([]);
   });
 
   it("dimension comparisons skip unknown sizes", async () => {
@@ -269,8 +268,8 @@ describe("metadata + value keywords", () => {
   });
 
   it("combines with tags and each other", async () => {
-    expect(await ids("kwt type:image orient:square")).toEqual(["kw3"]);
-    expect(await ids("~type:video ~w>2000")).toEqual(["kw1", "kw2"]);
+    expect(await ids("kwt filetype:image orient:square")).toEqual(["kw3"]);
+    expect(await ids("~filetype:video ~w>2000")).toEqual(["kw1", "kw2"]);
   });
 
   it("malformed values stay ordinary tags", async () => {

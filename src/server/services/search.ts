@@ -233,12 +233,10 @@ function wallpaperSql(...bands: (keyof typeof WALLPAPER_BANDS)[]): Sql {
 /** Metadata keywords (§9.3). Extensible: add a name to KEYWORD_NAMES (lib)
  *  and an entry here; unknown → literal tag. */
 const KEYWORD_SQL: Record<(typeof KEYWORD_NAMES)[number], () => Sql> = {
-  untagged: () => ({ text: `NOT EXISTS (SELECT 1 FROM FileTag ft WHERE ft.fileId = f.id)`, params: [] }),
-  tagged: () => ({ text: `EXISTS (SELECT 1 FROM FileTag ft WHERE ft.fileId = f.id)`, params: [] }),
-  // every known path has vanished (unmounted drive, deleted file) — row kept for its tags
-  missing: () => ({ text: `NOT EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id)`, params: [] }),
-  "type:image": () => ({ text: `f.mediaType = 'image'`, params: [] }),
-  "type:video": () => ({ text: `f.mediaType = 'video'`, params: [] }),
+  "tagged:yes": () => ({ text: `EXISTS (SELECT 1 FROM FileTag ft WHERE ft.fileId = f.id)`, params: [] }),
+  "tagged:no": () => ({ text: `NOT EXISTS (SELECT 1 FROM FileTag ft WHERE ft.fileId = f.id)`, params: [] }),
+  "filetype:image": () => ({ text: `f.mediaType = 'image'`, params: [] }),
+  "filetype:video": () => ({ text: `f.mediaType = 'video'`, params: [] }),
   // bare `wallpaper` stays an ordinary tag
   "wallpaper:any": () => wallpaperSql("16:10", "16:9", "21:9"),
   "wallpaper:16:9": () => wallpaperSql("16:9"),

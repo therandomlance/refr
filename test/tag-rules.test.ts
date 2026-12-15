@@ -48,10 +48,10 @@ describe("tag rules (pure)", () => {
   it("rewrites alias chips in search tokens, leaving keywords and wildcards", () => {
     const r = rules({ aliases: { fig: "reference/figure" } });
     const out = resolveTagAliases(
-      [makeToken({ tag: "fig/arms", negate: true }), makeToken({ tag: "fig*" }), makeToken({ tag: "untagged" }), makeToken({ tag: "suggest:fig" })],
+      [makeToken({ tag: "fig/arms", negate: true }), makeToken({ tag: "fig*" }), makeToken({ tag: "tagged:no" }), makeToken({ tag: "suggest:fig" })],
       r,
     );
-    expect(out.map((t) => t.tag)).toEqual(["reference/figure/arms", "fig*", "untagged", "suggest:reference/figure"]);
+    expect(out.map((t) => t.tag)).toEqual(["reference/figure/arms", "fig*", "tagged:no", "suggest:reference/figure"]);
     expect(out[0]!.negate).toBe(true);
   });
 });
