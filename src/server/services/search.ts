@@ -246,10 +246,10 @@ const KEYWORD_SQL: Record<(typeof KEYWORD_NAMES)[number], () => Sql> = {
   "orient:landscape": () => ({ text: `f.width > f.height * 1.02`, params: [] }),
   "orient:portrait": () => ({ text: `f.height > f.width * 1.02`, params: [] }),
   "orient:square": () => ({ text: `f.width <= f.height * 1.02 AND f.height <= f.width * 1.02`, params: [] }),
-  fav: () => ({ text: `EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.favorite = 1)`, params: [] }),
+  fav: () => ({ text: `f.id IN (SELECT m.fileId FROM FileMeta m WHERE m.favorite = 1)`, params: [] }),
   "has:note": () => ({ text: `EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND trim(coalesce(m.note, '')) <> '')`, params: [] }),
   "has:source": () => ({ text: `EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND trim(coalesce(m.source, '')) <> '')`, params: [] }),
-  "is:duplicate": () => ({ text: `EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.duplicateOf IS NOT NULL)`, params: [] }),
+  "is:duplicate": () => ({ text: `f.id IN (SELECT m.fileId FROM FileMeta m WHERE m.duplicateOf IS NOT NULL)`, params: [] }),
 };
 
 /** Excludes near-duplicates hidden by the duplicate finder (§ duplicates.ts).
@@ -402,7 +402,7 @@ function valueKeywordClause(t: Token): Sql | null {
       return { text: `(f.mtime >= ? AND f.mtime < ?)`, params: [k.from.getTime(), k.to.getTime()] };
     case "taken":
       return {
-        text: `EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.takenAt >= ? AND m.takenAt < ?)`,
+        text: `f.id IN (SELECT m.fileId FROM FileMeta m WHERE m.takenAt >= ? AND m.takenAt < ?)`,
         params: [k.from.getTime(), k.to.getTime()],
       };
     case "source":

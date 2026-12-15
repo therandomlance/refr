@@ -237,19 +237,47 @@ export async function deleteTag(name: string) {
 
 export type TreeNode = { name: string; count: number };
 
-let treeCache: { at: number; data: TreeNode[] } | null = null;
-let treePending: Promise<TreeNode[]> | null = null;
-let treeGeneration = 0;
-const TREE_TTL = 5000;
+type TagTreeState = {
+  cache: { stamp: string; checkedAt: number; data: TreeNode[] } | null;
+  pending: Promise<TreeNode[]> | null;
+  generation: number;
+};
 
-/** Full tag list with counts including descendants, deduped per file. */
+const globalForTagTree = globalThis as typeof globalThis & { refrTagTree?: TagTreeState };
+const tagTreeState = (globalForTagTree.refrTagTree ??= { cache: null, pending: null, generation: 0 });
+const TREE_STAMP_INTERVAL = 5000;
+
+async function readTreeStamp(generation: number): Promise<string> {
+  const rows = await db.$queryRawUnsafe<
+    { ftc: bigint | number; ftm: bigint | number; tc: bigint | number; tm: bigint | number }[]
+  >(
+    `SELECT (SELECT COUNT(*) FROM FileTag) AS ftc,
+            (SELECT COALESCE(MAX(rowid), 0) FROM FileTag) AS ftm,
+            (SELECT COUNT(*) FROM Tag) AS tc,
+            (SELECT COALESCE(MAX(rowid), 0) FROM Tag) AS tm`,
+  );
+  const r = rows[0];
+  return `${Number(r?.ftc ?? 0)}:${Number(r?.ftm ?? 0)}:${Number(r?.tc ?? 0)}:${Number(r?.tm ?? 0)}:${generation}`;
+}
+
+/** Full tag list with counts including descendants, deduped per file.
+ *  Cached process-wide until tags/links actually change (checked via lightweight
+ *  stamp after TREE_STAMP_INTERVAL, and invalidated immediately on tag writes). */
 export async function tree(): Promise<TreeNode[]> {
-  if (treeCache && Date.now() - treeCache.at < TREE_TTL) return treeCache.data;
-  if (treePending) return treePending;
-  const pending = loadTree(treeGeneration).finally(() => {
-    if (treePending === pending) treePending = null;
+  const cached = tagTreeState.cache;
+  if (cached) {
+    if (Date.now() - cached.checkedAt < TREE_STAMP_INTERVAL) return cached.data;
+    const stamp = await readTreeStamp(tagTreeState.generation);
+    if (tagTreeState.cache === cached && cached.stamp === stamp) {
+      cached.checkedAt = Date.now();
+      return cached.data;
+    }
+  }
+  if (tagTreeState.pending) return tagTreeState.pending;
+  const pending = loadTree(tagTreeState.generation).finally(() => {
+    if (tagTreeState.pending === pending) tagTreeState.pending = null;
   });
-  treePending = pending;
+  tagTreeState.pending = pending;
   return pending;
 }
 
@@ -269,7 +297,12 @@ async function loadTree(generation: number): Promise<TreeNode[]> {
     WHERE p.prefix <> '' GROUP BY p.prefix ORDER BY p.prefix`;
   const data = rows.map(({ name, count }) => ({ name, count: Number(count) }));
   // A mutation may invalidate this load while its query is in flight.
-  if (treeGeneration === generation) treeCache = { at: Date.now(), data };
+  if (tagTreeState.generation === generation) {
+    const stamp = await readTreeStamp(generation);
+    if (tagTreeState.generation === generation) {
+      tagTreeState.cache = { stamp, checkedAt: Date.now(), data };
+    }
+  }
   return data;
 }
 
@@ -356,9 +389,9 @@ export async function applyRulesToExisting(): Promise<{ renamedTags: number; cha
 }
 
 export function invalidateTreeCache() {
-  treeCache = null;
-  treePending = null;
-  treeGeneration++;
+  tagTreeState.cache = null;
+  tagTreeState.pending = null;
+  tagTreeState.generation++;
 }
 
 export { getOrCreateTag };

@@ -138,11 +138,17 @@ export async function registerNode() {
   }
 
   try {
-    // mirrors prisma/migrations/20261215120000_perf_indexes
+    // mirrors prisma/migrations/20261215120000_perf_indexes + 20261215130000_covering_indexes_2
     await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FilePath_fileId_path_idx" ON "FilePath"("fileId", "path")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FilePath_path_fileId_idx" ON "FilePath"("path", "fileId")`);
     await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileMeta_favorite_fileId_idx" ON "FileMeta"("favorite", "fileId")`);
-    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileMeta_duplicateOf_fileId_idx" ON "FileMeta"("duplicateOf", "fileId")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileMeta_duplicateOf_dhash_fileId_idx" ON "FileMeta"("duplicateOf", "dhash", "fileId")`);
     await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileColor_fileId_l_a_b_weight_idx" ON "FileColor"("fileId", "l", "a", "b", "weight")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualClusterMember_clusterId_rank_fileId_idx" ON "VisualClusterMember"("clusterId", "rank", "fileId")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "File_mediaType_mtime_id_idx" ON "File"("mediaType", "mtime", "id")`);
+    await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "FileMeta_duplicateOf_fileId_idx"`);
+    await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "VisualClusterMember_clusterId_rank_idx"`);
+    await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "File_mediaType_idx"`);
   } catch (e) {
     console.error("[schema] perf_indexes fallback failed:", e instanceof Error ? e.message : e);
   }
@@ -162,6 +168,10 @@ export async function registerNode() {
   const { bootMl, enqueueEmbeddings } = await import("./server/services/ml");
   const { catchUpDhash } = await import("./server/services/duplicates");
   const { catchUpColors, warmColorIndex } = await import("./server/services/colors");
+  const { tree: warmTagTree } = await import("./server/services/tags");
+  const { warmPathIndex } = await import("./server/services/pathComplete");
+  const cfg = await import("./server/services/config");
+  const nodePath = await import("node:path");
   registerOnThumbDrain("embeddings", () => {
     void enqueueEmbeddings();
   });
@@ -174,6 +184,10 @@ export async function registerNode() {
   const moved = await migrateThumbLayout();
   if (moved > 0) console.log(`[thumbs] migrated ${moved} thumbnails into sharded subdirs`);
   void warmColorIndex().catch((e) => console.error("[colors] index warm failed:", e));
+  void warmTagTree().catch((e) => console.error("[tags] tree warm failed:", e));
+  void warmPathIndex(
+    cfg.get().libraries.map((l) => ({ root: nodePath.resolve(l.path), ...(l.alias ? { alias: l.alias } : {}) })),
+  ).catch((e) => console.error("[path] index warm failed:", e));
   void catchUpMissingThumbs().catch((e) => console.error("[thumbs] catch-up failed:", e));
   void repairRotatedThumbs().catch((e) => console.error("[thumbs] orientation repair failed:", e));
 

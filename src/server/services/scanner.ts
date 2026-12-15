@@ -355,23 +355,43 @@ async function deleteFilesAndThumbs(ids: string[]): Promise<number> {
 
 /** Purge: delete File rows with zero paths (+ their thumbnails). Returns count deleted. */
 export async function purgeOrphans(): Promise<number> {
-  const orphans = await db.file.findMany({
-    where: { paths: { none: {} } },
-    select: { id: true },
-  });
+  const orphans = await db.$queryRawUnsafe<{ id: string }[]>(
+    `SELECT f.id FROM File f WHERE NOT EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id)`,
+  );
   return deleteFilesAndThumbs(orphans.map((o) => o.id));
 }
 
 export async function countOrphans(): Promise<number> {
-  return db.file.count({ where: { paths: { none: {} } } });
+  const rows = await db.$queryRawUnsafe<{ c: bigint | number }[]>(
+    `SELECT COUNT(*) AS c FROM File f WHERE NOT EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id)`,
+  );
+  return Number(rows[0]?.c ?? 0);
+}
+
+/** SQL WHERE matching files with no path under any configured library (index-only via FilePath(fileId, path)). */
+function externalWhereSql(): { text: string; params: string[] } {
+  const prefixes = config.libraryRoots().map(rootPrefix);
+  if (prefixes.length === 0) return { text: "1=1", params: [] };
+  const branches: string[] = [];
+  const params: string[] = [];
+  for (const lo of prefixes) {
+    const hi = lo.slice(0, -1) + String.fromCharCode(lo.charCodeAt(lo.length - 1) + 1);
+    branches.push(`(fp.path >= ? AND fp.path < ?)`);
+    params.push(lo, hi);
+  }
+  return {
+    text: `NOT EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id AND (${branches.join(" OR ")}))`,
+    params,
+  };
 }
 
 /** Files with no path under any configured library (e.g. after removing a library). */
 async function externalFiles(): Promise<{ id: string }[]> {
-  const libs = config.libraryRoots().map(rootPrefix);
-  const files = await db.file.findMany({ select: { id: true, paths: { select: { path: true } } } });
-  // ponytail: O(files×paths×libs) filter in JS — one-off maintenance op at single-user scale
-  return files.filter((f) => !f.paths.some((p) => libs.some((l) => p.path.startsWith(l))));
+  const where = externalWhereSql();
+  return db.$queryRawUnsafe<{ id: string }[]>(
+    `SELECT f.id FROM File f WHERE ${where.text}`,
+    ...where.params,
+  );
 }
 
 export async function purgeExternal(): Promise<number> {
@@ -380,5 +400,10 @@ export async function purgeExternal(): Promise<number> {
 }
 
 export async function countExternal(): Promise<number> {
-  return (await externalFiles()).length;
+  const where = externalWhereSql();
+  const rows = await db.$queryRawUnsafe<{ c: bigint | number }[]>(
+    `SELECT COUNT(*) AS c FROM File f WHERE ${where.text}`,
+    ...where.params,
+  );
+  return Number(rows[0]?.c ?? 0);
 }

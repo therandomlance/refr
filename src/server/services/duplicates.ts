@@ -155,7 +155,12 @@ export function findPairs(
   return out.sort((p, q) => p.distance - q.distance || p.a.localeCompare(q.a) || p.b.localeCompare(q.b));
 }
 
-let pairCache: { stamp: string; pairs: DuplicatePair[] } | null = null;
+type PairCacheState = {
+  cache: { stamp: string; pairs: DuplicatePair[] } | null;
+  pending: { stamp: string; promise: Promise<DuplicatePair[]> } | null;
+};
+const globalForDupPairs = globalThis as typeof globalThis & { refrDupPairs?: PairCacheState };
+const pairState = (globalForDupPairs.refrDupPairs ??= { cache: null, pending: null });
 
 async function cacheStamp(): Promise<string> {
   const [s] = await db.$queryRawUnsafe<{ hashed: bigint; hidden: bigint; dismissed: bigint; files: bigint }[]>(
@@ -170,28 +175,35 @@ async function cacheStamp(): Promise<string> {
  *  patches when the cache was current before the write (`before`); otherwise
  *  the next call rebuilds as usual. */
 async function patchCache(before: string, drop: (p: DuplicatePair) => boolean) {
-  const cache = pairCache;
+  const cache = pairState.cache;
   if (cache?.stamp !== before) return;
   const pairs = cache.pairs.filter((p) => !drop(p));
   const stamp = await cacheStamp();
-  if (pairCache === cache) pairCache = { stamp, pairs };
+  if (pairState.cache === cache) pairState.cache = { stamp, pairs };
 }
 
-/** All current candidate pairs among visible files. Cached until hashes,
- *  hidden copies or dismissals change. */
+/** All current candidate pairs among visible files. Cached process-wide (with
+ *  single-flight deduplication) until hashes, hidden copies or dismissals change. */
 async function allPairs(): Promise<DuplicatePair[]> {
   const stamp = await cacheStamp();
-  if (pairCache?.stamp === stamp) return pairCache.pairs;
-  const rows = await db.$queryRawUnsafe<{ id: string; dhash: bigint }[]>(
-    `SELECT fileId AS id, dhash FROM FileMeta WHERE dhash IS NOT NULL AND duplicateOf IS NULL`,
-  );
-  const dismissed = await db.duplicateDismissal.findMany();
-  const pairs = findPairs(
-    rows.map((r) => ({ id: r.id, hash: BigInt(r.dhash) })),
-    new Set(dismissed.map((d) => `${d.a}|${d.b}`)),
-  );
-  pairCache = { stamp, pairs };
-  return pairs;
+  if (pairState.cache?.stamp === stamp) return pairState.cache.pairs;
+  if (pairState.pending?.stamp === stamp) return pairState.pending.promise;
+  const promise = (async () => {
+    const rows = await db.$queryRawUnsafe<{ id: string; dhash: bigint }[]>(
+      `SELECT fileId AS id, dhash FROM FileMeta WHERE dhash IS NOT NULL AND duplicateOf IS NULL`,
+    );
+    const dismissed = await db.duplicateDismissal.findMany();
+    const pairs = findPairs(
+      rows.map((r) => ({ id: r.id, hash: BigInt(r.dhash) })),
+      new Set(dismissed.map((d) => `${d.a}|${d.b}`)),
+    );
+    pairState.cache = { stamp, pairs };
+    return pairs;
+  })().finally(() => {
+    if (pairState.pending?.promise === promise) pairState.pending = null;
+  });
+  pairState.pending = { stamp, promise };
+  return promise;
 }
 
 export type PairFile = { id: string; width: number | null; height: number | null; size: number; path: string | null; mediaType: string; tags: number };

@@ -56,8 +56,12 @@ type Folder = { name: string; key: string; count: number };
 type Index = { sig: string; at: number; folders: Folder[]; byName: Map<string, Folder> };
 
 const TTL_MS = 60_000;
-let index: Index | null = null;
-let building: { sig: string; promise: Promise<Index> } | null = null;
+type PathIndexState = {
+  index: Index | null;
+  building: { sig: string; promise: Promise<Index> } | null;
+};
+const globalForPathIndex = globalThis as typeof globalThis & { refrPathIndex?: PathIndexState };
+const pathIndexState = (globalForPathIndex.refrPathIndex ??= { index: null, building: null });
 
 /** Every folder (and its ancestors up to the library root) that holds indexed
  *  files, with recursive path counts. Built from FilePath, so it lists what a
@@ -92,27 +96,33 @@ async function buildIndex(libs: PathLib[], sig: string): Promise<Index> {
 
 async function folderIndex(libs: PathLib[]): Promise<Index> {
   const sig = JSON.stringify(libs);
-  if (index?.sig === sig && Date.now() - index.at < TTL_MS) return index;
-  if (building?.sig !== sig) {
+  if (pathIndexState.index?.sig === sig && Date.now() - pathIndexState.index.at < TTL_MS) return pathIndexState.index;
+  if (pathIndexState.building?.sig !== sig) {
     const p = buildIndex(libs, sig).then((i) => {
-      if (building?.promise === p) index = i;
+      if (pathIndexState.building?.promise === p) pathIndexState.index = i;
       return i;
     });
     const entry = { sig, promise: p };
-    building = entry;
+    pathIndexState.building = entry;
     void p.catch(() => undefined).finally(() => {
-      if (building === entry) building = null;
+      if (pathIndexState.building === entry) pathIndexState.building = null;
     });
   }
   // same libraries, just stale → answer from the old index while rebuilding
-  if (index?.sig === sig) return index;
-  return building.promise;
+  if (pathIndexState.index?.sig === sig) return pathIndexState.index;
+  return pathIndexState.building.promise;
+}
+
+/** Pre-warm the folder autocomplete index at server boot. */
+export async function warmPathIndex(libs: PathLib[]): Promise<void> {
+  if (libs.length === 0) return;
+  await folderIndex(libs);
 }
 
 /** Test hook: drop the cached folder index. */
 export function resetFolderIndex() {
-  index = null;
-  building = null;
+  pathIndexState.index = null;
+  pathIndexState.building = null;
 }
 
 /** Folders whose `alias/rel` (or `libname/rel`) contains `term` — ranked like

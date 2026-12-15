@@ -28,7 +28,7 @@ model File {
     visualClusters VisualClusterMember[]
 
     @@index([mtime, id]) // keyset pagination for default sort
-    @@index([mediaType])
+    @@index([mediaType, mtime, id])
 }
 
 model FilePath {
@@ -41,6 +41,7 @@ model FilePath {
 
     @@index([fileId])
     @@index([fileId, path])
+    @@index([path, fileId])
 }
 
 model Tag {
@@ -131,7 +132,7 @@ model FileMeta {
     @@index([favorite])
     @@index([favorite, fileId])
     @@index([duplicateOf])
-    @@index([duplicateOf, fileId])
+    @@index([duplicateOf, dhash, fileId])
 }
 
 /// "Not duplicates" decisions from the duplicate finder; a < b.
@@ -167,7 +168,7 @@ model VisualClusterMember {
     file      File          @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
     @@id([clusterId, fileId])
-    @@index([clusterId, rank])
+    @@index([clusterId, rank, fileId])
     @@index([fileId])
 }
 
