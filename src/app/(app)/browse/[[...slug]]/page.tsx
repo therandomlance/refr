@@ -12,7 +12,7 @@ import { ContextMenu } from "refr/app/_components/context-menu";
 import { ConfirmDialog, PromptDialog, TagPromptDialog } from "refr/app/_components/dialog";
 import { publishViewerList } from "refr/app/_components/viewer-store";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
-import { VisualGroupCard, VisualGroupsStrip } from "refr/app/_components/visual-groups";
+import { VisualGroupCard } from "refr/app/_components/visual-groups";
 import { usePersistentBoolean, usePersistentString } from "refr/lib/persistent-state";
 import { staticSuggestionOptions, useSuggestionActions } from "refr/app/_components/tag-actions";
 import { SIZE_SCALE } from "refr/lib/grid-rows";
@@ -21,8 +21,6 @@ import {
   isAutoVisualGroupLabel,
   UNCLUSTERED_ID,
   visualGroupTitle,
-  type AdHocRegroupResult,
-  type AdHocVisualGroup,
   type VisualGroupNode,
 } from "refr/lib/clusters";
 import type { Sort, Token } from "refr/server/services/search";
@@ -128,18 +126,12 @@ export default function BrowsePage() {
   const [showAllSubgroups, setShowAllSubgroups] = useState(false);
   const [similarGroupsOpen, setSimilarGroupsOpen] = usePersistentBoolean("refr:browse:similar-groups-open", () => false);
 
-  // In-place ad-hoc regrouping & recursive state for Tags/Folders mode
+  // Recursive toggle for Tags/Folders mode
   const [includeKids, setIncludeKids] = useState(true);
-  const [adHocResult, setAdHocResult] = useState<AdHocRegroupResult | null>(null);
-  const [activeAdHoc, setActiveAdHoc] = useState<AdHocVisualGroup | null>(null);
-  useEffect(() => {
-    setAdHocResult(null);
-    setActiveAdHoc(null);
-  }, [mode, selected, includeKids]);
   useEffect(() => {
     setSelection((prev) => (prev.size === 0 ? prev : new Set()));
     setShowAllSubgroups(false);
-  }, [mode, selected, selectedVisualId, untaggedOnly, activeAdHoc]);
+  }, [mode, selected, selectedVisualId, untaggedOnly]);
 
   // Tag management dialogs
   const [tagMenu, setTagMenu] = useState<{ key: string; x: number; y: number } | null>(null);
@@ -170,7 +162,7 @@ export default function BrowsePage() {
     refetchInterval: (q) => (q.state.data?.running ? 1200 : false),
   });
   const clusterReadinessQ = api.clusters.readiness.useQuery(undefined, {
-    enabled: mode === "visual" || (selected !== null && mlStatus.data?.enabled === true),
+    enabled: mode === "visual",
     staleTime: 60_000,
   });
 
@@ -182,7 +174,6 @@ export default function BrowsePage() {
     if (prevBuilding.current && !st.running) {
       void utils.clusters.tree.invalidate();
       void utils.clusters.summary.invalidate();
-      void utils.clusters.facets.invalidate();
       void utils.clusters.readiness.invalidate();
       if (st.stage === "cancelled") notify({ message: "Visual grouping cancelled." });
       else if (st.error) notify({ message: st.error, error: true });
@@ -204,7 +195,6 @@ export default function BrowsePage() {
 
   const invalidateAfterTag = () => {
     void utils.clusters.tree.invalidate();
-    void utils.clusters.facets.invalidate();
     void utils.clusters.forFile.invalidate();
     void utils.files.invalidate();
     void utils.search.invalidate();
@@ -267,7 +257,6 @@ export default function BrowsePage() {
     meta: { customFeedback: true },
     onSuccess: (r) => {
       void utils.clusters.tree.invalidate();
-      void utils.clusters.facets.invalidate();
       void utils.clusters.forFile.invalidate();
       void utils.clusters.similar.invalidate();
       notify({
@@ -498,19 +487,6 @@ export default function BrowsePage() {
     mode === "visual" || mlStatus.data?.enabled === true || (visualSummary?.built ?? false) || (hasVisualGroupsQ.data ?? false);
   const visualJob = clusterStatusQ.data;
   const visualReadiness = clusterReadinessQ.data;
-  const visualAvailable =
-    mode === "visual"
-      ? (visualSummary?.built ?? false) && (visualSummary?.groupCount ?? 0) > 0
-      : (hasVisualGroupsQ.data ?? false);
-  const visualStripEnabled = visualAvailable || mlStatus.data?.state === "ready";
-  const canRegroup =
-    mlStatus.data?.enabled === true &&
-    (visualReadiness ? visualReadiness.pythonExists && visualReadiness.evocInstalled : mlStatus.data?.state === "ready");
-  const regroupDisabledReason = !mlStatus.data?.enabled
-    ? "Enable Semantic Search in Settings to regroup images."
-    : visualReadiness && !visualReadiness.evocInstalled
-      ? "EVoC clustering package is not installed yet."
-      : undefined;
   const visualIsStale =
     (visualSummary?.staleCount ?? 0) > 0 ||
     (visualSummary?.staleModel ?? false) ||
@@ -540,26 +516,14 @@ export default function BrowsePage() {
     if (Number.isInteger(cid)) setVisualMenu({ clusterId: cid, x, y });
   }, []);
 
-  // Active MediaGrid source (handles Tags, Folders, Visual, and active in-place ad-hoc regroup)
+  // Active MediaGrid source (handles Tags, Folders, and Visual modes)
   const gridSource: GridSource = useMemo(() => {
-    if (activeAdHoc) return { kind: "ids", ids: activeAdHoc.fileIds };
     if (mode === "visual" && selectedVisualId !== null) {
       return { kind: "files", clusterId: selectedVisualId, untaggedOnly };
     }
     if (mode === "folders") return { kind: "files", pathPrefix: selected ?? undefined };
     return { kind: "files", tag: selected ?? undefined };
-  }, [activeAdHoc, mode, selectedVisualId, untaggedOnly, selected]);
-
-  const openFacetInSearch = (clusterId: number) => {
-    const tokens: Token[] = [];
-    if (mode === "folders" && selected) {
-      tokens.push({ kind: "tag", tag: `path:${selected}`, negate: false, exact: !includeKids, or: false, wildcard: false });
-    } else if (mode === "tags" && selected) {
-      tokens.push({ kind: "tag", tag: selected, negate: false, exact: !includeKids, or: false, wildcard: false });
-    }
-    tokens.push({ kind: "cluster", tag: String(clusterId), negate: false, exact: false, or: false, wildcard: false });
-    router.push(`/search?q=${encodeURIComponent(JSON.stringify(tokens))}`);
-  };
+  }, [mode, selectedVisualId, untaggedOnly, selected]);
 
   const visualTitleFor = (cid: number) => {
     if (cid === UNCLUSTERED_ID) return "Unclustered";
@@ -906,8 +870,8 @@ export default function BrowsePage() {
         ) : (
           <MediaGrid
             source={gridSource}
-            sort={mode === "visual" && !activeAdHoc ? visualSort : undefined}
-            onSortChange={mode === "visual" && !activeAdHoc ? setVisualSort : undefined}
+            sort={mode === "visual" ? visualSort : undefined}
+            onSortChange={mode === "visual" ? setVisualSort : undefined}
             recursive={mode !== "visual" ? includeKids : undefined}
             onRecursiveChange={mode !== "visual" ? setIncludeKids : undefined}
             tagBadges={{ context: mode === "tags" ? selected : null }}
@@ -925,18 +889,6 @@ export default function BrowsePage() {
                   />
                   Untagged only
                 </label>
-              ) : activeAdHoc ? (
-                <span className="chip">
-                  {activeAdHoc.id === UNCLUSTERED_ID ? "Unclustered" : visualGroupTitle(activeAdHoc.label)}
-                  <button
-                    type="button"
-                    className="x"
-                    aria-label="Show all images"
-                    onClick={() => setActiveAdHoc(null)}
-                  >
-                    <Icon name="close" size={12} />
-                  </button>
-                </span>
               ) : undefined
             }
             header={
@@ -1039,25 +991,6 @@ export default function BrowsePage() {
                       {untaggedOnly ? "Untagged images in this group" : "All images in this group"}
                     </div>
                   </div>
-                )}
-                {mode !== "visual" && selected !== null && (
-                  <VisualGroupsStrip
-                    storageKey="refr:browse:visual-strip-open"
-                    scope={
-                      mode === "folders"
-                        ? { pathPrefix: selected, recursive: includeKids }
-                        : { tag: selected, recursive: includeKids }
-                    }
-                    enabled={visualStripEnabled}
-                    hasCanonical={visualAvailable}
-                    canRegroup={canRegroup}
-                    regroupDisabledReason={regroupDisabledReason}
-                    onSelectFacet={(g) => openFacetInSearch(g.id)}
-                    adHocResult={adHocResult}
-                    activeAdHocId={activeAdHoc?.id ?? null}
-                    onAdHocChange={setAdHocResult}
-                    onSelectAdHoc={setActiveAdHoc}
-                  />
                 )}
                 {mode === "tags" && anySuggestionData && (
                   <div className="mb-2 mt-1 rounded card">
