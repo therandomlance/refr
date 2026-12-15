@@ -5,7 +5,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useSearchParams } from "next/navigation";
 import { api } from "refr/trpc/react";
 import type { FileSummary, Sort, Token } from "refr/server/services/search";
-import { isVectorToken } from "refr/server/services/search";
+import { isPositiveColorToken, isVectorToken } from "refr/server/services/search";
 import type { TimelineBucket } from "refr/lib/timeline";
 import { buildTimelineLayout, timelineOffset, timelinePosition, timelineRowHeight, type TimelineLayout, type TimelineRow } from "refr/lib/timeline-layout";
 import { buildRows, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
@@ -89,7 +89,12 @@ export function MediaGrid({
           const n = Number.parseInt(t.tag, 10);
           return Number.isInteger(n) && n > 0;
         })));
-  const supportsSimilarity = vectorMode || clusterSimilarityMode;
+  const colorSimilarityMode =
+    !vectorMode &&
+    !clusterSimilarityMode &&
+    source.kind === "search" &&
+    source.tokens.some(isPositiveColorToken);
+  const supportsSimilarity = vectorMode || clusterSimilarityMode || colorSimilarityMode;
   const rawSort = vectorMode ? "similarity" : controlledSort ?? internalSort;
   const sort: Sort = !supportsSimilarity && rawSort === "similarity" ? "date" : rawSort;
   const setSort = onSortChange ?? setInternalSort;
@@ -1048,7 +1053,7 @@ export function MediaGrid({
             <option value="date">Date</option>
             {supportsSimilarity && (
               <option value="similarity">
-                {clusterSimilarityMode ? "Most typical" : "Similarity"}
+                {clusterSimilarityMode ? "Most typical" : colorSimilarityMode ? "Color match" : "Similarity"}
               </option>
             )}
             <option value="name">Name</option>

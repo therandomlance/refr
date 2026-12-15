@@ -399,6 +399,7 @@ async function makeThumb(job: ThumbJob): Promise<boolean> {
       // so the drain hooks recompute them from the regenerated file.
       await db.fileMeta.updateMany({ where: { fileId: job.fileId }, data: { dhash: null } }).catch(() => undefined);
       await db.fileEmbedding.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
+      await db.fileColor.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
     }
     return true;
   } catch {

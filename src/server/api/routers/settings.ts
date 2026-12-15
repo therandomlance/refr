@@ -5,6 +5,7 @@ import * as config from "refr/server/services/config";
 import * as auth from "refr/server/services/auth";
 import { scanNow, scanStatus } from "refr/server/services/scanner";
 import { thumbStatus } from "refr/server/services/thumbs";
+import { colorStatus } from "refr/server/services/colors";
 import { listSnapshots, snapshotDb } from "refr/server/services/backup";
 import { enqueueTagVectors } from "refr/server/services/ml";
 
@@ -67,6 +68,7 @@ export const settingsRouter = createTRPCRouter({
   backupNow: protectedProcedure.mutation(() => snapshotDb()),
 
   thumbStatus: protectedProcedure.query(() => thumbStatus()),
+  colorStatus: protectedProcedure.query(() => colorStatus()),
 
   setPassword: protectedProcedure
     .input(z.object({ current: z.string().optional(), next: z.string().min(1) }))

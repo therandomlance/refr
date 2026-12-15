@@ -24,6 +24,7 @@ model File {
     embedding      FileEmbedding?
     denials        SuggestionDenial[]
     meta           FileMeta?
+    colors         FileColor[]
     visualClusters VisualClusterMember[]
 
     @@index([mtime, id]) // keyset pagination for default sort
@@ -165,4 +166,19 @@ model VisualClusterMember {
     @@id([clusterId, fileId])
     @@index([clusterId, rank])
     @@index([fileId])
+}
+
+/// Dominant perceptual colors per file (up to 5 OKLab swatches extracted from thumbnail).
+model FileColor {
+    fileId String
+    rank   Int // 0..4 (0 = largest pixel share)
+    hex    String // "#rrggbb"
+    l      Float // OKLab L [0..1]
+    a      Float // OKLab a
+    b      Float // OKLab b
+    weight Float // fraction of pixels in bucket [0..1]
+    file   File   @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+    @@id([fileId, rank])
+    @@index([l, a, b, fileId])
 }

@@ -604,6 +604,9 @@ function BackgroundStatus() {
   const thumbs = api.settings.thumbStatus.useQuery(undefined, {
     refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
   });
+  const colors = api.settings.colorStatus.useQuery(undefined, {
+    refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
+  });
   const ml = api.ml.status.useQuery(undefined, {
     refetchInterval: (q) => {
       const d = q.state.data;
@@ -619,6 +622,7 @@ function BackgroundStatus() {
   const rows: { label: string; detail: string }[] = [];
   if (scan.data?.running) rows.push({ label: "Scan", detail: `${scan.data.phase} — ${scan.data.processed}/${scan.data.total || "?"}` });
   if (thumbs.data?.running) rows.push({ label: "Thumbnails", detail: `${thumbs.data.processed}/${thumbs.data.total || "?"} generated` });
+  if (colors.data?.running) rows.push({ label: "Color index", detail: `${colors.data.done}/${colors.data.total || "?"}` });
   if (ml.data?.enabled && (ml.data.state === "bootstrapping" || ml.data.state === "starting")) {
     rows.push({ label: "ML sidecar", detail: ml.data.state });
   } else if (ml.data?.embeddingRunning) {

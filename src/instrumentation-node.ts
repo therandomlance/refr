@@ -119,6 +119,24 @@ export async function registerNode() {
     console.error("[schema] VisualCluster fallback failed:", e instanceof Error ? e.message : e);
   }
 
+  try {
+    // mirrors prisma/migrations/20261215000000_file_colors
+    await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "FileColor" (
+    "fileId" TEXT NOT NULL,
+    "rank" INTEGER NOT NULL,
+    "hex" TEXT NOT NULL,
+    "l" REAL NOT NULL,
+    "a" REAL NOT NULL,
+    "b" REAL NOT NULL,
+    "weight" REAL NOT NULL,
+    PRIMARY KEY ("fileId", "rank"),
+    CONSTRAINT "FileColor_fileId_fkey" FOREIGN KEY ("fileId") REFERENCES "File" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+)`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileColor_l_a_b_fileId_idx" ON "FileColor"("l", "a", "b", "fileId")`);
+  } catch (e) {
+    console.error("[schema] FileColor fallback failed:", e instanceof Error ? e.message : e);
+  }
+
   const { watch } = await import("./server/services/config");
   watch();
   try {
@@ -133,11 +151,15 @@ export async function registerNode() {
   const { catchUpMissingThumbs, migrateThumbLayout, registerOnThumbDrain, repairRotatedThumbs } = await import("./server/services/thumbs");
   const { bootMl, enqueueEmbeddings } = await import("./server/services/ml");
   const { catchUpDhash } = await import("./server/services/duplicates");
+  const { catchUpColors } = await import("./server/services/colors");
   registerOnThumbDrain("embeddings", () => {
     void enqueueEmbeddings();
   });
   registerOnThumbDrain("dhash", () => {
     void catchUpDhash().catch((e) => console.error("[dhash] catch-up failed:", e));
+  });
+  registerOnThumbDrain("colors", () => {
+    void catchUpColors().catch((e) => console.error("[colors] catch-up failed:", e));
   });
   const moved = await migrateThumbLayout();
   if (moved > 0) console.log(`[thumbs] migrated ${moved} thumbnails into sharded subdirs`);

@@ -1,3 +1,5 @@
+import { normalizeHex } from "./palette-colors";
+
 /** Metadata keyword names (§9.3) — surfaced in the search autocomplete.
  *  Their SQL lives in KEYWORDS (src/server/services/search.ts); keep this
  *  list and that registry's keys in sync. Unknown → literal tag.
@@ -32,7 +34,7 @@ export const DUPLICATE_KEYWORD = "is:duplicate";
 
 /** Prefixes of the value-carrying keywords, offered as fill rows in the search
  *  autocomplete (picking one fills the input; the user types the value). */
-export const KEYWORD_HINTS = ["w>", "h>", "tags=", "added:", "date:", "taken:", "source:"] as const;
+export const KEYWORD_HINTS = ["w>", "h>", "tags=", "added:", "date:", "taken:", "source:", "color:"] as const;
 
 export type CompareOp = ">" | "<" | ">=" | "<=" | "=";
 
@@ -46,13 +48,25 @@ export type ValueKeyword =
   /** EXIF date taken within [from, to) */
   | { kind: "taken"; from: Date; to: Date }
   /** source URL contains the text (case-insensitive) */
-  | { kind: "source"; text: string };
+  | { kind: "source"; text: string }
+  /** perceptual OKLab color or multi-color palette match (`color:#e05a47` or `color:#c1,#c2,...`) */
+  | { kind: "color"; colors: string[] };
 
 const UNIT_DAYS = { d: 1, w: 7, m: 30, y: 365 } as const;
 
+/** Parse `color:#rrggbb` or `color:#c1,#c2,...` into normalized `#rrggbb` list (1..10). */
+export function parseColorKeyword(tag: string): string[] | null {
+  if (!tag.toLowerCase().startsWith("color:")) return null;
+  const raw = tag.slice(6).trim();
+  if (!raw) return null;
+  const parts = raw.split(",").map((p) => normalizeHex(p)).filter((p): p is string => p !== null);
+  if (parts.length === 0 || parts.length !== raw.split(",").length || parts.length > 10) return null;
+  return [...new Set(parts)];
+}
+
 /**
  * Parse a value keyword: `w>2000`, `h<=1080`, `tags=0`, `added:7d` (d/w/m/y),
- * `date:2024`, `date:2024-03`, `date:2024-03-15`. Null when `tag` isn't one, in
+ * `date:2024`, `date:2024-03`, `date:2024-03-15`, `color:#e05a47`. Null when `tag` isn't one, in
  * which case it's an ordinary tag. Client-safe — TagInput uses it to keep a
  * typed keyword literal instead of offering a semantic fallback.
  */
@@ -65,6 +79,8 @@ export function parseValueKeyword(tag: string): ValueKeyword | null {
   }
   m = /^added:(\d+)([dwmy])$/.exec(tag);
   if (m) return { kind: "added", days: Number(m[1]) * UNIT_DAYS[m[2] as keyof typeof UNIT_DAYS] };
+  const colors = parseColorKeyword(tag);
+  if (colors) return { kind: "color", colors };
   m = /^source:(.+)$/s.exec(tag);
   if (m) return { kind: "source", text: m[1]! };
   const dm = /^(?<kind>date|taken):(?<y>\d{4})(?:-(?<mo>\d{1,2})(?:-(?<d>\d{1,2}))?)?$/.exec(tag)?.groups;

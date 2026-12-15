@@ -7,6 +7,8 @@ import { ConfirmDialog, Dialog, PromptDialog } from "refr/app/_components/dialog
 import { SidePanel } from "refr/app/_components/side-panel";
 import { ContextMenu } from "refr/app/_components/context-menu";
 import { MAX_PALETTE_COLORS, contrast, exportPng, normalizeHex, reorderColor } from "refr/lib/palette-colors";
+import { exportAse, exportGpl, exportProcreateSwatches } from "refr/lib/palette-exports";
+import { ColorWheelPanel } from "./_components/color-wheel";
 import { copyText } from "refr/lib/clipboard";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
 import { thumbUrl } from "refr/lib/thumbs";
@@ -80,6 +82,12 @@ export default function PalettesPage() {
 
   const open = (p: (typeof items)[number]) =>
     setEditing({ name: p.name, colors: p.colors, folder: p.folder, sourceFileId: p.sourceFileId, orig: { name: p.name, folder: p.folder } });
+
+  const findMatchingImages = (colors: string[]) => {
+    if (!colors.length) return;
+    const tokens = [{ kind: "tag", tag: `color:${colors.join(",")}`, negate: false, exact: false, or: false, wildcard: false }];
+    router.push(`/search?q=${encodeURIComponent(JSON.stringify(tokens))}`);
+  };
 
   // drag a palette card onto a sidebar folder row to move it
   const dropProps = (toFolder: string) => ({
@@ -219,6 +227,7 @@ export default function PalettesPage() {
           saving={saving}
           extracting={extract.isPending}
           onExtract={(n) => extract.mutateAsync({ fileId: editing.sourceFileId!, n })}
+          onFindMatching={findMatchingImages}
           onSave={async (e) => {
             const isEdit = !!e.orig && e.orig.name === e.name && e.orig.folder === e.folder;
             try {
@@ -231,21 +240,32 @@ export default function PalettesPage() {
           onClose={() => { if (!saving) setEditing(null); }}
         />
       )}
-      {menu && (
-        <ContextMenu
-          x={menu.x}
-          y={menu.y}
-          onClose={() => setMenu(null)}
-          items={[
-            {
-              label: "Export PNG",
-              onClick: () => exportPng(menu.p.name, items.find((x) => x.name === menu.p.name && x.folder === menu.p.folder)?.colors ?? []),
-            },
-            { label: "Move to folder…", onClick: () => setMoveOf(menu.p) },
-            { label: "Delete…", onClick: () => setDeleteOf(menu.p), danger: true },
-          ]}
-        />
-      )}
+      {menu && (() => {
+        const pal = items.find((x) => x.name === menu.p.name && x.folder === menu.p.folder);
+        const palColors = pal?.colors ?? [];
+        return (
+          <ContextMenu
+            x={menu.x}
+            y={menu.y}
+            onClose={() => setMenu(null)}
+            items={[
+              { label: "Find matching images", onClick: () => findMatchingImages(palColors) },
+              {
+                label: "Export",
+                submenu: [
+                  { label: "PNG image (.png)", onClick: () => exportPng(menu.p.name, palColors) },
+                  { label: "Krita / GIMP (.gpl)", onClick: () => exportGpl(menu.p.name, palColors) },
+                  { label: "Adobe / CSP (.ase)", onClick: () => exportAse(menu.p.name, palColors) },
+                  { label: "Procreate (.swatches)", onClick: () => exportProcreateSwatches(menu.p.name, palColors) },
+                ],
+              },
+              "sep",
+              { label: "Move to folder…", onClick: () => setMoveOf(menu.p) },
+              { label: "Delete…", onClick: () => setDeleteOf(menu.p), danger: true },
+            ]}
+          />
+        );
+      })()}
       {moveOf && (
         <FolderPicker
           folders={folders}
@@ -348,6 +368,7 @@ function PaletteEditor({
   saving,
   extracting,
   onExtract,
+  onFindMatching,
   onSave,
   onClose,
 }: {
@@ -356,6 +377,7 @@ function PaletteEditor({
   saving: boolean;
   extracting: boolean;
   onExtract: (n: number) => Promise<string[]>;
+  onFindMatching: (colors: string[]) => void;
   onSave: (e: Editing) => Promise<void>;
   onClose: () => void;
 }) {
@@ -367,6 +389,9 @@ function PaletteEditor({
   const [hexDraft, setHexDraft] = useState("");
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [extractN, setExtractN] = useState(editing.colors.length);
+  const [showWheel, setShowWheel] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [exportMenu, setExportMenu] = useState<{ x: number; y: number } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragColor = useRef<number | null>(null);
 
@@ -506,10 +531,11 @@ function PaletteEditor({
                 if (dragColor.current !== null) reorder(dragColor.current, i);
                 dragColor.current = null;
               }}
+              onClick={() => setActiveIdx(i)}
               style={{
                 background: c,
                 color: contrast(c),
-                outline: picking === i ? "2px solid var(--accent)" : "none",
+                outline: picking === i || (showWheel && activeIdx === i) ? "2px solid var(--accent)" : "none",
                 outlineOffset: -2,
               }}
             >
@@ -619,6 +645,24 @@ function PaletteEditor({
             )}
           </div>
         )}
+
+        {showWheel && (
+          <ColorWheelPanel
+            colors={e.colors}
+            activeIdx={activeIdx}
+            onSelectIdx={setActiveIdx}
+            onChangeColor={setColor}
+            onAddColor={(hex) => {
+              if (e.colors.length >= MAX_PALETTE_COLORS) return;
+              setE((s) => ({ ...s, colors: [...s.colors, hex] }));
+              setActiveIdx(e.colors.length);
+            }}
+            onAddMany={(hexes) => {
+              if (!hexes.length) return;
+              setE((s) => ({ ...s, colors: [...s.colors, ...hexes].slice(0, MAX_PALETTE_COLORS) }));
+            }}
+          />
+        )}
       </div>
       </fieldset>
 
@@ -626,7 +670,10 @@ function PaletteEditor({
         <button
           className="btn"
           disabled={saving || e.colors.length >= MAX_PALETTE_COLORS}
-          onClick={() => setE({ ...e, colors: [...e.colors, "#888888"] })}
+          onClick={() => {
+            setE({ ...e, colors: [...e.colors, "#888888"] });
+            setActiveIdx(e.colors.length);
+          }}
         >
           + Add color
         </button>
@@ -646,12 +693,52 @@ function PaletteEditor({
             </button>
           </span>
         )}
-        <button className="btn" disabled={saving} onClick={() => exportPng(e.name, e.colors)}>Export PNG</button>
+        <button
+          type="button"
+          className={`btn ${showWheel ? "primary" : ""}`}
+          aria-pressed={showWheel}
+          disabled={saving}
+          onClick={() => setShowWheel((v) => !v)}
+        >
+          Color wheel
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={saving || e.colors.length === 0}
+          onClick={() => onFindMatching(e.colors)}
+        >
+          Find matching images
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={saving}
+          onClick={(ev) => {
+            const r = ev.currentTarget.getBoundingClientRect();
+            setExportMenu({ x: r.left, y: r.bottom + 6 });
+          }}
+        >
+          Export ▾
+        </button>
         <div className="flex-1" />
         <button className="btn" aria-disabled={saving} onClick={requestClose}>Cancel</button>
         <button className="btn primary" disabled={saving || !e.name.trim()} onClick={() => void onSave(e)}>{saving ? "Saving…" : "Save"}</button>
       </div>
     </Dialog>
+    {exportMenu && (
+      <ContextMenu
+        x={exportMenu.x}
+        y={exportMenu.y}
+        onClose={() => setExportMenu(null)}
+        items={[
+          { label: "PNG image (.png)", onClick: () => exportPng(e.name, e.colors) },
+          { label: "Krita / GIMP (.gpl)", onClick: () => exportGpl(e.name, e.colors) },
+          { label: "Adobe / CSP (.ase)", onClick: () => exportAse(e.name, e.colors) },
+          { label: "Procreate (.swatches)", onClick: () => exportProcreateSwatches(e.name, e.colors) },
+        ]}
+      />
+    )}
     {confirmDiscard && (
       <ConfirmDialog
         title="Discard changes?"

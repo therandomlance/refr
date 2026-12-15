@@ -14,6 +14,7 @@ import {
   nextCursorFor,
   PAGE_SIZE,
   pathUnderSql,
+  type ColorRank,
   type FileSummary,
   type ListResult,
   type Sort,
@@ -118,6 +119,7 @@ export async function executeList(input: {
   cursor?: string | null;
   limit?: number;
   clusterId?: number;
+  colorRank?: ColorRank;
 }): Promise<ListResult> {
   const limit = input.limit ?? PAGE_SIZE;
   const cursor = input.cursor ?? null;
@@ -156,6 +158,7 @@ export async function executeList(input: {
       cursor,
       page.map((r) => ({ mtime: new Date(toMs(r.mtime)) })),
       input.clusterId,
+      !!input.colorRank,
     );
   }
 

@@ -9,8 +9,9 @@ import { TagInput } from "refr/app/_components/tag-input";
 import { useFileContextMenu } from "refr/app/_components/file-menu";
 import { SavedSearches } from "refr/app/_components/saved-searches";
 import { PromptDialog } from "refr/app/_components/dialog";
-import { commitToken, isVectorToken, parseQuery, serializeQuery, tokenSchema, type Sort, type Token } from "refr/server/services/search";
-import { KEYWORD_HINTS, KEYWORD_NAMES } from "refr/lib/keywords";
+import { commitToken, isPositiveColorToken, isVectorToken, parseQuery, serializeQuery, tokenSchema, type Sort, type Token } from "refr/server/services/search";
+import { KEYWORD_HINTS, KEYWORD_NAMES, parseColorKeyword } from "refr/lib/keywords";
+import { QUICK_SEARCH_COLORS } from "refr/lib/color";
 import { useSuggestionActions } from "refr/app/_components/tag-actions";
 import { Icon } from "refr/app/_components/icon";
 import type { SavedNode } from "refr/lib/saved-searches";
@@ -29,11 +30,31 @@ export default function SearchPage() {
   const [tokens, setTokens] = useState<Token[]>(() => tokensFromUrl(params));
   const [sort, setSort] = useState<Sort>(() => {
     const initial = tokensFromUrl(params);
-    return initial.some(isVectorToken) || initial.some(isPositiveClusterToken) ? "similarity" : "date";
+    return initial.some(isVectorToken) || initial.some(isPositiveClusterToken) || initial.some(isPositiveColorToken)
+      ? "similarity"
+      : "date";
   });
   const skipAutoSortRef = useRef(false);
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [savePrompt, setSavePrompt] = useState(false);
+  const [colorPickerOpen, setColorPickerOpen] = useState(false);
+  const [customHex, setCustomHex] = useState("#e05a47");
+  const [exactColor, setExactColor] = useState(false);
+  const colorPickerRef = useRef<HTMLDivElement>(null);
+  const savedPalettes = api.palettes.list.useQuery(undefined, { enabled: colorPickerOpen, staleTime: 30_000 });
+  useEffect(() => {
+    if (!colorPickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!colorPickerRef.current?.contains(e.target as Node)) setColorPickerOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setColorPickerOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [colorPickerOpen]);
   // name of the saved search loaded via "Edit search" — Update overwrites it
   const [editingSaved, setEditingSaved] = useState<string | null>(null);
   const [hideReviewed, setHideReviewed] = useState(false);
@@ -83,6 +104,8 @@ export default function SearchPage() {
   const hasVectorChip = tokens.some(isVectorToken);
   const hasClusterChip = tokens.some((t) => t.kind === "cluster");
   const hasPositiveClusterChip = tokens.some(isPositiveClusterToken);
+  const hasPositiveColorChip = tokens.some(isPositiveColorToken);
+  const hasRankedNonVector = hasPositiveClusterChip || hasPositiveColorChip;
   const mlStatus = api.ml.status.useQuery();
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
     enabled: hasClusterChip,
@@ -93,25 +116,25 @@ export default function SearchPage() {
     [visualTreeQ.data?.nodes],
   );
 
-  // similarity ("Most typical" for groups) is the natural ordering for semantic/similar
-  // and visual-group searches; revert to date when neither chip is active.
-  const prevPositiveCluster = useRef(hasPositiveClusterChip);
+  // similarity ("Most typical" for groups / "Color match" for colors) is the natural
+  // ordering for semantic/similar, visual-group, and color searches; revert to date otherwise.
+  const prevRanked = useRef(hasRankedNonVector);
   useEffect(() => {
     if (skipAutoSortRef.current) {
       skipAutoSortRef.current = false;
-      prevPositiveCluster.current = hasPositiveClusterChip;
+      prevRanked.current = hasRankedNonVector;
       return;
     }
     if (hasVectorChip) {
       if (sort !== "similarity") setSort("similarity");
-    } else if (hasPositiveClusterChip && !prevPositiveCluster.current) {
+    } else if (hasRankedNonVector && !prevRanked.current) {
       if (sort !== "similarity") setSort("similarity");
-    } else if (sort === "similarity" && !hasPositiveClusterChip) {
+    } else if (sort === "similarity" && !hasRankedNonVector) {
       setSort("date");
     }
-    prevPositiveCluster.current = hasPositiveClusterChip;
+    prevRanked.current = hasRankedNonVector;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasVectorChip, hasPositiveClusterChip]);
+  }, [hasVectorChip, hasRankedNonVector]);
 
   const addChip = useCallback(
     (raw: string, suggestion?: string) => {
@@ -219,6 +242,7 @@ export default function SearchPage() {
                   ? "Unclustered"
                   : `${isAutoVisualGroupLabel(clusterNode?.labelSource) ? "*" : ""}${visualGroupTitle(clusterNode?.label ?? "", "Visual group", clusterNode?.labelSource)}`
                 : "";
+            const colorSwatches = t.kind === "tag" ? parseColorKeyword(t.tag) : null;
             return (
               <span key={i} className="chip">
                 {t.kind !== "similar" && t.kind !== "cluster" && (
@@ -241,6 +265,25 @@ export default function SearchPage() {
                     <span className="mod"><Icon name="clusters" size={12} /></span>
                     {clusterLabel}
                   </>
+                ) : colorSwatches ? (
+                  <>
+                    {(t.negate || t.or || t.exact) && (
+                      <span className="mod">{t.negate ? "-" : ""}{t.or ? "~" : ""}{t.exact ? "=" : ""}</span>
+                    )}
+                    {colorSwatches.length === 1 ? (
+                      <>
+                        <span className="color-chip-swatch" style={{ background: colorSwatches[0] }} aria-hidden="true" />
+                        <span className="font-mono text-[11px]">{colorSwatches[0]}</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="color-chip-stripes" aria-hidden="true">
+                          {colorSwatches.map((hex, ci) => <span key={ci} style={{ background: hex }} />)}
+                        </span>
+                        <span>Palette ({colorSwatches.length})</span>
+                      </>
+                    )}
+                  </>
                 ) : (
                   <>
                     {t.kind === "text" ? (
@@ -259,9 +302,93 @@ export default function SearchPage() {
               </span>
             );
           })}
+          <div className="relative" ref={colorPickerRef}>
+            <button
+              type="button"
+              className={`btn ${colorPickerOpen ? "primary" : ""}`}
+              style={{ padding: "5px 8px" }}
+              title="Search by color or saved palette"
+              aria-label="Search by color"
+              aria-expanded={colorPickerOpen}
+              onClick={() => setColorPickerOpen((v) => !v)}
+            >
+              <Icon name="palette" size={16} />
+            </button>
+            {colorPickerOpen && (
+              <div className="color-picker-popover">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-fg">Color filter</span>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-fg-muted" title="Tighter perceptual match (=color:)">
+                    <input type="checkbox" checked={exactColor} onChange={(e) => setExactColor(e.target.checked)} />
+                    Exact
+                  </label>
+                </div>
+                <div className="mb-2.5 grid grid-cols-8 gap-1.5">
+                  {QUICK_SEARCH_COLORS.map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      className="h-5 w-5 rounded border border-line-strong transition hover:scale-110"
+                      style={{ background: hex }}
+                      title={`Filter by ${hex}`}
+                      aria-label={`Filter by ${hex}`}
+                      onClick={() => {
+                        addChip(`${exactColor ? "=" : ""}color:${hex}`);
+                        setColorPickerOpen(false);
+                      }}
+                    />
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    aria-label="Custom color"
+                    className="h-8 w-10 cursor-pointer rounded border border-line-subtle bg-transparent p-0.5"
+                    value={customHex}
+                    onChange={(e) => setCustomHex(e.target.value.toLowerCase())}
+                  />
+                  <span className="font-mono text-xs text-fg-muted">{customHex}</span>
+                  <button
+                    type="button"
+                    className="btn primary ml-auto"
+                    style={{ padding: "4px 10px", fontSize: 12 }}
+                    onClick={() => {
+                      addChip(`${exactColor ? "=" : ""}color:${customHex}`);
+                      setColorPickerOpen(false);
+                    }}
+                  >
+                    Add
+                  </button>
+                </div>
+                {(savedPalettes.data?.items.length ?? 0) > 0 && (
+                  <div className="mt-3 border-t border-line-subtle pt-2.5">
+                    <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">Saved palettes</div>
+                    <div className="scroll-thin flex max-h-36 flex-col gap-1 overflow-y-auto">
+                      {savedPalettes.data!.items.slice(0, 12).map((p) => (
+                        <button
+                          key={`${p.folder}/${p.name}`}
+                          type="button"
+                          className="flex items-center gap-2 rounded px-1.5 py-1 text-left text-xs transition hover:bg-surface-3"
+                          onClick={() => {
+                            addChip(`${exactColor ? "=" : ""}color:${p.colors.join(",")}`);
+                            setColorPickerOpen(false);
+                          }}
+                        >
+                          <span className="color-chip-stripes" style={{ width: 44, height: 14 }}>
+                            {p.colors.map((c, ci) => <span key={ci} style={{ background: c }} />)}
+                          </span>
+                          <span className="truncate">{p.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <div className="min-w-0 basis-48 flex-1">
             <TagInput
-              placeholder={tokens.length === 0 ? "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, path:<folder|alias> (= exact), suggest: for-tag, w>2000, added:7d, date:2024, tags=0)" : ""}
+              placeholder={tokens.length === 0 ? "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:#hex, path:<folder|alias>, w>2000, added:7d)" : ""}
               onCommit={addChip}
               keywords={KEYWORD_NAMES}
               keywordHints={KEYWORD_HINTS}
