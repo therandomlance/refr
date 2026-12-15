@@ -2,15 +2,15 @@
 
 import { Icon } from "refr/app/_components/icon";
 import { VIEWER_SHORTCUTS } from "refr/lib/keyboard";
-import { BOARD_COLORS, type Arrow, type BoardColor, type TextItem } from "refr/lib/boards";
+import { BOARD_COLORS, type AlignMode, type Arrow, type BoardColor, type PaletteItem, type TextItem } from "refr/lib/boards";
 
-type PaneBtn = { label: string; on: boolean; onClick: () => void; content: React.ReactNode; hint?: string };
+type PaneBtn = { label: string; on: boolean; onClick: () => void; content: React.ReactNode; hint?: string; wide?: boolean };
 
-function PaneButton({ label, on, onClick, content, hint }: PaneBtn) {
+function PaneButton({ label, on, onClick, content, hint, wide }: PaneBtn) {
   return (
     <button
       type="button"
-      className={on ? "on" : ""}
+      className={`${on ? "on" : ""}${wide ? " wide" : ""}`}
       aria-pressed={on}
       aria-label={label}
       title={hint ? `${label} (${hint})` : label}
@@ -26,18 +26,28 @@ const Sep = () => <span className="sep" aria-hidden="true" />;
 /** Study tools for the selected image(s) — same set and keys as the viewer, saved per image. */
 export function StudyPane({
   state,
+  canCrop,
+  cropping,
+  hasCrop,
   onFlip,
   onGray,
   onBlur,
   onValue,
   onGrid,
+  onCrop,
+  onResetCrop,
 }: {
   state: { flip: boolean; gray: boolean; blur: boolean; value: number; grid: "off" | "thirds" | "4x4" };
+  canCrop: boolean;
+  cropping: boolean;
+  hasCrop: boolean;
   onFlip: () => void;
   onGray: () => void;
   onBlur: () => void;
   onValue: () => void;
   onGrid: () => void;
+  onCrop: () => void;
+  onResetCrop: () => void;
 }) {
   const k = (name: keyof typeof VIEWER_SHORTCUTS) => VIEWER_SHORTCUTS[name].hint();
   return (
@@ -59,6 +69,103 @@ export function StudyPane({
         onClick={onGrid}
         content={<Icon name="gridlines" />}
       />
+      {canCrop && (
+        <>
+          <span className="hsep" aria-hidden="true" />
+          <PaneButton label={cropping ? "Finish crop" : "Crop image"} hint="C" on={cropping || hasCrop} onClick={onCrop} content={<Icon name="crop" />} />
+        </>
+      )}
+      {hasCrop && !cropping && (
+        <PaneButton label="Reset crop" on={false} onClick={onResetCrop} content={<span className="vstudy-n">1:1</span>} />
+      )}
+    </div>
+  );
+}
+
+/** Active crop-mode bar. */
+export function CropPane({ hasCrop, onReset, onDone }: { hasCrop: boolean; onReset: () => void; onDone: () => void }) {
+  return (
+    <div className="board-pane" role="toolbar" aria-label="Crop image">
+      <span className="px-2 text-xs text-fg-muted">Drag edges to crop</span>
+      {hasCrop && <PaneButton label="Reset crop" on={false} wide onClick={onReset} content={<span className="text-xs">Reset</span>} />}
+      <PaneButton label="Done cropping" hint="Enter" on wide onClick={onDone} content={<span className="text-xs font-medium">Done</span>} />
+    </div>
+  );
+}
+
+/** Alignment, distribution, size matching, and auto-pack for multi-item selections. */
+export function LayoutPane({
+  count,
+  onAlign,
+  onDistribute,
+  onMatchSize,
+  onPack,
+}: {
+  count: number;
+  onAlign: (mode: AlignMode) => void;
+  onDistribute: (axis: "x" | "y") => void;
+  onMatchSize: (dim: "width" | "height") => void;
+  onPack: () => void;
+}) {
+  return (
+    <div className="board-pane" role="toolbar" aria-label="Arrange selected items">
+      <PaneButton label="Align left edges" on={false} onClick={() => onAlign("left")} content={<Icon name="edge-left" size={16} />} />
+      <PaneButton label="Align horizontal centers" on={false} onClick={() => onAlign("centerX")} content={<Icon name="edge-cx" size={16} />} />
+      <PaneButton label="Align right edges" on={false} onClick={() => onAlign("right")} content={<Icon name="edge-right" size={16} />} />
+      <PaneButton label="Align top edges" on={false} onClick={() => onAlign("top")} content={<Icon name="edge-top" size={16} />} />
+      <PaneButton label="Align vertical centers" on={false} onClick={() => onAlign("centerY")} content={<Icon name="edge-cy" size={16} />} />
+      <PaneButton label="Align bottom edges" on={false} onClick={() => onAlign("bottom")} content={<Icon name="edge-bottom" size={16} />} />
+      {count >= 3 && (
+        <>
+          <Sep />
+          <PaneButton label="Distribute horizontally" on={false} onClick={() => onDistribute("x")} content={<Icon name="dist-x" size={16} />} />
+          <PaneButton label="Distribute vertically" on={false} onClick={() => onDistribute("y")} content={<Icon name="dist-y" size={16} />} />
+        </>
+      )}
+      <Sep />
+      <PaneButton label="Match width" on={false} onClick={() => onMatchSize("width")} content={<Icon name="match-w" size={16} />} />
+      <PaneButton label="Match height" on={false} onClick={() => onMatchSize("height")} content={<Icon name="match-h" size={16} />} />
+      <Sep />
+      <PaneButton label="Auto-pack selection" on={false} onClick={onPack} content={<Icon name="pack" size={16} />} />
+    </div>
+  );
+}
+
+/** Style and library actions for selected palette swatch strips. */
+export function PalettePane({
+  palette,
+  onChange,
+  onSaveToLibrary,
+}: {
+  palette: PaletteItem;
+  onChange: (patch: Partial<PaletteItem>) => void;
+  onSaveToLibrary: () => void;
+}) {
+  return (
+    <div className="board-pane" role="toolbar" aria-label="Palette strip">
+      <PaneButton
+        label="Horizontal stripes"
+        on={palette.layout === "horizontal"}
+        wide
+        onClick={() => onChange({ layout: "horizontal", w: Math.max(palette.w, palette.h), h: Math.min(palette.w, palette.h) })}
+        content={<span className="text-xs">Row</span>}
+      />
+      <PaneButton
+        label="Vertical stripes"
+        on={palette.layout === "vertical"}
+        wide
+        onClick={() => onChange({ layout: "vertical", w: Math.min(palette.w, palette.h), h: Math.max(palette.w, palette.h) })}
+        content={<span className="text-xs">Col</span>}
+      />
+      <Sep />
+      <PaneButton
+        label={palette.showHex ? "Hide hex codes" : "Show hex codes"}
+        on={palette.showHex}
+        onClick={() => onChange({ showHex: !palette.showHex })}
+        content={<span className="vstudy-n">#</span>}
+      />
+      <Sep />
+      <PaneButton label="Save to Palettes library" on={false} wide onClick={onSaveToLibrary} content={<span className="text-xs">Save palette</span>} />
     </div>
   );
 }

@@ -4,9 +4,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { api } from "refr/trpc/react";
 import { StudyFilterDefs } from "refr/app/_components/study-image";
-import { BOARD_ZOOM, resolveArrow, type Board, type BoardItem, type Box } from "refr/lib/boards";
+import { aabb, BOARD_ZOOM, imageAspect, resolveArrow, type Board, type BoardItem, type Box } from "refr/lib/boards";
 import { zoomAt, type ZoomState } from "refr/lib/zoom";
-import { ArrowShape, ImageTile, TextTile, THUMB_PX } from "./board-canvas";
+import { ArrowShape, ImageTile, PaletteTile, TextTile, THUMB_PX } from "./board-canvas";
 
 const noop = () => undefined;
 
@@ -31,7 +31,7 @@ export function BoardPopoutView({ name, win }: { name: string; win: Window }) {
   }, [meta]);
   const boxOf = useCallback((it: BoardItem): Box =>
     it.kind === "image"
-      ? { x: it.x, y: it.y, w: it.w, h: it.w * aspect(it.fileId), rot: it.rot }
+      ? { x: it.x, y: it.y, w: it.w, h: it.w * imageAspect(aspect(it.fileId), it.crop), rot: it.rot }
       : { x: it.x, y: it.y, w: it.w, h: it.h, rot: 0 },
   [aspect]);
 
@@ -43,10 +43,11 @@ export function BoardPopoutView({ name, win }: { name: string; win: Window }) {
     if (!el || !board) return;
     const boxes = board.items.map(boxOf);
     if (boxes.length === 0) return setView({ x: el.clientWidth / 2, y: el.clientHeight / 2, zoom: 1 });
-    const minX = Math.min(...boxes.map((r) => r.x));
-    const minY = Math.min(...boxes.map((r) => r.y));
-    const maxX = Math.max(...boxes.map((r) => r.x + r.w));
-    const maxY = Math.max(...boxes.map((r) => r.y + r.h));
+    const bbs = boxes.map(aabb);
+    const minX = Math.min(...bbs.map((r) => r.x0));
+    const minY = Math.min(...bbs.map((r) => r.y0));
+    const maxX = Math.max(...bbs.map((r) => r.x1));
+    const maxY = Math.max(...bbs.map((r) => r.y1));
     const pad = 24;
     const z = Math.max(BOARD_ZOOM.min, Math.min(4, (el.clientWidth - pad * 2) / Math.max(1, maxX - minX), (el.clientHeight - pad * 2) / Math.max(1, maxY - minY)));
     setView({ zoom: z, x: (el.clientWidth - (maxX - minX) * z) / 2 - minX * z, y: (el.clientHeight - (maxY - minY) * z) / 2 - minY * z });
@@ -146,11 +147,13 @@ export function BoardPopoutView({ name, win }: { name: string; win: Window }) {
               <ImageTile
                 key={it.id}
                 item={it}
-                height={it.w * aspect(it.fileId)}
+                height={it.w * imageAspect(aspect(it.fileId), it.crop)}
                 selected={false}
                 handles={false}
-                full={it.w * v.zoom > THUMB_PX && meta.get(it.fileId)?.mediaType === "image"}
+                full={(it.w / (it.crop?.w ?? 1)) * v.zoom > THUMB_PX && meta.get(it.fileId)?.mediaType === "image"}
               />
+            ) : it.kind === "palette" ? (
+              <PaletteTile key={it.id} item={it} selected={false} handles={false} />
             ) : (
               <TextTile key={it.id} item={it} selected={false} handles={false} editing={false} onText={noop} onDone={noop} />
             ),

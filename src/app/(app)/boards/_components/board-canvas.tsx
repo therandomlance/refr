@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
 import { ContextMenu, type MenuItem } from "refr/app/_components/context-menu";
-import { ConfirmDialog } from "refr/app/_components/dialog";
+import { ConfirmDialog, TagPromptDialog } from "refr/app/_components/dialog";
 import { Icon } from "refr/app/_components/icon";
 import { Markdown } from "refr/app/_components/markdown";
 import { toggleWrap } from "refr/lib/markdown";
@@ -14,12 +14,33 @@ import { studyFilter, GRID_MODES, VALUE_STEPS } from "refr/app/_components/study
 import { isTypingTarget, matchViewerShortcut, overlayOpen } from "refr/lib/keyboard";
 import { zoomAt, type ZoomState } from "refr/lib/zoom";
 import { thumbUrl } from "refr/lib/thumbs";
+import { copyText } from "refr/lib/clipboard";
+import { contrast } from "refr/lib/palette-colors";
+import { usePersistentBoolean } from "refr/lib/persistent-state";
+import { useActionFeedback } from "refr/app/_components/action-feedback";
+import { useTagEdit } from "refr/app/_components/tag-actions";
+import { SessionRunner } from "refr/app/_components/session-runner";
+import type { HistoryEntry, SessionTemplate } from "refr/server/services/sessions";
 import {
+  aabb,
+  alignItems,
+  BOARD_GAP,
   BOARD_ITEM_WIDTH,
   BOARD_ZOOM,
-  NO_STUDY,
   cornerResize,
+  cropHandleDrag,
+  distributeItems,
+  imageAspect,
+  matchItemSize,
+  NO_STUDY,
+  packItems,
+  resetCropBox,
   resolveArrow,
+  SNAP_SCREEN_PX,
+  snapMove,
+  snapResize,
+  unionAabb,
+  type AlignMode,
   type Arrow,
   type ArrowEnd,
   type Board,
@@ -27,15 +48,22 @@ import {
   type BoardStudy,
   type Box,
   type Corner,
+  type CropHandle,
+  type ImageCrop,
   type ImageItem,
+  type LayoutEntry,
+  type PaletteItem,
   type Pt,
+  type SnapGuide,
   type TextItem,
 } from "refr/lib/boards";
 import type { FileSummary } from "refr/server/services/search";
 import { useBoardDoc } from "./use-board-doc";
 import { useReferenceWindow } from "refr/app/_components/reference-window";
 import { BoardSuggestions } from "./board-suggestions";
-import { ArrowPane, StudyPane, TextPane } from "./board-panes";
+import { ArrowPane, CropPane, LayoutPane, PalettePane, StudyPane, TextPane } from "./board-panes";
+import { BoardPaletteDialog, BoardSessionDialog } from "./board-dialogs";
+import { exportBoardPng } from "./board-export";
 
 type Tool = "select" | "text" | "arrow";
 
@@ -51,11 +79,15 @@ type Gesture =
       moved: boolean;
       /** a link pressed inside a text box — followed on release if nothing moved */
       link?: string;
+      /** a palette swatch clicked — copied on release if nothing moved */
+      copyHex?: string;
       /** clicked (not dragged) one member of a multi-selection: narrow to it on release */
       collapseTo?: string;
     }
   /** `inEdit`: resizing the text box being edited — part of the edit's undo step */
   | { kind: "resize"; id: string; corner: Corner; box: Box; aspect?: number; inEdit?: boolean }
+  /** non-destructive image crop drag */
+  | { kind: "crop"; id: string; handle: CropHandle; startBox: Box; startCrop: ImageCrop | undefined; naturalAspect: number; flipX: boolean }
   /** rubber-band selection; `base` = selection kept when shift was held */
   | { kind: "marquee"; start: Pt; base: Set<string> }
   | { kind: "rotate"; id: string; cx: number; cy: number }
@@ -74,19 +106,39 @@ function readView(name: string): ZoomState | null {
   } catch { return null; }
 }
 
+function shuffleIds(ids: string[]): string[] {
+  const out = [...ids];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}
+
 export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHiddenSignal: number }) {
   const reference = useReferenceWindow();
+  const notify = useActionFeedback();
+  const utils = api.useUtils();
   const doc = useBoardDoc(name);
   const { board, apply, begin, end, cancel, undo, redo } = doc;
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [tool, setTool] = useState<Tool>("select");
+  const [snapOn, setSnapOn] = usePersistentBoolean("refr:board-snap", () => true);
+  const [guides, setGuides] = useState<SnapGuide[]>([]);
+  const [croppingId, setCroppingId] = useState<string | null>(null);
   const [editing, setEditingState] = useState<string | null>(null);
   // a ref too: the canvas pointerdown and the textarea blur both end an edit — only the first counts
   const editingRef = useRef<string | null>(null);
   const setEditing = (id: string | null) => { editingRef.current = id; setEditingState(id); };
   const editingCreated = useRef(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [actionsMenu, setActionsMenu] = useState<{ x: number; y: number } | null>(null);
+  const [paletteDialog, setPaletteDialog] = useState(false);
+  const [sessionDialog, setSessionDialog] = useState(false);
+  const [activeSession, setActiveSession] = useState<{ template: SessionTemplate; entry: HistoryEntry } | null>(null);
+  const [tagPrompt, setTagPrompt] = useState<{ mode: "add" | "remove"; fileIds: string[] } | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [viewer, setViewer] = useState<string | null>(null);
   const [spaceDown, setSpaceDown] = useState(false);
@@ -98,6 +150,22 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   // pointer capture retargets click/dblclick to the canvas, so remember what was pressed
   const pressedItem = useRef<string | null>(null);
   const lastMiddle = useRef<{ t: number; x: number; y: number } | null>(null);
+
+  // ---- mutations for board actions
+  const queueQ = api.queue.get.useQuery();
+  const setQueue = api.queue.set.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: () => void utils.queue.get.invalidate(),
+  });
+  const tagEdit = useTagEdit();
+  const extractManyM = api.palettes.extractMany.useMutation({ meta: { customFeedback: true } });
+  const savePaletteM = api.palettes.save.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: (savedName) => {
+      void utils.palettes.list.invalidate();
+      notify({ message: `Saved palette "${savedName}" to Palettes.` });
+    },
+  });
 
   // ---- view: per device (localStorage), never part of the saved board
   const [view, setViewState] = useState<ZoomState | null>(null);
@@ -121,6 +189,13 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     if (resetHiddenSignal > 0) apply((b) => (b.hidden.length ? { ...b, hidden: [] } : b), false);
   }, [resetHiddenSignal, apply]);
 
+  // exit crop mode if the cropped item is deleted or deselected
+  useEffect(() => {
+    if (croppingId && (!selected.has(croppingId) || selected.size !== 1 || !board?.items.some((i) => i.id === croppingId && i.kind === "image"))) {
+      setCroppingId(null);
+    }
+  }, [croppingId, selected, board?.items]);
+
   // ---- file metadata (aspect ratio, media type) for the board's images
   const fileIds = useMemo(
     () => [...new Set((board?.items ?? []).flatMap((i) => (i.kind === "image" ? [i.fileId] : [])))],
@@ -128,15 +203,15 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   );
   const filesQ = api.files.list.useQuery({ ids: fileIds }, { enabled: fileIds.length > 0, placeholderData: (prev) => prev });
   const meta = useMemo(() => new Map((filesQ.data?.items ?? []).map((f) => [f.id, f])), [filesQ.data]);
-  const aspect = useCallback((fileId: string) => {
+  const naturalAspect = useCallback((fileId: string) => {
     const f = meta.get(fileId);
     return f?.width && f.height ? f.height / f.width : 1;
   }, [meta]);
   const boxOf = useCallback((it: BoardItem): Box =>
     it.kind === "image"
-      ? { x: it.x, y: it.y, w: it.w, h: it.w * aspect(it.fileId), rot: it.rot }
+      ? { x: it.x, y: it.y, w: it.w, h: it.w * imageAspect(naturalAspect(it.fileId), it.crop), rot: it.rot }
       : { x: it.x, y: it.y, w: it.w, h: it.h, rot: 0 },
-  [aspect]);
+  [naturalAspect]);
   const boxById = useCallback((b: Board) => {
     const byId = new Map(b.items.map((i) => [i.id, i]));
     return (itemId: string) => { const it = byId.get(itemId); return it ? boxOf(it) : null; };
@@ -146,10 +221,11 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     const el = canvasRef.current;
     const boxes = b.items.map(boxOf);
     if (!el || boxes.length === 0) return { x: el ? el.clientWidth / 2 : 0, y: el ? el.clientHeight / 2 : 0, zoom: 1 };
-    const minX = Math.min(...boxes.map((r) => r.x));
-    const minY = Math.min(...boxes.map((r) => r.y));
-    const maxX = Math.max(...boxes.map((r) => r.x + r.w));
-    const maxY = Math.max(...boxes.map((r) => r.y + r.h));
+    const bbs = boxes.map(aabb);
+    const minX = Math.min(...bbs.map((r) => r.x0));
+    const minY = Math.min(...bbs.map((r) => r.y0));
+    const maxX = Math.max(...bbs.map((r) => r.x1));
+    const maxY = Math.max(...bbs.map((r) => r.y1));
     const pad = 48;
     const z = Math.max(BOARD_ZOOM.min, Math.min(2, (el.clientWidth - pad * 2) / Math.max(1, maxX - minX), (el.clientHeight - pad * 2) / Math.max(1, maxY - minY)));
     return { zoom: z, x: (el.clientWidth - (maxX - minX) * z) / 2 - minX * z, y: (el.clientHeight - (maxY - minY) * z) / 2 - minY * z };
@@ -205,6 +281,8 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   // ---- selection helpers
   const selImages = (b: Board) => b.items.filter((i): i is ImageItem => i.kind === "image" && selected.has(i.id));
   const selTexts = (b: Board) => b.items.filter((i): i is TextItem => i.kind === "text" && selected.has(i.id));
+  const selPalettes = (b: Board) => b.items.filter((i): i is PaletteItem => i.kind === "palette" && selected.has(i.id));
+  const selItems = (b: Board) => b.items.filter((i) => selected.has(i.id));
   const selArrows = (b: Board) => b.arrows.filter((a) => selected.has(a.id));
   const mapSel = <T extends BoardItem>(b: Board, kind: T["kind"], fn: (i: T) => T): Board => ({
     ...b,
@@ -240,8 +318,130 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     grid: () => setStudy((s) => ({ grid: GRID_MODES[(GRID_MODES.indexOf(s.grid) + 1) % GRID_MODES.length] })),
   };
 
+  // ---- crop helpers
+  const toggleCrop = () => {
+    const b = doc.current.current;
+    if (!b) return;
+    if (croppingId) { setCroppingId(null); return; }
+    const imgs = selImages(b);
+    if (imgs.length === 1 && selected.size === 1) setCroppingId(imgs[0]!.id);
+  };
+  const resetSelectedCrop = () => {
+    apply((b) =>
+      mapSel<ImageItem>(b, "image", (i) => {
+        if (!i.crop) return i;
+        const r = resetCropBox(boxOf(i), naturalAspect(i.fileId), i.flipX, i.crop);
+        return { ...i, x: r.x, y: r.y, w: r.w, crop: undefined };
+      }),
+    );
+  };
+
+  // ---- layout helpers (align, distribute, match size, auto-pack)
+  const toLayoutEntries = (items: BoardItem[]): LayoutEntry[] =>
+    items.map((i) => ({
+      id: i.id,
+      box: boxOf(i),
+      aspect: i.kind === "image" ? imageAspect(naturalAspect(i.fileId), i.crop) : undefined,
+    }));
+
+  const applyPositions = (moves: Map<string, Pt>) => {
+    if (moves.size === 0) return;
+    apply((b) => ({
+      ...b,
+      items: b.items.map((i) => {
+        const p = moves.get(i.id);
+        return p ? { ...i, x: p.x, y: p.y } : i;
+      }),
+    }));
+  };
+  const applyRects = (rects: Map<string, { x: number; y: number; w: number; h: number }>) => {
+    if (rects.size === 0) return;
+    apply((b) => ({
+      ...b,
+      items: b.items.map((i) => {
+        const r = rects.get(i.id);
+        if (!r) return i;
+        return i.kind === "image" ? { ...i, x: r.x, y: r.y, w: r.w } : { ...i, x: r.x, y: r.y, w: r.w, h: r.h };
+      }),
+    }));
+  };
+  const runAlign = (mode: AlignMode) => {
+    const b = doc.current.current;
+    if (!b) return;
+    applyPositions(alignItems(toLayoutEntries(selItems(b)), mode));
+  };
+  const runDistribute = (axis: "x" | "y") => {
+    const b = doc.current.current;
+    if (!b) return;
+    applyPositions(distributeItems(toLayoutEntries(selItems(b)), axis));
+  };
+  const runMatchSize = (dim: "width" | "height") => {
+    const b = doc.current.current;
+    if (!b) return;
+    applyRects(matchItemSize(toLayoutEntries(selItems(b)), dim));
+  };
+  const runPack = (onlySelected?: boolean) => {
+    const b = doc.current.current;
+    if (!b) return;
+    const sel = selItems(b);
+    const targets = onlySelected ?? sel.length >= 2 ? sel : b.items;
+    if (targets.length < 2) return;
+    applyRects(packItems(toLayoutEntries(targets), BOARD_GAP));
+  };
+
+  // ---- palette helpers
+  const addPaletteItem = (pal: { name: string; colors: string[] }, at?: { x: number; y: number; w?: number }) => {
+    const el = canvasRef.current;
+    let x = at?.x ?? 0;
+    let y = at?.y ?? 0;
+    const w = at?.w ?? Math.max(320, pal.colors.length * 88);
+    const h = 112;
+    if (!at && el && viewRef.current) {
+      const c = toWorld(el.getBoundingClientRect().left + el.clientWidth / 2, el.getBoundingClientRect().top + el.clientHeight / 2);
+      x = c.x - w / 2;
+      y = c.y - h / 2;
+    }
+    const item: PaletteItem = {
+      kind: "palette",
+      id: uid(),
+      x,
+      y,
+      w,
+      h,
+      name: pal.name,
+      colors: pal.colors,
+      layout: "horizontal",
+      showHex: true,
+    };
+    apply((b) => ({ ...b, items: [...b.items, item] }));
+    setSelected(new Set([item.id]));
+  };
+
+  const extractSelectionPalette = () => {
+    const b = doc.current.current;
+    if (!b) return;
+    const imgs = selImages(b);
+    const ids = [...new Set(imgs.map((i) => i.fileId))];
+    if (!ids.length) return;
+    const bb = unionAabb(imgs.map((i) => aabb(boxOf(i))));
+    extractManyM.mutate(
+      { fileIds: ids, n: 5 },
+      {
+        onSuccess: (colors) => {
+          addPaletteItem(
+            { name: imgs.length === 1 ? "" : `${name} palette`, colors },
+            { x: bb.x0, y: bb.y1 + 20, w: Math.max(320, Math.min(800, bb.x1 - bb.x0)) },
+          );
+          notify({ message: "Extracted palette onto board." });
+        },
+        onError: () => notify({ message: "Could not extract colors from selection.", error: true }),
+      },
+    );
+  };
+
   // ---- item operations
   const removeSelected = () => {
+    setCroppingId(null);
     apply((b) => {
       const boxes = boxById(b);
       // arrows attached to a removed item keep their drawn position as a free end
@@ -260,14 +460,14 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     });
     setSelected(new Set());
   };
-  /** images ask first; text/arrows alone are one undo away */
+  /** images ask first; text/palettes/arrows alone are one undo away */
   const requestRemove = () => {
     if (board && selImages(board).length > 0) setConfirmRemove(true);
     else removeSelected();
   };
   const toFront = () => apply((b) => ({ ...b, items: [...b.items.filter((i) => !selected.has(i.id)), ...b.items.filter((i) => selected.has(i.id))] }));
   const toBack = () => apply((b) => ({ ...b, items: [...b.items.filter((i) => selected.has(i.id)), ...b.items.filter((i) => !selected.has(i.id))] }));
-  /** copies keep their study view, rotation and flip, so one image can be studied several ways side by side */
+  /** copies keep their study view, crop, rotation and flip, so one image can be studied several ways side by side */
   const duplicateSelected = () => {
     const b0 = doc.current.current;
     if (!b0) return;
@@ -279,6 +479,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   };
   const resetRotation = () => apply((b) => mapSel<ImageItem>(b, "image", (i) => ({ ...i, rot: 0 })));
   const patchTexts = (patch: Partial<TextItem>) => apply((b) => mapSel<TextItem>(b, "text", (i) => ({ ...i, ...patch })));
+  const patchPalettes = (patch: Partial<PaletteItem>) => apply((b) => mapSel<PaletteItem>(b, "palette", (i) => ({ ...i, ...patch })));
   const patchArrows = (patch: Partial<Arrow>) => apply((b) => ({ ...b, arrows: b.arrows.map((a) => (selected.has(a.id) ? { ...a, ...patch } : a)) }));
 
   const addSuggested = useRef(0);
@@ -290,8 +491,78 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     const w = BOARD_ITEM_WIDTH * 0.75;
     apply((b) => ({
       ...b,
-      items: [...b.items, { kind: "image", id: uid(), fileId, x: c.x - w / 2 + jitter, y: c.y - (w * aspect(fileId)) / 2 + jitter, w, rot: 0, flipX: false }],
+      items: [...b.items, { kind: "image", id: uid(), fileId, x: c.x - w / 2 + jitter, y: c.y - (w * naturalAspect(fileId)) / 2 + jitter, w, rot: 0, flipX: false }],
     }));
+  };
+
+  // ---- board-level actions (PNG export, queue, bulk tag, session)
+  const targetImageFileIds = (b: Board): { ids: string[]; fromSel: boolean } => {
+    const selIds = [...new Set(selImages(b).map((i) => i.fileId))];
+    if (selIds.length > 0) return { ids: selIds, fromSel: true };
+    return { ids: [...new Set(b.items.flatMap((i) => (i.kind === "image" ? [i.fileId] : [])))], fromSel: false };
+  };
+
+  const handleExportPng = async (onlySelected = false) => {
+    const b = doc.current.current;
+    if (!b || exporting) return;
+    setExporting(true);
+    try {
+      const subset = onlySelected && selected.size > 0 ? selected : undefined;
+      const ok = await exportBoardPng(
+        subset ? `${name}-selection` : name,
+        b,
+        boxOf,
+        (fid) => meta.get(fid)?.mediaType === "image",
+        subset,
+      );
+      notify(ok ? { message: "Exported board PNG." } : { message: "Nothing to export.", error: true });
+    } catch {
+      notify({ message: "Could not export board PNG.", error: true });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSendToQueue = () => {
+    const b = doc.current.current;
+    if (!b) return;
+    const { ids } = targetImageFileIds(b);
+    if (!ids.length) return;
+    const existing = queueQ.data ?? [];
+    const existingSet = new Set(existing);
+    const fresh = ids.filter((id) => !existingSet.has(id));
+    if (!fresh.length) {
+      notify({ message: "All images are already in the queue." });
+      return;
+    }
+    setQueue.mutate(
+      { fileIds: [...existing, ...fresh] },
+      {
+        onSuccess: () => notify({ message: `Added ${fresh.length} image${fresh.length === 1 ? "" : "s"} to the queue.` }),
+      },
+    );
+  };
+
+  const startBoardSession = (opts: { seconds: number | null; autoScroll: boolean; shuffle: boolean; onlySelected: boolean }) => {
+    const b = doc.current.current;
+    if (!b) return;
+    const pool = opts.onlySelected
+      ? [...new Set(selImages(b).map((i) => i.fileId))]
+      : [...new Set(b.items.flatMap((i) => (i.kind === "image" ? [i.fileId] : [])))];
+    if (!pool.length) return;
+    const ordered = opts.shuffle ? shuffleIds(pool) : pool;
+    const blockTag = `Board: ${name}`;
+    const template: SessionTemplate = {
+      name: blockTag,
+      avoidRecent: 0,
+      blocks: [{ kind: "images", tag: blockTag, count: ordered.length, seconds: opts.seconds, autoScroll: opts.autoScroll }],
+    };
+    const entry: HistoryEntry = {
+      date: new Date().toISOString(),
+      blocks: [{ kind: "images", tag: blockTag, fileIds: ordered, seconds: opts.seconds, autoScroll: opts.autoScroll }],
+    };
+    setSessionDialog(false);
+    setActiveSession({ template, entry });
   };
 
   // ---- text editing
@@ -356,11 +627,21 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     }
     if (e.altKey) return;
     if (e.key === " ") { e.preventDefault(); setSpaceDown(true); return; }
+    if (croppingId && (e.key === "Escape" || e.key === "Enter" || (k === "c" && !e.shiftKey))) {
+      e.preventDefault();
+      setCroppingId(null);
+      return;
+    }
     if (e.key === "Escape") { if (tool !== "select") setTool("select"); else setSelected(new Set()); return; }
     if (k === "a" && !e.shiftKey) { setTool((t) => (t === "arrow" ? "select" : "arrow")); return; }
     const action = matchViewerShortcut(e);
     if (action === "resetZoom") { setView(fitAll(board)); return; }
     if (selected.size === 0) return;
+    if (k === "c" && !e.shiftKey && selected.size === 1 && selImages(board).length === 1) {
+      e.preventDefault();
+      toggleCrop();
+      return;
+    }
     if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); requestRemove(); }
     else if (e.key === "Enter") {
       const texts = selTexts(board);
@@ -391,6 +672,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       // a second finger turns whatever was happening into a pinch
       if (gesture.current && gesture.current.kind !== "pan") end();
       setMarquee(null);
+      setGuides([]);
       const [a, b] = [...pointers.current.values()] as [Pt, Pt];
       gesture.current = { kind: "pinch", dist: Math.hypot(a.x - b.x, a.y - b.y), mid: relCanvas((a.x + b.x) / 2, (a.y + b.y) / 2), view: viewRef.current };
       return;
@@ -416,6 +698,31 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current };
       return;
     }
+
+    // active crop mode: dragging a crop handle edits crop; clicking elsewhere exits crop
+    if (croppingId) {
+      const cropHandle = target.closest<HTMLElement>("[data-crop-handle]")?.dataset.cropHandle as CropHandle | undefined;
+      if (cropHandle) {
+        const cropItem = board.items.find((i): i is ImageItem => i.id === croppingId && i.kind === "image");
+        if (cropItem) {
+          begin();
+          gesture.current = {
+            kind: "crop",
+            id: cropItem.id,
+            handle: cropHandle,
+            startBox: boxOf(cropItem),
+            startCrop: cropItem.crop,
+            naturalAspect: naturalAspect(cropItem.fileId),
+            flipX: cropItem.flipX,
+          };
+          return;
+        }
+      }
+      const onCroppingItem = target.closest<HTMLElement>(`[data-item="${croppingId}"]`);
+      if (onCroppingItem) return; // keep crop mode active without moving the tile
+      setCroppingId(null);
+    }
+
     if (tool === "text") { createText(world); return; }
     if (tool === "arrow") {
       const on = itemAt(e.clientX, e.clientY);
@@ -461,7 +768,8 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       const box = item.kind === "text" ? { ...boxOf(item), h: Math.max(item.h, itemEl!.offsetHeight) } : boxOf(item);
       const inEdit = editingRef.current === id;
       if (!inEdit) begin();
-      gesture.current = { kind: "resize", id, corner: handle as Corner, box, aspect: item.kind === "image" ? aspect(item.fileId) : undefined, inEdit };
+      const lockedAspect = item.kind === "image" ? imageAspect(naturalAspect(item.fileId), item.crop) : undefined;
+      gesture.current = { kind: "resize", id, corner: handle as Corner, box, aspect: lockedAspect, inEdit };
       return;
     }
     let next = selected;
@@ -479,6 +787,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       sy: e.clientY,
       moved: false,
       link: target.closest("a")?.getAttribute("href") ?? undefined,
+      copyHex: target.closest<HTMLElement>("[data-swatch]")?.dataset.swatch,
       collapseTo: !e.shiftKey && next.size > 1 ? id : undefined,
       items: new Map(board.items.filter((i) => next.has(i.id)).map((i) => [i.id, { x: i.x, y: i.y }])),
       arrows: new Map(board.arrows.filter((a) => next.has(a.id)).map((a) => [a.id, { from: a.from, to: a.to }])),
@@ -526,11 +835,28 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
         break;
       }
       case "move": {
-        const dx = (e.clientX - g.sx) / v.zoom;
-        const dy = (e.clientY - g.sy) / v.zoom;
+        let dx = (e.clientX - g.sx) / v.zoom;
+        let dy = (e.clientY - g.sy) / v.zoom;
         if (!g.moved && Math.hypot(e.clientX - g.sx, e.clientY - g.sy) < 3) break;
         g.moved = true;
-        const shift = (end: ArrowEnd): ArrowEnd => ("item" in end ? end : { x: end.x + dx, y: end.y + dy });
+        const cur = doc.current.current!;
+        if (snapOn && !e.altKey && g.items.size > 0) {
+          const movingBoxes = cur.items
+            .filter((i) => g.items.has(i.id))
+            .map((i) => {
+              const s = g.items.get(i.id)!;
+              const b0 = boxOf(i);
+              return aabb({ ...b0, x: s.x + dx, y: s.y + dy });
+            });
+          const others = cur.items.filter((i) => !g.items.has(i.id)).map((i) => aabb(boxOf(i)));
+          const s = snapMove(unionAabb(movingBoxes), others, SNAP_SCREEN_PX / v.zoom);
+          dx += s.dx;
+          dy += s.dy;
+          setGuides(s.guides);
+        } else {
+          setGuides([]);
+        }
+        const shift = (endPt: ArrowEnd): ArrowEnd => ("item" in endPt ? endPt : { x: endPt.x + dx, y: endPt.y + dy });
         apply((b) => ({
           ...b,
           items: b.items.map((i) => {
@@ -545,10 +871,28 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
         break;
       }
       case "resize": {
-        const r = cornerResize(g.box, g.corner, toWorld(e.clientX, e.clientY), g.aspect);
+        const raw = cornerResize(g.box, g.corner, toWorld(e.clientX, e.clientY), g.aspect);
+        let r = raw;
+        const cur = doc.current.current!;
+        if (snapOn && !e.altKey) {
+          const others = cur.items.filter((i) => i.id !== g.id).map((i) => aabb(boxOf(i)));
+          const s = snapResize(g.box, g.corner, raw, g.aspect, others, SNAP_SCREEN_PX / v.zoom);
+          r = s.box;
+          setGuides(s.guides);
+        } else {
+          setGuides([]);
+        }
         apply((b) => ({
           ...b,
           items: b.items.map((i) => (i.id !== g.id ? i : i.kind === "image" ? { ...i, x: r.x, y: r.y, w: r.w } : { ...i, ...r })),
+        }), false);
+        break;
+      }
+      case "crop": {
+        const res = cropHandleDrag(g.startBox, g.naturalAspect, g.flipX, g.startCrop, g.handle, toWorld(e.clientX, e.clientY));
+        apply((b) => ({
+          ...b,
+          items: b.items.map((i) => (i.id === g.id && i.kind === "image" ? { ...i, x: res.x, y: res.y, w: res.w, crop: res.crop } : i)),
         }), false);
         break;
       }
@@ -580,6 +924,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     }
     if (pointers.current.size > 0) return;
     gesture.current = null;
+    setGuides([]);
     if (!g) return;
     if (g.kind === "arrow-end") {
       const b = doc.current.current!;
@@ -598,6 +943,12 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       return;
     }
     if (g.kind === "move" && !g.moved && g.link) window.open(g.link, "_blank", "noopener,noreferrer");
+    if (g.kind === "move" && !g.moved && g.copyHex) {
+      const hex = g.copyHex;
+      void copyText(hex).then((ok) =>
+        notify(ok ? { message: `Copied ${hex.toUpperCase()}` } : { message: "Could not copy hex.", error: true }),
+      );
+    }
     if (g.kind === "move" && !g.moved && g.collapseTo) setSelected(new Set([g.collapseTo]));
     if (g.kind === "marquee") { setMarquee(null); return; }
     if (g.kind === "resize" && g.inEdit) return; // the edit's own undo step covers it
@@ -614,28 +965,70 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   const single = selected.size === 1;
   const imagesSel = selImages(board);
   const textsSel = selTexts(board);
+  const palettesSel = selPalettes(board);
+  const itemsSel = selItems(board);
   const arrowsSel = selArrows(board);
-  const anyItemsSel = imagesSel.length + textsSel.length > 0;
+  const anyItemsSel = itemsSel.length > 0;
   const imageCount = board.items.filter((i) => i.kind === "image").length;
   const boxes = boxById(board);
   const imageIds = board.items.flatMap((i) => (i.kind === "image" ? [i.fileId] : []));
+  const uniqueImageIds = [...new Set(imageIds)];
+  const selImageIds = [...new Set(imagesSel.map((i) => i.fileId))];
+  const hasCropSel = imagesSel.some((i) => !!i.crop);
+  const croppingItem = croppingId ? board.items.find((i): i is ImageItem => i.id === croppingId && i.kind === "image") ?? null : null;
 
   const menuItems: MenuItem[] = [];
-  if (single && imagesSel[0]) menuItems.push({ label: "Open in viewer", onClick: () => openViewer(imageIds, imagesSel[0]!.fileId) });
+  if (single && imagesSel[0]) {
+    menuItems.push({ label: "Open in viewer", onClick: () => openViewer(imageIds, imagesSel[0]!.fileId) });
+    menuItems.push({ label: croppingId === imagesSel[0].id ? "Finish crop" : "Crop image", hint: "C", onClick: toggleCrop });
+  }
+  if (hasCropSel) menuItems.push({ label: "Reset crop", onClick: resetSelectedCrop });
   if (single && textsSel[0]) menuItems.push({ label: "Edit text", hint: "Enter", onClick: () => startEdit(textsSel[0]!.id) });
   if (imagesSel.length) {
     menuItems.push(
+      { label: "Extract palette onto board", onClick: extractSelectionPalette },
       { label: "Flip horizontally", hint: "H", onClick: study.flip },
       { label: "Reset rotation", onClick: resetRotation },
     );
   }
-  if (anyItemsSel) {
-    const n = imagesSel.length + textsSel.length;
-    menuItems.push({ label: n > 1 ? `Duplicate ${n}` : "Duplicate", hint: "Ctrl+D", onClick: duplicateSelected });
+  if (itemsSel.length >= 2) {
+    menuItems.push(
+      "sep",
+      { label: "Auto-pack selection", onClick: () => runPack(true) },
+      { label: "Match width", onClick: () => runMatchSize("width") },
+      { label: "Match height", onClick: () => runMatchSize("height") },
+    );
   }
-  if (anyItemsSel) menuItems.push({ label: "Bring to front", hint: "]", onClick: toFront }, { label: "Send to back", hint: "[", onClick: toBack });
+  if (anyItemsSel) {
+    if (menuItems.length) menuItems.push("sep");
+    const n = itemsSel.length;
+    menuItems.push(
+      { label: n > 1 ? `Duplicate ${n}` : "Duplicate", hint: "Ctrl+D", onClick: duplicateSelected },
+      { label: "Bring to front", hint: "]", onClick: toFront },
+      { label: "Send to back", hint: "[", onClick: toBack },
+    );
+  }
   if (menuItems.length) menuItems.push("sep");
   menuItems.push({ label: selected.size > 1 ? `Remove ${selected.size} from board…` : "Remove from board…", hint: "Del", onClick: requestRemove, danger: true });
+
+  const targetFiles = targetImageFileIds(board);
+  const scopeLabel = targetFiles.fromSel ? `${targetFiles.ids.length} selected` : `all ${targetFiles.ids.length}`;
+  const headerActions: MenuItem[] = [
+    ...(board.items.length >= 2 ? [{ label: itemsSel.length >= 2 ? "Auto-pack selection" : "Auto-pack board", onClick: () => runPack() }] : []),
+    { label: "Pin palette…", onClick: () => setPaletteDialog(true) },
+    ...(board.items.length > 0 ? ["sep" as const] : []),
+    ...(board.items.length > 0 ? [{ label: exporting ? "Exporting PNG…" : "Export board PNG", onClick: () => void handleExportPng(false) }] : []),
+    ...(anyItemsSel && itemsSel.length < board.items.length ? [{ label: `Export ${itemsSel.length} selected as PNG`, onClick: () => void handleExportPng(true) }] : []),
+    ...(uniqueImageIds.length > 0
+      ? [
+          "sep" as const,
+          { label: `Start timed session (${uniqueImageIds.length})…`, onClick: () => setSessionDialog(true) },
+          { label: `Add ${scopeLabel} to Queue`, onClick: handleSendToQueue },
+          { label: `Add tag to ${scopeLabel}…`, onClick: () => setTagPrompt({ mode: "add", fileIds: targetFiles.ids }) },
+          { label: `Remove tag from ${scopeLabel}…`, onClick: () => setTagPrompt({ mode: "remove", fileIds: targetFiles.ids }) },
+        ]
+      : []),
+  ];
 
   const stopUi = {
     onPointerDown: (e: React.PointerEvent) => e.stopPropagation(),
@@ -649,9 +1042,26 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
           <h1>{name}</h1>
           <p>{imageCount} image{imageCount === 1 ? "" : "s"} · {doc.saving ? "Saving…" : "Saved"}</p>
         </div>
-        <button className="btn ml-auto" title="Show this board in a separate reference window" onClick={() => reference.openBoard(name)}>
-          <Icon name="popout" size={16} /> Pop out
-        </button>
+        <div className="ml-auto flex items-center gap-2">
+          {uniqueImageIds.length > 0 && (
+            <button className="btn" title="Start a timed drawing session from this board's images" onClick={() => setSessionDialog(true)}>
+              <Icon name="play" size={15} /> Study
+            </button>
+          )}
+          <button
+            className="btn"
+            title="Board actions: export PNG, queue, bulk tag, auto-pack, palettes"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setActionsMenu({ x: r.left, y: r.bottom + 6 });
+            }}
+          >
+            <Icon name="more" size={16} /> Actions
+          </button>
+          <button className="btn" title="Show this board in a separate reference window" onClick={() => reference.openBoard(name)}>
+            <Icon name="popout" size={16} /> Pop out
+          </button>
+        </div>
       </header>
       <div className="flex min-h-0 flex-1">
         <div
@@ -664,6 +1074,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
           onDoubleClick={(e) => {
+            if (croppingId) { setCroppingId(null); return; }
             const id = pressedItem.current;
             const it = id ? board.items.find((i) => i.id === id) : null;
             if (it?.kind === "image") openViewer(imageIds, it.fileId);
@@ -690,10 +1101,18 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
                   <ImageTile
                     key={it.id}
                     item={it}
-                    height={it.w * aspect(it.fileId)}
+                    height={it.w * imageAspect(naturalAspect(it.fileId), it.crop)}
+                    selected={selected.has(it.id)}
+                    handles={single && selected.has(it.id) && croppingId !== it.id}
+                    cropping={croppingId === it.id}
+                    full={(it.w / (it.crop?.w ?? 1)) * v.zoom > THUMB_PX && meta.get(it.fileId)?.mediaType === "image"}
+                  />
+                ) : it.kind === "palette" ? (
+                  <PaletteTile
+                    key={it.id}
+                    item={it}
                     selected={selected.has(it.id)}
                     handles={single && selected.has(it.id)}
-                    full={it.w * v.zoom > THUMB_PX && meta.get(it.fileId)?.mediaType === "image"}
                   />
                 ) : (
                   <TextTile
@@ -716,6 +1135,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
                   return r ? <ArrowShape key={a.id} arrow={a} from={r.from} to={r.to} selected={selected.has(a.id)} /> : null;
                 })}
               </svg>
+              {guides.length > 0 && <SnapGuidesLayer guides={guides} />}
             </div>
           )}
 
@@ -730,38 +1150,93 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
 
           {/* panes (left) and toolbar (right) share one wrapping bar so they never overlap */}
           <div className="board-chrome">
-          <div className="board-panes" {...stopUi}>
-            {imagesSel.length > 0 && (
-              <StudyPane state={studyState(board)} onFlip={study.flip} onGray={study.gray} onBlur={study.blur} onValue={study.value} onGrid={study.grid} />
-            )}
-            {textsSel[0] && <TextPane text={textsSel[0]} onChange={patchTexts} onEdit={() => startEdit(textsSel[0]!.id)} />}
-            {arrowsSel[0] && <ArrowPane arrow={arrowsSel[0]} onChange={patchArrows} />}
-          </div>
+            <div className="board-panes" {...stopUi}>
+              {croppingItem && (
+                <CropPane hasCrop={!!croppingItem.crop} onReset={resetSelectedCrop} onDone={() => setCroppingId(null)} />
+              )}
+              {itemsSel.length >= 2 && (
+                <LayoutPane
+                  count={itemsSel.length}
+                  onAlign={runAlign}
+                  onDistribute={runDistribute}
+                  onMatchSize={runMatchSize}
+                  onPack={() => runPack(true)}
+                />
+              )}
+              {imagesSel.length > 0 && (
+                <StudyPane
+                  state={studyState(board)}
+                  canCrop={single && imagesSel.length === 1}
+                  cropping={!!croppingId}
+                  hasCrop={hasCropSel}
+                  onFlip={study.flip}
+                  onGray={study.gray}
+                  onBlur={study.blur}
+                  onValue={study.value}
+                  onGrid={study.grid}
+                  onCrop={toggleCrop}
+                  onResetCrop={resetSelectedCrop}
+                />
+              )}
+              {textsSel[0] && <TextPane text={textsSel[0]} onChange={patchTexts} onEdit={() => startEdit(textsSel[0]!.id)} />}
+              {palettesSel[0] && (
+                <PalettePane
+                  palette={palettesSel[0]}
+                  onChange={patchPalettes}
+                  onSaveToLibrary={() => {
+                    const p = palettesSel[0]!;
+                    savePaletteM.mutate({ name: p.name.trim() || `${name} palette`, colors: p.colors, folder: "", overwrite: false });
+                  }}
+                />
+              )}
+              {arrowsSel[0] && <ArrowPane arrow={arrowsSel[0]} onChange={patchArrows} />}
+            </div>
 
-          <div className="board-toolbar" role="toolbar" aria-label="Board" {...stopUi}>
-            <button type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled={!doc.canUndo} onClick={undo}><Icon name="undo" /></button>
-            <button type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={!doc.canRedo} onClick={redo}><Icon name="redo" /></button>
-            <span className="sep" />
-            <button type="button" className={tool === "select" ? "on" : ""} aria-pressed={tool === "select"} title="Select (Esc)" aria-label="Select tool" onClick={() => setTool("select")}><Icon name="cursor" /></button>
-            <button type="button" className={tool === "text" ? "on" : ""} aria-pressed={tool === "text"} title="Text box (or double-click the board)" aria-label="Text tool" onClick={() => setTool(tool === "text" ? "select" : "text")}><Icon name="text" /></button>
-            <button type="button" className={tool === "arrow" ? "on" : ""} aria-pressed={tool === "arrow"} title="Arrow (A) — start or end on an item to attach" aria-label="Arrow tool" onClick={() => setTool(tool === "arrow" ? "select" : "arrow")}><Icon name="arrow" /></button>
-            {selected.size > 0 && (
-              <>
-                <span className="sep" />
-                {anyItemsSel && <button type="button" title="Bring to front (])" onClick={toFront}>Front</button>}
-                {anyItemsSel && <button type="button" title="Send to back ([)" onClick={toBack}>Back</button>}
-                <button type="button" className="danger" title="Remove from board (Del)" aria-label="Remove from board" onClick={requestRemove}><Icon name="close" /></button>
-              </>
-            )}
-            <span className="sep" />
-            <button type="button" aria-label="Zoom out" onClick={() => zoomBy(1 / 1.25)}>−</button>
-            <button type="button" title="Zoom to 100%" onClick={() => {
-              const el = canvasRef.current;
-              if (el) setView((cur) => zoomAt(cur, { x: el.clientWidth / 2, y: el.clientHeight / 2 }, 1 / cur.zoom, BOARD_ZOOM));
-            }}>{Math.round(v.zoom * 100)}%</button>
-            <button type="button" aria-label="Zoom in" onClick={() => zoomBy(1.25)}>+</button>
-            <button type="button" title="Fit all (0)" onClick={() => setView(fitAll(board))}>Fit</button>
-          </div>
+            <div className="board-toolbar" role="toolbar" aria-label="Board" {...stopUi}>
+              <button type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled={!doc.canUndo} onClick={undo}><Icon name="undo" /></button>
+              <button type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={!doc.canRedo} onClick={redo}><Icon name="redo" /></button>
+              <span className="sep" />
+              <button type="button" className={tool === "select" ? "on" : ""} aria-pressed={tool === "select"} title="Select (Esc)" aria-label="Select tool" onClick={() => setTool("select")}><Icon name="cursor" /></button>
+              <button type="button" className={tool === "text" ? "on" : ""} aria-pressed={tool === "text"} title="Text box (or double-click the board)" aria-label="Text tool" onClick={() => setTool(tool === "text" ? "select" : "text")}><Icon name="text" /></button>
+              <button type="button" className={tool === "arrow" ? "on" : ""} aria-pressed={tool === "arrow"} title="Arrow (A) — start or end on an item to attach" aria-label="Arrow tool" onClick={() => setTool(tool === "arrow" ? "select" : "arrow")}><Icon name="arrow" /></button>
+              <button type="button" title="Pin a saved or extracted color palette" aria-label="Pin palette" onClick={() => setPaletteDialog(true)}><Icon name="palette" /></button>
+              <span className="sep" />
+              <button
+                type="button"
+                className={snapOn ? "on" : ""}
+                aria-pressed={snapOn}
+                title={snapOn ? "Snapping on (hold Alt while dragging to bypass)" : "Snapping off"}
+                aria-label="Toggle snapping"
+                onClick={() => setSnapOn((x) => !x)}
+              >
+                <Icon name="magnet" size={16} />
+              </button>
+              <button
+                type="button"
+                disabled={board.items.length < 2}
+                title={itemsSel.length >= 2 ? "Auto-pack selected items" : "Auto-pack all items"}
+                aria-label="Auto-pack"
+                onClick={() => runPack()}
+              >
+                <Icon name="pack" size={16} />
+              </button>
+              {selected.size > 0 && (
+                <>
+                  <span className="sep" />
+                  {anyItemsSel && <button type="button" title="Bring to front (])" onClick={toFront}>Front</button>}
+                  {anyItemsSel && <button type="button" title="Send to back ([)" onClick={toBack}>Back</button>}
+                  <button type="button" className="danger" title="Remove from board (Del)" aria-label="Remove from board" onClick={requestRemove}><Icon name="close" /></button>
+                </>
+              )}
+              <span className="sep" />
+              <button type="button" aria-label="Zoom out" onClick={() => zoomBy(1 / 1.25)}>−</button>
+              <button type="button" title="Zoom to 100%" onClick={() => {
+                const el = canvasRef.current;
+                if (el) setView((cur) => zoomAt(cur, { x: el.clientWidth / 2, y: el.clientHeight / 2 }, 1 / cur.zoom, BOARD_ZOOM));
+              }}>{Math.round(v.zoom * 100)}%</button>
+              <button type="button" aria-label="Zoom in" onClick={() => zoomBy(1.25)}>+</button>
+              <button type="button" title="Fit all (0)" onClick={() => setView(fitAll(board))}>Fit</button>
+            </div>
           </div>
         </div>
 
@@ -775,6 +1250,40 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       </div>
 
       {menu && <ContextMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)} items={menuItems} />}
+      {actionsMenu && <ContextMenu x={actionsMenu.x} y={actionsMenu.y} onClose={() => setActionsMenu(null)} items={headerActions} />}
+      {paletteDialog && (
+        <BoardPaletteDialog
+          boardName={name}
+          extractFileIds={selImageIds.length > 0 ? selImageIds : uniqueImageIds}
+          selectedCount={selImageIds.length}
+          onPick={(p) => addPaletteItem(p)}
+          onClose={() => setPaletteDialog(false)}
+        />
+      )}
+      {sessionDialog && (
+        <BoardSessionDialog
+          boardName={name}
+          allCount={uniqueImageIds.length}
+          selectedCount={selImageIds.length}
+          onStart={startBoardSession}
+          onClose={() => setSessionDialog(false)}
+        />
+      )}
+      {tagPrompt && (
+        <TagPromptDialog
+          title={tagPrompt.mode === "add" ? `Add tag to ${tagPrompt.fileIds.length} image${tagPrompt.fileIds.length === 1 ? "" : "s"}` : `Remove tag from ${tagPrompt.fileIds.length} image${tagPrompt.fileIds.length === 1 ? "" : "s"}`}
+          label={tagPrompt.mode === "add" ? "Add" : "Remove"}
+          suggestFor={tagPrompt.mode === "remove" ? tagPrompt.fileIds : undefined}
+          onSubmit={(tag) => {
+            tagEdit.mutate({
+              fileIds: tagPrompt.fileIds,
+              add: tagPrompt.mode === "add" ? [tag] : [],
+              remove: tagPrompt.mode === "remove" ? [tag] : [],
+            });
+          }}
+          onClose={() => setTagPrompt(null)}
+        />
+      )}
       {confirmRemove && (
         <ConfirmDialog
           title="Remove from board"
@@ -786,20 +1295,20 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
         />
       )}
       {viewer && <Viewer fileId={viewer} onClose={closeViewer} />}
+      {activeSession && (
+        <SessionRunner
+          template={activeSession.template}
+          entry={activeSession.entry}
+          recordHistory={false}
+          onClose={() => setActiveSession(null)}
+        />
+      )}
     </>
   );
 }
 
-/** Axis-aligned bounds of a rotated box. */
-function aabb(b: Box) {
-  const c = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
-  const t = (b.rot * Math.PI) / 180;
-  const hw = (Math.abs(Math.cos(t)) * b.w + Math.abs(Math.sin(t)) * b.h) / 2;
-  const hh = (Math.abs(Math.sin(t)) * b.w + Math.abs(Math.cos(t)) * b.h) / 2;
-  return { x0: c.x - hw, x1: c.x + hw, y0: c.y - hh, y1: c.y + hh };
-}
-
 const CORNERS: Corner[] = ["nw", "ne", "sw", "se"];
+const CROP_HANDLES: CropHandle[] = ["nw", "ne", "sw", "se", "n", "s", "e", "w"];
 
 function Handles({ rotate }: { rotate: boolean }) {
   return (
@@ -811,32 +1320,156 @@ function Handles({ rotate }: { rotate: boolean }) {
   );
 }
 
-export function ImageTile({ item, height, selected, handles, full }: {
+function CropHandles() {
+  return (
+    <>
+      {CROP_HANDLES.map((h) => (
+        <div
+          key={h}
+          data-crop-handle={h}
+          className={`board-crop-handle ${h.length === 2 ? "corner " : ""}${h}`}
+          aria-hidden="true"
+        />
+      ))}
+    </>
+  );
+}
+
+function SnapGuidesLayer({ guides }: { guides: SnapGuide[] }) {
+  return (
+    <svg className="board-guides" aria-hidden="true">
+      {guides.map((g, idx) => {
+        if (g.kind === "line") {
+          return g.axis === "x" ? (
+            <line key={idx} className="board-guide-line" x1={g.pos} y1={g.from} x2={g.pos} y2={g.to} />
+          ) : (
+            <line key={idx} className="board-guide-line" x1={g.from} y1={g.pos} x2={g.to} y2={g.pos} />
+          );
+        }
+        const label = `${Math.round(g.value)}`;
+        return (
+          <g key={idx}>
+            {g.boxes.map((bb, bi) => {
+              if (g.axis === "w") {
+                const y = bb.y1 + 10;
+                return (
+                  <g key={bi}>
+                    <line className="board-guide-size" x1={bb.x0} y1={y} x2={bb.x1} y2={y} />
+                    <line className="board-guide-cap" x1={bb.x0} y1={y - 5} x2={bb.x0} y2={y + 5} />
+                    <line className="board-guide-cap" x1={bb.x1} y1={y - 5} x2={bb.x1} y2={y + 5} />
+                    {bi === 0 && (
+                      <text className="board-guide-label" x={(bb.x0 + bb.x1) / 2} y={y + 14} textAnchor="middle">
+                        w {label}
+                      </text>
+                    )}
+                  </g>
+                );
+              }
+              const x = bb.x1 + 10;
+              return (
+                <g key={bi}>
+                  <line className="board-guide-size" x1={x} y1={bb.y0} x2={x} y2={bb.y1} />
+                  <line className="board-guide-cap" x1={x - 5} y1={bb.y0} x2={x + 5} y2={bb.y0} />
+                  <line className="board-guide-cap" x1={x - 5} y1={bb.y1} x2={x + 5} y2={bb.y1} />
+                  {bi === 0 && (
+                    <text className="board-guide-label" x={x + 8} y={(bb.y0 + bb.y1) / 2} dominantBaseline="middle">
+                      h {label}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+export function ImageTile({ item, height, selected, handles, cropping = false, full }: {
   item: ImageItem;
   height: number;
   selected: boolean;
   handles: boolean;
+  cropping?: boolean;
   /** shown big enough on screen that the thumbnail would look soft */
   full: boolean;
 }) {
   const s = item.study ?? NO_STUDY;
+  const src = full ? `/api/file/${item.fileId}` : thumbUrl(item.fileId);
+  const filter = studyFilter({ flip: item.flipX, ...s });
+  const cropImgStyle: React.CSSProperties = item.crop
+    ? {
+        position: "absolute",
+        width: `${(1 / item.crop.w) * 100}%`,
+        height: `${(1 / item.crop.h) * 100}%`,
+        left: `${(-item.crop.x / item.crop.w) * 100}%`,
+        top: `${(-item.crop.y / item.crop.h) * 100}%`,
+        maxWidth: "none",
+        objectFit: "fill",
+        filter,
+      }
+    : { filter };
+
   return (
     <div
       data-item={item.id}
-      className={`board-item${selected ? " sel" : ""}`}
+      className={`board-item${selected ? " sel" : ""}${cropping ? " cropping" : ""}`}
       style={{ left: item.x, top: item.y, width: item.w, height, transform: item.rot ? `rotate(${item.rot}deg)` : undefined }}
     >
+      {cropping && (
+        <div className="board-img-ghost" style={item.flipX ? { transform: "scaleX(-1)" } : undefined} aria-hidden="true">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={src}
+            alt=""
+            draggable={false}
+            style={item.crop ? cropImgStyle : { left: 0, top: 0, width: "100%", height: "100%", filter }}
+          />
+        </div>
+      )}
       <div className="board-img" style={item.flipX ? { transform: "scaleX(-1)" } : undefined}>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={full ? `/api/file/${item.fileId}` : thumbUrl(item.fileId)}
+          src={src}
           alt=""
           draggable={false}
-          style={{ filter: studyFilter({ flip: item.flipX, ...s }) }}
+          style={cropImgStyle}
         />
         <GridOverlay grid={s.grid} />
+        {cropping && <div className="board-crop-grid" aria-hidden="true" />}
       </div>
-      {handles && <Handles rotate />}
+      {cropping ? <CropHandles /> : handles && <Handles rotate />}
+    </div>
+  );
+}
+
+export function PaletteTile({ item, selected, handles }: {
+  item: PaletteItem;
+  selected: boolean;
+  handles: boolean;
+}) {
+  return (
+    <div
+      data-item={item.id}
+      className={`board-item board-palette${selected ? " sel" : ""}`}
+      style={{ left: item.x, top: item.y, width: item.w, height: item.h }}
+    >
+      {item.name && <div className="board-palette-head">{item.name}</div>}
+      <div className={`board-palette-swatches${item.layout === "vertical" ? " vertical" : ""}`}>
+        {item.colors.map((hex, i) => (
+          <div
+            key={`${hex}-${i}`}
+            data-swatch={hex}
+            className="board-palette-swatch"
+            style={{ background: hex, color: contrast(hex) }}
+            title={`Click to copy ${hex.toUpperCase()}`}
+          >
+            {item.showHex && <span className="board-palette-hex">{hex.toUpperCase()}</span>}
+          </div>
+        ))}
+      </div>
+      {handles && <Handles rotate={false} />}
     </div>
   );
 }

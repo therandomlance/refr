@@ -37,6 +37,10 @@ export const palettesRouter = createTRPCRouter({
     .input(z.object({ fileId: z.string(), n: z.number().int().min(1).max(MAX_PALETTE_COLORS).default(4) }))
     .mutation(({ input }) => palettes.extract(input.fileId, input.n)),
 
+  extractMany: protectedProcedure
+    .input(z.object({ fileIds: z.array(z.string()).min(1).max(500), n: z.number().int().min(1).max(MAX_PALETTE_COLORS).default(5) }))
+    .mutation(({ input }) => palettes.extractMany(input.fileIds, input.n)),
+
   move: protectedProcedure
     .input(z.object({ name: z.string(), fromFolder: z.string().default(""), toFolder: z.string().default("") }))
     .mutation(({ input }) => palettes.move(input.name, input.fromFolder, input.toFolder)),

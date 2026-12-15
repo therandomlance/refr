@@ -37,6 +37,21 @@ const shapes = {
   gridlines: <><rect x="3" y="3" width="18" height="18" rx="2.5" /><path d="M9 3v18M15 3v18M3 9h18M3 15h18" /></>,
   clusters: <><circle cx="7" cy="7.5" r="3" /><circle cx="17" cy="6.5" r="2.5" /><circle cx="15.5" cy="16.5" r="3.5" /><circle cx="6.5" cy="17" r="2" /><path d="M9.6 8.8 12.6 13.8M14.7 8 9.9 7.6" opacity=".45" /></>,
   pencil: <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />,
+  crop: <><path d="M6 2v14a2 2 0 0 0 2 2h14" /><path d="M18 22V8a2 2 0 0 0-2-2H2" /></>,
+  magnet: <><path d="m6 15-4-4 6.75-6.77a7.79 7.79 0 0 1 11 11L13 22l-4-4 6.39-6.36a2.14 2.14 0 0 0-3-3L6 15Z" /><path d="m5 8 4 4M12 15l4 4" /></>,
+  pack: <><rect x="3" y="3" width="8" height="10" rx="1.5" /><rect x="13" y="3" width="8" height="6" rx="1.5" /><rect x="13" y="11" width="8" height="10" rx="1.5" /><rect x="3" y="15" width="8" height="6" rx="1.5" /></>,
+  "edge-left": <><path d="M4 4v16" /><rect x="8" y="6" width="12" height="4" rx="1" /><rect x="8" y="14" width="8" height="4" rx="1" /></>,
+  "edge-cx": <><path d="M12 3v18" /><rect x="5" y="6" width="14" height="4" rx="1" /><rect x="7" y="14" width="10" height="4" rx="1" /></>,
+  "edge-right": <><path d="M20 4v16" /><rect x="4" y="6" width="12" height="4" rx="1" /><rect x="8" y="14" width="8" height="4" rx="1" /></>,
+  "edge-top": <><path d="M4 4h16" /><rect x="6" y="8" width="4" height="12" rx="1" /><rect x="14" y="8" width="4" height="8" rx="1" /></>,
+  "edge-cy": <><path d="M3 12h18" /><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="7" width="4" height="10" rx="1" /></>,
+  "edge-bottom": <><path d="M4 20h16" /><rect x="6" y="4" width="4" height="12" rx="1" /><rect x="14" y="8" width="4" height="8" rx="1" /></>,
+  "dist-x": <><path d="M4 4v16M20 4v16" /><rect x="9.5" y="7" width="5" height="10" rx="1" /></>,
+  "dist-y": <><path d="M4 4h16M4 20h16" /><rect x="7" y="9.5" width="10" height="5" rx="1" /></>,
+  "match-w": <><path d="M4 7h16M4 17h16M7 4l-3 3 3 3M17 4l3 3-3 3M7 14l-3 3 3 3M17 14l3 3-3 3" /></>,
+  "match-h": <><path d="M7 4v16M17 4v16M4 7l3-3 3 3M4 17l3 3 3-3M14 7l3-3 3 3M14 17l3 3 3-3" /></>,
+  download: <><path d="M12 3v12m0 0-4-4m4 4 4-4" /><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></>,
+  play: <path d="m7 4 13 8-13 8V4Z" />,
 };
 
 export type IconName = keyof typeof shapes;

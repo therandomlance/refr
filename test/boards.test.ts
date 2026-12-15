@@ -4,7 +4,24 @@ import { describe, expect, it } from "vitest";
 import { db } from "refr/server/db";
 import * as boards from "refr/server/services/boards";
 import { paths } from "refr/server/services/dataDir";
-import { BOARD_GAP, BOARD_ITEM_WIDTH, type BoardTreeNode } from "refr/lib/boards";
+import {
+  aabb,
+  alignItems,
+  BOARD_GAP,
+  BOARD_ITEM_WIDTH,
+  boardSchema,
+  cropHandleDrag,
+  distributeItems,
+  imageAspect,
+  matchItemSize,
+  packItems,
+  resetCropBox,
+  snapMove,
+  snapResize,
+  type BoardTreeNode,
+  type Box,
+  type LayoutEntry,
+} from "refr/lib/boards";
 
 describe("boards service", () => {
   it("setup files", async () => {
@@ -118,5 +135,111 @@ describe("boards sidebar tree", () => {
     expect(flat.some((s) => s.startsWith("[Refs"))).toBe(false);
     boards.remove("TreeA");
     boards.remove("TreeB");
+  });
+});
+
+describe("board crop, snapping, palette items, and layout math", () => {
+  it("parses image crop and palette items cleanly", () => {
+    const doc = boardSchema.parse({
+      items: [
+        { kind: "image", id: "i1", fileId: "f1", x: 10, y: 20, w: 400, rot: 0, flipX: false, crop: { x: 0.1, y: 0.2, w: 0.5, h: 0.6 } },
+        { kind: "palette", id: "p1", x: 0, y: 0, w: 360, h: 110, name: "Warm", colors: ["#112233", "#aabbcc"] },
+      ],
+    });
+    expect(doc.items[0]).toMatchObject({ kind: "image", crop: { x: 0.1, y: 0.2, w: 0.5, h: 0.6 } });
+    expect(doc.items[1]).toMatchObject({ kind: "palette", name: "Warm", layout: "horizontal", showHex: true });
+    expect(() =>
+      boardSchema.parse({
+        items: [{ kind: "image", id: "bad", fileId: "f1", x: 0, y: 0, w: 100, crop: { x: 0.8, y: 0, w: 0.5, h: 1 } }],
+      }),
+    ).toThrow();
+  });
+
+  it("cropHandleDrag keeps the underlying image stationary and resetCropBox restores it", () => {
+    const natAspect = 0.5; // 200x100 natural image
+    const startBox: Box = { x: 100, y: 50, w: 200, h: 100, rot: 0 };
+    // Drag left edge ("w") right by 50px (25% of 200px width)
+    const cropped = cropHandleDrag(startBox, natAspect, false, undefined, "w", { x: 150, y: 100 });
+    expect(cropped.x).toBeCloseTo(150);
+    expect(cropped.y).toBeCloseTo(50);
+    expect(cropped.w).toBeCloseTo(150);
+    expect(cropped.crop).toEqual({ x: 0.25, y: 0, w: 0.75, h: 1 });
+    expect(imageAspect(natAspect, cropped.crop)).toBeCloseTo(100 / 150);
+
+    // Resetting crop expands back to the exact original box
+    const croppedBox: Box = { x: cropped.x, y: cropped.y, w: cropped.w, h: cropped.w * imageAspect(natAspect, cropped.crop), rot: 0 };
+    const restored = resetCropBox(croppedBox, natAspect, false, cropped.crop);
+    expect(restored.x).toBeCloseTo(100);
+    expect(restored.y).toBeCloseTo(50);
+    expect(restored.w).toBeCloseTo(200);
+    expect(restored.crop).toBeUndefined();
+
+    // FlipX: dragging the visual left edge ("w") crops the image's right side (x stays 0, w shrinks)
+    const flipped = cropHandleDrag(startBox, natAspect, true, undefined, "w", { x: 150, y: 100 });
+    expect(flipped.x).toBeCloseTo(150);
+    expect(flipped.w).toBeCloseTo(150);
+    expect(flipped.crop?.x).toBeCloseTo(0);
+    expect(flipped.crop?.w).toBeCloseTo(0.75);
+  });
+
+  it("snapMove aligns edges and centers within threshold and emits guides", () => {
+    const other = aabb({ x: 100, y: 200, w: 300, h: 150, rot: 0 });
+    // Moving box left edge at 105 (5px away from other.x0=100) and top at 196 (4px away from other.y0=200)
+    const moving = aabb({ x: 105, y: 196, w: 200, h: 100, rot: 0 });
+    const res = snapMove(moving, [other], 8);
+    expect(res.dx).toBeCloseTo(-5);
+    expect(res.dy).toBeCloseTo(4);
+    expect(res.guides.filter((g) => g.kind === "line")).toHaveLength(2);
+    // Beyond threshold -> no snap
+    expect(snapMove(aabb({ x: 520, y: 500, w: 200, h: 100, rot: 0 }), [other], 8)).toEqual({ dx: 0, dy: 0, guides: [] });
+  });
+
+  it("snapResize snaps aspect-locked images to matching height and edge alignment", () => {
+    const other = aabb({ x: 0, y: 0, w: 400, h: 300, rot: 0 });
+    const startBox: Box = { x: 440, y: 0, w: 200, h: 200, rot: 0 };
+    // Dragging SE corner to height ~296 (4px away from other's height 300)
+    const res = snapResize(startBox, "se", { x: 440, y: 0, w: 296, h: 296 }, 1, [other], 8);
+    expect(res.box.w).toBeCloseTo(300);
+    expect(res.box.h).toBeCloseTo(300);
+    expect(res.guides.some((g) => g.kind === "size" && g.axis === "h")).toBe(true);
+    expect(res.guides.some((g) => g.kind === "line" && g.axis === "y" && Math.abs(g.pos - 300) < 0.5)).toBe(true);
+  });
+
+  it("alignItems, distributeItems, matchItemSize, and packItems compute expected transforms", () => {
+    const entries: LayoutEntry[] = [
+      { id: "a", box: { x: 0, y: 10, w: 200, h: 100, rot: 0 }, aspect: 0.5 },
+      { id: "b", box: { x: 350, y: 80, w: 400, h: 400, rot: 0 }, aspect: 1 },
+      { id: "c", box: { x: 1000, y: 40, w: 200, h: 200, rot: 0 }, aspect: 1 },
+    ];
+
+    const left = alignItems(entries, "left");
+    expect(left.get("b")?.x).toBe(0);
+    expect(left.get("c")?.x).toBe(0);
+
+    const dist = distributeItems(entries, "x");
+    // Total span 0..1200 = 1200; widths sum 800; gap = 200 -> b starts at 200 + 200 = 400
+    expect(dist.get("a")?.x).toBeCloseTo(0);
+    expect(dist.get("b")?.x).toBeCloseTo(400);
+    expect(dist.get("c")?.x).toBeCloseTo(1000);
+
+    const matchedW = matchItemSize(entries, "width");
+    // Average width = (200 + 400 + 200) / 3 = 266.67; image "a" preserves 0.5 aspect
+    expect(matchedW.get("a")?.w).toBeCloseTo(800 / 3);
+    expect(matchedW.get("a")?.h).toBeCloseTo(400 / 3);
+
+    const packed = packItems(entries, 20);
+    expect(packed.size).toBe(3);
+    const rects = [...packed.values()];
+    expect(Math.min(...rects.map((r) => r.x))).toBeCloseTo(0);
+    expect(Math.min(...rects.map((r) => r.y))).toBeCloseTo(10);
+    // No two packed items overlap
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const p = rects[i]!;
+        const q = rects[j]!;
+        const overlap = p.x < q.x + q.w - 0.1 && p.x + p.w > q.x + 0.1 && p.y < q.y + q.h - 0.1 && p.y + p.h > q.y + 0.1;
+        expect(overlap).toBe(false);
+      }
+    }
   });
 });

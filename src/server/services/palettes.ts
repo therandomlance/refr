@@ -195,3 +195,38 @@ export async function extract(fileId: string, n: number): Promise<string[]> {
     .sort((a, b) => luminance(b) - luminance(a))
     .map(([r, g, b]) => toHex(r, g, b));
 }
+
+/** Extract N combined colors across multiple images (e.g. a whole moodboard or selection). */
+export async function extractMany(fileIds: string[], n: number): Promise<string[]> {
+  const unique = [...new Set(fileIds)].slice(0, 24);
+  if (unique.length === 0) throw new Error("no images to extract from");
+  if (unique.length === 1) return extract(unique[0]!, n);
+  const { thumbPath } = await import("./thumbs");
+  const files = await db.file.findMany({
+    where: { id: { in: unique } },
+    select: { id: true, paths: { select: { path: true }, take: 1 } },
+  });
+  const sharp = (await import("sharp")).default;
+  const pixels: Pixel[] = [];
+  for (const f of files) {
+    const thumb = thumbPath(f.id);
+    const src = fs.existsSync(thumb) ? thumb : f.paths[0]?.path;
+    if (!src || !fs.existsSync(src)) continue;
+    try {
+      const { data, info } = await sharp(src)
+        .resize(64, 64, { fit: "inside" })
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      for (let i = 0; i < data.length; i += info.channels) {
+        pixels.push([data[i]!, data[i + 1]!, data[i + 2]!]);
+      }
+    } catch {
+      // skip unreadable image
+    }
+  }
+  if (pixels.length === 0) throw new Error("no readable images to extract from");
+  return medianCut(pixels, Math.max(1, Math.min(MAX_PALETTE_COLORS, n)))
+    .sort((a, b) => luminance(b) - luminance(a))
+    .map(([r, g, b]) => toHex(r, g, b));
+}

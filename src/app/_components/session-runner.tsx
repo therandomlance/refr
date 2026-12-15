@@ -78,10 +78,13 @@ export function SessionRunner({
   template,
   entry,
   onClose,
+  recordHistory = true,
 }: {
   template: SessionTemplate;
   entry: HistoryEntry;
   onClose: () => void;
+  /** False for ad-hoc runs (e.g. from a moodboard) that have no saved template history file. */
+  recordHistory?: boolean;
 }) {
   const utils = api.useUtils();
   const notify = useActionFeedback();
@@ -129,7 +132,7 @@ export function SessionRunner({
     },
   });
   const record = () => {
-    if (recorded.current) return;
+    if (!recordHistory || recorded.current) return;
     recorded.current = true;
     const viewed = imageSteps.filter((i) => i <= reached.current).length;
     finishM.mutate({
