@@ -19,16 +19,23 @@ export type ThumbJob = {
   onDone?: (ok: boolean) => void;
 };
 
+type InFlightJob = {
+  job: ThumbJob;
+  done?: boolean;
+  followUp?: ThumbJob;
+};
+
 type ThumbWorker = {
   queue: ThumbJob[];
   active: Set<string>;
+  inFlight?: Map<string, InFlightJob>;
+  failed?: Set<string>;
   workers: number;
   catchup: Promise<void> | null;
   orientationRepair?: Promise<void> | null;
   rebuild?: Promise<void> | null;
   producers: number;
   capacityWaiters: (() => void)[];
-  idleWaiters?: (() => void)[];
   total: number;
   processed: number;
   onDrain: (() => void) | null;
@@ -36,12 +43,14 @@ type ThumbWorker = {
 };
 const globalForThumbs = globalThis as typeof globalThis & { refrThumbs?: ThumbWorker };
 const worker = globalForThumbs.refrThumbs ??= {
-  queue: [], active: new Set<string>(), workers: 0, catchup: null, orientationRepair: null, rebuild: null,
-  producers: 0, capacityWaiters: [], idleWaiters: [], total: 0, processed: 0, onDrain: null,
+  queue: [], active: new Set<string>(), inFlight: new Map<string, InFlightJob>(), failed: new Set<string>(),
+  workers: 0, catchup: null, orientationRepair: null, rebuild: null,
+  producers: 0, capacityWaiters: [], total: 0, processed: 0, onDrain: null,
   drainHooks: new Map<string, () => void>(),
 };
 const drainHooks: Map<string, () => void> = (worker.drainHooks ??= new Map<string, () => void>());
-const idleWaiters: (() => void)[] = (worker.idleWaiters ??= []);
+const inFlight: Map<string, InFlightJob> = (worker.inFlight ??= new Map<string, InFlightJob>());
+const failedThumbs: Set<string> = (worker.failed ??= new Set<string>());
 const { queue, active, capacityWaiters } = worker;
 const CONCURRENCY = 2;
 const PROBE_CONCURRENCY = 8;
@@ -50,6 +59,28 @@ const PAGE_SIZE = 100;
 const FFPROBE_TIMEOUT_MS = 30_000;
 const FFMPEG_TIMEOUT_MS = 60_000;
 export const ORIENTATION_FIX_META_KEY = "thumbs:orientationFix";
+export const ORIENTATION_FIX_CURSOR_KEY = "thumbs:orientationFixCursor";
+export const ORIENTATION_FIX_PENDING_KEY = "thumbs:orientationFixPending";
+const ORIENTATION_FIX_SWEEP_DONE = "*";
+const ORIENTATION_FIX_CHECKPOINT_PAGES = 20;
+
+function isIdle(): boolean {
+  return worker.producers === 0 && queue.length === 0 && worker.workers === 0;
+}
+
+function resetCountersIfIdle() {
+  if (isIdle()) {
+    worker.total = 0;
+    worker.processed = 0;
+  }
+}
+
+function chainOnDone(a?: (ok: boolean) => void, b?: (ok: boolean) => void): ((ok: boolean) => void) | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return (ok) => { a(ok); b(ok); };
+}
+
 export function setOnThumbDrain(cb: (() => void) | null) {
   worker.onDrain = cb;
 }
@@ -67,6 +98,7 @@ export function thumbStatus() {
 /** Single-flight, keyset-paged sweep; disk checks and production stay off request paths. */
 export function catchUpMissingThumbs(): Promise<void> {
   if (worker.catchup) return worker.catchup;
+  resetCountersIfIdle();
   worker.producers++;
   worker.catchup = (async () => {
     let cursor: string | undefined;
@@ -75,14 +107,17 @@ export function catchUpMissingThumbs(): Promise<void> {
         ...(cursor ? { where: { id: { gt: cursor } } } : {}),
         orderBy: { id: "asc" },
         take: PAGE_SIZE,
-        select: { id: true, mediaType: true, paths: { select: { path: true }, take: 1 } },
+        select: { id: true, mediaType: true, paths: { select: { path: true } } },
       });
       if (files.length === 0) break;
       cursor = files[files.length - 1]!.id;
-      const missing = await Promise.all(files.map(async (f) =>
-        f.paths[0] && !(await fsp.access(thumbPath(f.id)).then(() => true, () => false))
-          ? { fileId: f.id, mediaType: f.mediaType, path: f.paths[0].path }
-          : null));
+      const missing = await Promise.all(files.map(async (f) => {
+        if (f.paths.length === 0 || failedThumbs.has(f.id)) return null;
+        if (await fsp.access(thumbPath(f.id)).then(() => true, () => false)) return null;
+        const readable = await firstAccessiblePath(f.paths);
+        if (!readable) return null;
+        return { fileId: f.id, mediaType: f.mediaType, path: readable };
+      }));
       for (const job of missing) {
         if (!job) continue;
         while (queue.length + worker.workers >= MAX_PENDING) await new Promise<void>((resolve) => capacityWaiters.push(resolve));
@@ -100,18 +135,11 @@ export function catchUpMissingThumbs(): Promise<void> {
 
 function notifyDrain() {
   if (!queue.length && !worker.workers) {
-    for (const resolve of idleWaiters.splice(0)) resolve();
     if (worker.producers === 0) {
       worker.onDrain?.();
       for (const hook of drainHooks.values()) hook();
     }
     for (const resolve of capacityWaiters.splice(0)) resolve();
-  }
-}
-
-async function waitForQueueIdle(): Promise<void> {
-  while (queue.length > 0 || worker.workers > 0) {
-    await new Promise<void>((resolve) => idleWaiters.push(resolve));
   }
 }
 
@@ -128,37 +156,73 @@ async function firstAccessiblePath(filePaths: { path: string }[]): Promise<strin
   return null;
 }
 
+function parsePendingIds(raw: string | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveRepairProgress(cursorValue: string | undefined, pending: Set<string>) {
+  const ops = [];
+  if (cursorValue !== undefined) {
+    ops.push(db.meta.upsert({
+      where: { key: ORIENTATION_FIX_CURSOR_KEY },
+      create: { key: ORIENTATION_FIX_CURSOR_KEY, value: cursorValue },
+      update: { value: cursorValue },
+    }));
+  }
+  if (pending.size > 0) {
+    ops.push(db.meta.upsert({
+      where: { key: ORIENTATION_FIX_PENDING_KEY },
+      create: { key: ORIENTATION_FIX_PENDING_KEY, value: JSON.stringify([...pending]) },
+      update: { value: JSON.stringify([...pending]) },
+    }));
+  } else {
+    ops.push(db.meta.deleteMany({ where: { key: ORIENTATION_FIX_PENDING_KEY } }));
+  }
+  if (ops.length > 0) await db.$transaction(ops);
+}
+
 /**
- * One-time, keyset-paged repair for images indexed before `.autoOrient()` was
- * added to thumbnail generation and probing:
+ * One-time, keyset-paged, resumable repair for images indexed before `.autoOrient()`
+ * was added to thumbnail generation and probing:
  * - Reads only image headers (`sharp().metadata()`, fast even on huge libraries).
  * - Fixes swapped `File.width` / `File.height` in SQLite.
- * - Regenerates thumbnails (and clears stale dHashes/embeddings) for images with
- *   EXIF orientation > 1.
- * Records completion in `Meta` only after all queued regenerations finish cleanly
- * and no non-orphan files were unreachable (e.g. unmounted NAS).
+ * - Regenerates thumbnails (and clears stale dHashes/embeddings/colors) for images
+ *   with EXIF orientation > 1.
+ * - Persists cursor + unavailable-file checkpoints in `Meta` so already-checked files
+ *   are never re-repaired across restarts or while a share is unmounted, and corrupt/
+ *   unsupported images do not block completion.
  */
 export function repairRotatedThumbs(): Promise<void> {
   if (worker.orientationRepair) return worker.orientationRepair;
   worker.orientationRepair = (async () => {
     const done = await db.meta.findUnique({ where: { key: ORIENTATION_FIX_META_KEY } });
     if (done?.value === "1") return;
+    resetCountersIfIdle();
     worker.producers++;
-    let hadUnavailable = false;
-    let hadFailure = false;
     let repaired = 0;
+    let failed = 0;
     try {
       const sharp = (await import("sharp")).default;
-      let cursor: string | undefined;
-      for (;;) {
-        const files = await db.file.findMany({
-          where: { mediaType: "image", ...(cursor ? { id: { gt: cursor } } : {}) },
-          orderBy: { id: "asc" },
-          take: PAGE_SIZE,
-          select: { id: true, width: true, height: true, paths: { select: { path: true } } },
-        });
-        if (files.length === 0) break;
-        cursor = files[files.length - 1]!.id;
+      const [cursorRow, pendingRow] = await Promise.all([
+        db.meta.findUnique({ where: { key: ORIENTATION_FIX_CURSOR_KEY } }),
+        db.meta.findUnique({ where: { key: ORIENTATION_FIX_PENDING_KEY } }),
+      ]);
+      const savedCursor = cursorRow?.value;
+      const priorPending = parsePendingIds(pendingRow?.value);
+      const stillUnavailable = new Set<string>(priorPending);
+
+      const processBatch = async (
+        files: { id: string; width: number | null; height: number | null; paths: { path: string }[] }[],
+      ): Promise<{ repairedInBatch: number; unavailableIds: string[] }> => {
+        const unavailableIds: string[] = [];
+        const pageJobs: Promise<void>[] = [];
+        let repairedInBatch = 0;
 
         for (let i = 0; i < files.length; i += PROBE_CONCURRENCY) {
           const chunk = files.slice(i, i + PROBE_CONCURRENCY);
@@ -166,7 +230,7 @@ export function repairRotatedThumbs(): Promise<void> {
             if (f.paths.length === 0) return null; // orphan — don't block completion
             const readable = await firstAccessiblePath(f.paths);
             if (!readable) {
-              hadUnavailable = true;
+              unavailableIds.push(f.id);
               return null;
             }
             try {
@@ -188,30 +252,108 @@ export function repairRotatedThumbs(): Promise<void> {
             }
             if (meta.orientation != null && meta.orientation > 1) {
               await waitForCapacity();
-              repaired++;
-              enqueueThumbs([{
-                fileId: f.id,
-                mediaType: "image",
-                path: readable,
-                force: true,
-                onDone: (ok) => { if (!ok) hadFailure = true; },
-              }]);
+              pageJobs.push(new Promise<void>((resolve) => {
+                enqueueThumbs([{
+                  fileId: f.id,
+                  mediaType: "image",
+                  path: readable,
+                  force: true,
+                  onDone: (ok) => {
+                    void (async () => {
+                      if (ok) {
+                        repaired++;
+                        repairedInBatch++;
+                      } else {
+                        // File disappeared mid-flight (e.g. unmounted share) → defer only this file;
+                        // file still readable on disk → corrupt/unsupported image, skip without blocking.
+                        const stillReadable = await fsp.access(readable).then(() => true, () => false);
+                        if (!stillReadable) unavailableIds.push(f.id);
+                        else failed++;
+                      }
+                    })().finally(resolve);
+                  },
+                }]);
+              }));
             }
           }
         }
-        if (files.length < PAGE_SIZE) break;
+
+        if (pageJobs.length > 0) await Promise.all(pageJobs);
+        return { repairedInBatch, unavailableIds };
+      };
+
+      // Phase 1: re-check files that were unavailable on an earlier run.
+      if (priorPending.length > 0) {
+        for (let i = 0; i < priorPending.length; i += PAGE_SIZE) {
+          const chunkIds = priorPending.slice(i, i + PAGE_SIZE);
+          const files = await db.file.findMany({
+            where: { id: { in: chunkIds }, mediaType: "image" },
+            select: { id: true, width: true, height: true, paths: { select: { path: true } } },
+          });
+          const { unavailableIds } = await processBatch(files);
+          for (const id of chunkIds) stillUnavailable.delete(id);
+          for (const id of unavailableIds) stillUnavailable.add(id);
+        }
+        if (stillUnavailable.size !== priorPending.length) {
+          await saveRepairProgress(savedCursor, stillUnavailable);
+        }
       }
 
-      if (repaired > 0) await waitForQueueIdle();
-      if (!hadUnavailable && !hadFailure) {
-        await db.meta.upsert({
-          where: { key: ORIENTATION_FIX_META_KEY },
-          create: { key: ORIENTATION_FIX_META_KEY, value: "1" },
-          update: { value: "1" },
-        });
+      // Phase 2: resume the initial keyset sweep if it has not yet reached the end.
+      if (savedCursor !== ORIENTATION_FIX_SWEEP_DONE) {
+        let cursor = savedCursor && savedCursor.length > 0 ? savedCursor : undefined;
+        let pagesSinceCheckpoint = 0;
+        for (;;) {
+          const files = await db.file.findMany({
+            where: { mediaType: "image", ...(cursor ? { id: { gt: cursor } } : {}) },
+            orderBy: { id: "asc" },
+            take: PAGE_SIZE,
+            select: { id: true, width: true, height: true, paths: { select: { path: true } } },
+          });
+          if (files.length === 0) break;
+          const { repairedInBatch, unavailableIds } = await processBatch(files);
+          for (const id of unavailableIds) stillUnavailable.add(id);
+          cursor = files[files.length - 1]!.id;
+          pagesSinceCheckpoint++;
+          if (
+            pagesSinceCheckpoint >= ORIENTATION_FIX_CHECKPOINT_PAGES ||
+            (repairedInBatch > 0 && stillUnavailable.size <= 500)
+          ) {
+            await saveRepairProgress(cursor, stillUnavailable);
+            pagesSinceCheckpoint = 0;
+          }
+          if (files.length < PAGE_SIZE) break;
+        }
       }
+
+      if (stillUnavailable.size === 0) {
+        await db.$transaction([
+          db.meta.upsert({
+            where: { key: ORIENTATION_FIX_META_KEY },
+            create: { key: ORIENTATION_FIX_META_KEY, value: "1" },
+            update: { value: "1" },
+          }),
+          db.meta.deleteMany({
+            where: { key: { in: [ORIENTATION_FIX_CURSOR_KEY, ORIENTATION_FIX_PENDING_KEY] } },
+          }),
+        ]);
+      } else {
+        await saveRepairProgress(ORIENTATION_FIX_SWEEP_DONE, stillUnavailable);
+      }
+
+      const pendingChanged =
+        savedCursor !== ORIENTATION_FIX_SWEEP_DONE || stillUnavailable.size !== priorPending.length;
       if (repaired > 0) {
-        console.log(`[thumbs] repaired ${repaired} rotated thumbnail${repaired === 1 ? "" : "s"}`);
+        const notes: string[] = [];
+        if (failed > 0) notes.push(`${failed} corrupt/unsupported skipped`);
+        if (stillUnavailable.size > 0) notes.push(`${stillUnavailable.size} unavailable deferred`);
+        const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
+        console.log(`[thumbs] repaired ${repaired} rotated thumbnail${repaired === 1 ? "" : "s"}${suffix}`);
+      } else if (failed > 0 || (stillUnavailable.size > 0 && pendingChanged)) {
+        const notes: string[] = [];
+        if (failed > 0) notes.push(`${failed} corrupt/unsupported skipped`);
+        if (stillUnavailable.size > 0) notes.push(`${stillUnavailable.size} unavailable deferred`);
+        console.log(`[thumbs] orientation repair: ${notes.join(", ")}`);
       }
     } finally {
       worker.producers--;
@@ -226,6 +368,8 @@ export function repairRotatedThumbs(): Promise<void> {
 /** Manual full rebuild: re-probes image dimensions and regenerates every thumbnail. */
 export function rebuildAllThumbs(): Promise<void> {
   if (worker.rebuild) return worker.rebuild;
+  failedThumbs.clear();
+  resetCountersIfIdle();
   worker.producers++;
   worker.rebuild = (async () => {
     const sharp = (await import("sharp")).default;
@@ -301,20 +445,33 @@ export async function migrateThumbLayout(): Promise<number> {
 
 /** In-process FIFO queue, concurrency 2, drained after scans and at boot. */
 export function enqueueThumbs(jobs: ThumbJob[]) {
+  if (jobs.length === 0) return;
+  resetCountersIfIdle();
   let added = 0;
   for (const j of jobs) {
     if (active.has(j.fileId)) {
-      // If a forced regeneration arrives while a non-forced job is still waiting in the queue,
-      // upgrade the queued job so it overwrites instead of skipping.
-      if (j.force) {
-        const queued = queue.find((q) => q.fileId === j.fileId);
-        if (queued) {
-          queued.force = true;
-          if (j.onDone) {
-            const prev = queued.onDone;
-            queued.onDone = (ok) => { prev?.(ok); j.onDone!(ok); };
+      const queued = queue.find((q) => q.fileId === j.fileId);
+      if (queued) {
+        // Upgrade a waiting non-forced job if a forced regeneration arrives, and preserve callbacks.
+        if (j.force) queued.force = true;
+        queued.onDone = chainOnDone(queued.onDone, j.onDone);
+        continue;
+      }
+      const running = inFlight.get(j.fileId);
+      if (running) {
+        if (running.done || (j.force && !running.job.force)) {
+          // Non-forced job is already running (and may skip an existing file), or just finished;
+          // run a follow-up right after it so neither force nor onDone is dropped.
+          if (running.followUp) {
+            if (j.force) running.followUp.force = true;
+            running.followUp.onDone = chainOnDone(running.followUp.onDone, j.onDone);
+          } else {
+            running.followUp = { ...j };
           }
+        } else {
+          running.job.onDone = chainOnDone(running.job.onDone, j.onDone);
         }
+        continue;
       }
       continue;
     }
@@ -330,13 +487,32 @@ function pump() {
   while (worker.workers < CONCURRENCY && queue.length > 0) {
     const job = queue.shift()!;
     worker.workers++;
+    const entry: InFlightJob = { job };
+    inFlight.set(job.fileId, entry);
     void makeThumb(job)
-      .then((ok) => { job.onDone?.(ok); })
-      .catch(() => { job.onDone?.(false); })
+      .then(async (ok) => {
+        if (ok) {
+          failedThumbs.delete(job.fileId);
+        } else if (await fsp.access(job.path).then(() => true, () => false)) {
+          failedThumbs.add(job.fileId);
+        }
+        entry.done = true;
+        entry.job.onDone?.(ok);
+      })
+      .catch(() => {
+        entry.done = true;
+        entry.job.onDone?.(false);
+      })
       .finally(() => {
+        inFlight.delete(job.fileId);
         worker.workers--;
-        active.delete(job.fileId);
         worker.processed++;
+        if (entry.followUp) {
+          queue.push(entry.followUp);
+          worker.total++;
+        } else {
+          active.delete(job.fileId);
+        }
         pump();
         for (const resolve of capacityWaiters.splice(0)) resolve();
         notifyDrain();

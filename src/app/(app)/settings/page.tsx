@@ -442,14 +442,25 @@ function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onT
   // suppress the generic "Done." and refetch status so polling picks it up.
   const scanNow = api.settings.scanNow.useMutation({
     meta: { customFeedback: true },
-    onSuccess: () => void utils.settings.scanStatus.invalidate(),
+    onSuccess: () => {
+      void utils.settings.scanStatus.invalidate();
+      void utils.settings.thumbStatus.invalidate();
+    },
   });
   const status = api.settings.scanStatus.useQuery(undefined, {
     refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
   });
   const thumbs = api.settings.thumbStatus.useQuery(undefined, {
-    refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
+    refetchInterval: (q) => (q.state.data?.running || status.data?.running ? 2000 : false),
   });
+  const wasScanning = useRef(false);
+  useEffect(() => {
+    const running = Boolean(status.data?.running);
+    if (wasScanning.current && !running) {
+      void utils.settings.thumbStatus.invalidate();
+    }
+    wasScanning.current = running;
+  }, [status.data?.running, utils.settings.thumbStatus]);
 
   return (
     <div className="flex flex-col gap-3">
@@ -491,7 +502,9 @@ function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onT
       {thumbs.data?.running && (
         <div className="flex items-center gap-3">
           <span className="text-xs text-fg-subtle">
-            Generating thumbnails — {thumbs.data.processed}/{thumbs.data.total || "?"}
+            {thumbs.data.total
+              ? `Generating thumbnails — ${thumbs.data.processed}/${thumbs.data.total}`
+              : "Checking thumbnails…"}
           </span>
           <div className="h-1.5 flex-1 rounded bg-fill">
             <div
@@ -602,7 +615,7 @@ function BackgroundStatus() {
     refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
   });
   const thumbs = api.settings.thumbStatus.useQuery(undefined, {
-    refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
+    refetchInterval: (q) => (q.state.data?.running || scan.data?.running ? 2000 : false),
   });
   const colors = api.settings.colorStatus.useQuery(undefined, {
     refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
@@ -621,7 +634,12 @@ function BackgroundStatus() {
   });
   const rows: { label: string; detail: string }[] = [];
   if (scan.data?.running) rows.push({ label: "Scan", detail: `${scan.data.phase} — ${scan.data.processed}/${scan.data.total || "?"}` });
-  if (thumbs.data?.running) rows.push({ label: "Thumbnails", detail: `${thumbs.data.processed}/${thumbs.data.total || "?"} generated` });
+  if (thumbs.data?.running) {
+    rows.push({
+      label: "Thumbnails",
+      detail: thumbs.data.total ? `${thumbs.data.processed}/${thumbs.data.total} generated` : "Checking…",
+    });
+  }
   if (colors.data?.running) rows.push({ label: "Color index", detail: `${colors.data.done}/${colors.data.total || "?"}` });
   if (ml.data?.enabled && (ml.data.state === "bootstrapping" || ml.data.state === "starting")) {
     rows.push({ label: "ML sidecar", detail: ml.data.state });
