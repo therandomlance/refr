@@ -431,6 +431,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .chip:has(> .chip-edit) { position: relative; }
 .chip .chip-edit { position: absolute; inset: 0; border: 0; background: transparent; border-radius: inherit; cursor: text; padding: 0; }
 .chip .chip-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chip.editing { outline: 1.5px dashed var(--accent); background: var(--accent-soft); opacity: 0.75; }
 .chip:has(> .chip-edit) .x { position: relative; z-index: 1; }
 @media (hover: hover) { .chip:has(> .chip-edit:hover) { background: var(--accent-soft); } }
 .chip .x { cursor: pointer; color: var(--fg-subtle); border-radius: 50%; width: 22px; height: 22px; display: grid; place-items: center; border: 0; background: transparent; font-size: 13px; padding: 0; }
@@ -1181,7 +1182,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 }
 .color-chip-stripes > span { flex: 1; height: 100%; }
 .color-picker-popover {
-  position: absolute; left: 0; top: calc(100% + 6px); z-index: 40; width: 248px; padding: 12px;
+  position: absolute; left: 0; top: calc(100% + 6px); z-index: 40; width: 268px; padding: 12px;
   border-radius: var(--r-lg); background: var(--surface-2); border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-2);
 }

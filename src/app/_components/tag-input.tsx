@@ -14,6 +14,7 @@ export function TagInput({
   placeholder = "Add tag…",
   onCommit,
   onRawChange,
+  onEscape,
   semanticFallback = false,
   keywords = [],
   keywordHints = [],
@@ -21,6 +22,8 @@ export function TagInput({
   pathAutocomplete = false,
   pathsOnly = false,
   suggestAutocomplete = false,
+  colorAutocomplete = false,
+  suppressDropdown = false,
   hotkey = false,
   seed,
   keepOnCommit = false,
@@ -28,9 +31,11 @@ export function TagInput({
   placeholder?: string;
   onCommit: (raw: string, suggestion?: string) => void;
   onRawChange?: (raw: string) => void;
+  /** called on Escape when the autocomplete dropdown is already closed (or suppressed) */
+  onEscape?: () => void;
   /** when true and no tag matches, last row is "Semantic: '<input>'" */
   semanticFallback?: boolean;
-  /** metadata keywords (e.g. search's `untagged`) offered as suggestions */
+  /** metadata keywords (e.g. search's `tagged:no`) offered as suggestions */
   keywords?: readonly string[];
   /** value-keyword prefixes (`w>`, `added:`…) offered as fill rows once typing starts toward them */
   keywordHints?: readonly string[];
@@ -41,10 +46,14 @@ export function TagInput({
   pathsOnly?: boolean;
   /** when true, input starting with `suggest:` offers tag completions (search) */
   suggestAutocomplete?: boolean;
+  /** when true, surfaces `color:` in initial autocomplete alongside `path:` / `suggest:` */
+  colorAutocomplete?: boolean;
+  /** hides the autocomplete dropdown while an external keyword popover (e.g. color) is open */
+  suppressDropdown?: boolean;
   /** when true, pressing `/` anywhere (outside inputs/overlays) focuses this input */
   hotkey?: boolean;
   /** pre-fill the input and focus it; `key` changes re-apply the same text */
-  seed?: { text: string; key: number } | null;
+  seed?: { text: string; key: number; open?: boolean; focus?: boolean } | null;
   /** single-value picker: a commit leaves the chosen value in the input instead of clearing it */
   keepOnCommit?: boolean;
 }) {
@@ -102,12 +111,18 @@ export function TagInput({
     ? [{ name: "path:" }]
     : [];
   const typedLower = debounced.toLowerCase();
+  const colorRow = colorAutocomplete && !pathMode && !suggestMode && "color:".includes(typedLower) && typedLower !== "color:"
+    ? [{ name: "color:" }]
+    : [];
   const hintRows = !pathMode && !suggestMode && typedLower
-    ? keywordHints.filter((h) => h.startsWith(typedLower) && h !== typedLower).map((h) => ({ name: h }))
+    ? keywordHints
+        .filter((h) => !(colorAutocomplete && h === "color:") && h.startsWith(typedLower) && h !== typedLower)
+        .map((h) => ({ name: h }))
     : [];
   const rows: { name: string; count?: number; alias?: string }[] = [
     ...pathRow,
     ...suggestRow,
+    ...colorRow,
     ...pathRows,
     ...(suggestMode ? suggestRows : tagRows),
     // after tag rows so a short prefix ("a") never Enter-fills "added:" over a tag
@@ -152,12 +167,15 @@ export function TagInput({
   useEffect(() => {
     if (!seed) return;
     setRaw(seed.text);
+    setDebounced(stripModifiers(seed.text));
     onRawChange?.(seed.text);
-    setOpen(true);
-    requestAnimationFrame(() => {
-      const el = inputRef.current;
-      if (el) { el.focus(); el.setSelectionRange(seed.text.length, seed.text.length); }
-    });
+    setOpen(seed.open ?? true);
+    if (seed.focus ?? true) {
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) { el.focus(); el.setSelectionRange(seed.text.length, seed.text.length); }
+      });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seed]);
 
@@ -203,15 +221,17 @@ export function TagInput({
     else commit(applyModifiers(raw, name), name);
   };
 
+  const dropdownVisible = open && rowCount > 0 && !suppressDropdown;
+
   return (
     <div ref={boxRef} className="relative">
       <input
         className="taginput"
         role="combobox"
         aria-autocomplete="list"
-        aria-expanded={open && rowCount > 0}
+        aria-expanded={dropdownVisible}
         aria-controls={listId}
-        aria-activedescendant={open && highlight >= 0 && highlight < rowCount ? `${listId}-${highlight}` : undefined}
+        aria-activedescendant={dropdownVisible && highlight >= 0 && highlight < rowCount ? `${listId}-${highlight}` : undefined}
         placeholder={placeholder}
         autoFocus={autoFocus}
         value={raw}
@@ -250,15 +270,19 @@ export function TagInput({
           }
           else if (e.key === "Enter") {
             e.preventDefault();
-            const action = resolveEnter({ raw, debounced, open, rows, highlight, showSemantic, navigated, pending });
+            if (suppressDropdown && isFillRow(stripModifiers(raw).toLowerCase())) return;
+            const action = resolveEnter({ raw, debounced, open: dropdownVisible, rows, highlight, showSemantic, navigated, pending });
             if (action.kind === "literal") commit(action.value);
             else if (action.kind === "semantic") commitSemantic();
             else if (action.kind === "fill") fillKeyword(action.prefix);
             else if (action.kind === "pick") choose(action.name);
-          } else if (e.key === "Escape") setOpen(false);
+          } else if (e.key === "Escape") {
+            if (dropdownVisible) setOpen(false);
+            else onEscape?.();
+          }
         }}
       />
-      {open && rowCount > 0 && (
+      {dropdownVisible && (
         <div ref={listRef} id={listId} role="listbox" className="ctxmenu" style={{ position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, maxHeight: 280, overflowY: "auto" }}>
           {rows.map((r, i) => (
             <button

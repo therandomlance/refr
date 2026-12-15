@@ -38,31 +38,47 @@ export default function SearchPage() {
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [savePrompt, setSavePrompt] = useState(false);
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
+  const [pickerColors, setPickerColors] = useState<string[]>([]);
   const [customHex, setCustomHex] = useState("#e05a47");
   const [exactColor, setExactColor] = useState(false);
+  const [colorMods, setColorMods] = useState("");
   const colorPickerRef = useRef<HTMLDivElement>(null);
   const savedPalettes = api.palettes.list.useQuery(undefined, { enabled: colorPickerOpen, staleTime: 30_000 });
+  // name of the saved search loaded via "Edit search" — Update overwrites it
+  const [editingSaved, setEditingSaved] = useState<string | null>(null);
+  const [hideReviewed, setHideReviewed] = useState(false);
+  const fileMenu = useFileContextMenu(selection, setSelection);
+  // Deferred chip editing: clicking a chip keeps `tokens` untouched (so the grid
+  // does NOT re-query until the edit is committed) and replaces the chip in-place
+  // when done. Escape / outside-click cancels without re-running the search.
+  const [seed, setSeed] = useState<{ text: string; key: number; open?: boolean; focus?: boolean } | null>(null);
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const editingIndexRef = useRef<number | null>(null);
+  editingIndexRef.current = editingIndex;
+
+  const closeColorPicker = useCallback((clearInput = false) => {
+    setColorPickerOpen(false);
+    setPickerColors([]);
+    setColorMods("");
+    setEditingIndex((cur) => (cur !== null ? null : cur));
+    if (clearInput) setSeed({ text: "", key: Date.now(), open: false, focus: false });
+  }, []);
+
   useEffect(() => {
     if (!colorPickerOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (!colorPickerRef.current?.contains(e.target as Node)) setColorPickerOpen(false);
+      if (!colorPickerRef.current?.contains(e.target as Node)) closeColorPicker(true);
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setColorPickerOpen(false); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeColorPicker(true);
+    };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [colorPickerOpen]);
-  // name of the saved search loaded via "Edit search" — Update overwrites it
-  const [editingSaved, setEditingSaved] = useState<string | null>(null);
-  const [hideReviewed, setHideReviewed] = useState(false);
-  const fileMenu = useFileContextMenu(selection, setSelection);
-  // click-to-edit: the chip leaves the bar and its text goes back into the input;
-  // the next commit is inserted where the chip was.
-  const [seed, setSeed] = useState<{ text: string; key: number } | null>(null);
-  const editAt = useRef<number | null>(null);
+  }, [colorPickerOpen, closeColorPicker]);
 
   const saved = api.searches.list.useQuery();
   const utils = api.useUtils();
@@ -97,7 +113,11 @@ export default function SearchPage() {
   // back/forward) → tokens.
   useEffect(() => {
     const urlTokens = tokensFromUrl(params);
-    if (JSON.stringify(urlTokens) !== JSON.stringify(tokens)) setTokens(urlTokens);
+    if (JSON.stringify(urlTokens) !== JSON.stringify(tokens)) {
+      setEditingIndex(null);
+      setColorPickerOpen(false);
+      setTokens(urlTokens);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params]);
 
@@ -138,39 +158,110 @@ export default function SearchPage() {
 
   const addChip = useCallback(
     (raw: string, suggestion?: string) => {
-      const at = editAt.current;
-      editAt.current = null;
-      const insert = (ts: Token[], token: Token) =>
-        at === null || at > ts.length ? [...ts, token] : [...ts.slice(0, at), token, ...ts.slice(at)];
+      const idx = editingIndexRef.current;
+      const apply = (ts: Token[], token: Token) => {
+        if (idx !== null && idx >= 0 && idx < ts.length) {
+          if (isVectorToken(token) && ts.some((x, j) => j !== idx && isVectorToken(x))) return ts;
+          return ts.map((x, j) => (j === idx ? token : x));
+        }
+        if (isVectorToken(token) && ts.some(isVectorToken)) return ts;
+        return [...ts, token];
+      };
       if (raw.startsWith('"')) {
         const value = raw.replace(/^"+/, "").replace(/"$/, "").trim();
         if (!value) return;
-        setTokens((ts) =>
-          ts.some(isVectorToken) ? ts : insert(ts, { kind: "text", tag: value, negate: false, exact: false, or: false, wildcard: false }),
-        );
+        setEditingIndex(null);
+        setColorPickerOpen(false);
+        setTokens((ts) => apply(ts, { kind: "text", tag: value, negate: false, exact: false, or: false, wildcard: false }));
+        return;
+      }
+      if (/^[-~=]*color:$/i.test(raw.trim())) {
+        const mods = /^[-~=]*/.exec(raw.trim())?.[0] ?? "";
+        setExactColor(mods.includes("="));
+        setColorMods(`${mods.includes("-") ? "-" : ""}${mods.includes("~") ? "~" : ""}`);
+        setColorPickerOpen(true);
         return;
       }
       const token = commitToken(raw, suggestion);
       if (!token) return;
-      if (isVectorToken(token)) {
-        setTokens((ts) => (ts.some(isVectorToken) ? ts : insert(ts, token)));
-        return;
-      }
-      setTokens((ts) => insert(ts, token));
+      setEditingIndex(null);
+      setColorPickerOpen(false);
+      setTokens((ts) => apply(ts, token));
     },
     [],
   );
 
+  const commitColorChip = useCallback(
+    (colors: string[]) => {
+      if (colors.length === 0) return;
+      const prefix = `${colorMods}${exactColor ? "=" : ""}`;
+      addChip(`${prefix}color:${colors.join(",")}`);
+      setPickerColors([]);
+      setColorMods("");
+      setColorPickerOpen(false);
+      setSeed({ text: "", key: Date.now(), open: false, focus: false });
+    },
+    [addChip, colorMods, exactColor],
+  );
+
+  const handleSearchRawChange = useCallback((raw: string) => {
+    const trimmed = raw.trim();
+    const colorPrefix = /^([-~=]*)color:$/i.exec(trimmed);
+    if (colorPrefix) {
+      const mods = colorPrefix[1] ?? "";
+      setExactColor(mods.includes("="));
+      setColorMods(`${mods.includes("-") ? "-" : ""}${mods.includes("~") ? "~" : ""}`);
+      setPickerColors([]);
+      setColorPickerOpen(true);
+      return;
+    }
+    if (colorPickerOpen && trimmed.length > 0) {
+      setColorPickerOpen(false);
+    }
+  }, [colorPickerOpen]);
+
+  const cancelChipEdit = useCallback(() => {
+    setEditingIndex(null);
+    setColorPickerOpen(false);
+    setPickerColors([]);
+    setColorMods("");
+    setSeed({ text: "", key: Date.now(), open: false, focus: false });
+  }, []);
+
   const removeChip = (i: number) => {
-    if (editAt.current !== null && editAt.current > i) editAt.current--;
+    if (editingIndex === i) {
+      setEditingIndex(null);
+      setColorPickerOpen(false);
+      setPickerColors([]);
+      setSeed({ text: "", key: Date.now(), open: false, focus: false });
+    } else if (editingIndex !== null && editingIndex > i) {
+      setEditingIndex(editingIndex - 1);
+    }
     setTokens((ts) => ts.filter((_, j) => j !== i));
   };
   const editChip = (i: number) => {
     const t = tokens[i];
     if (!t || t.kind === "similar" || t.kind === "cluster") return;
+    // Clicking the chip already being edited cancels editing without re-querying.
+    if (editingIndex === i) {
+      cancelChipEdit();
+      return;
+    }
+    const swatches = t.kind === "tag" ? parseColorKeyword(t.tag) : null;
+    if (swatches) {
+      setEditingIndex(i);
+      setPickerColors(swatches);
+      setCustomHex(swatches[0] ?? "#e05a47");
+      setExactColor(t.exact);
+      setColorMods(`${t.negate ? "-" : ""}${t.or ? "~" : ""}`);
+      setColorPickerOpen(true);
+      setSeed({ text: "", key: Date.now(), open: false, focus: false });
+      return;
+    }
+    setColorPickerOpen(false);
+    setPickerColors([]);
+    setEditingIndex(i);
     const text = t.kind === "text" ? `"${t.tag}` : serializeQuery([t]);
-    setTokens((ts) => ts.filter((_, j) => j !== i));
-    editAt.current = i;
     setSeed({ text, key: Date.now() });
   };
 
@@ -201,14 +292,16 @@ export default function SearchPage() {
         <SavedSearches
           nodes={saved.data ?? []}
           onOpen={(s) => {
-            editAt.current = null;
+            setEditingIndex(null);
+            setColorPickerOpen(false);
             setEditingSaved(null);
             if (s.sort) skipAutoSortRef.current = true;
             setTokens(s.tokens);
             if (s.sort) setSort(s.sort);
           }}
           onEdit={(s) => {
-            editAt.current = null;
+            setEditingIndex(null);
+            setColorPickerOpen(false);
             setEditingSaved(s.name);
             if (s.sort) skipAutoSortRef.current = true;
             setTokens(s.tokens);
@@ -244,9 +337,9 @@ export default function SearchPage() {
                 : "";
             const colorSwatches = t.kind === "tag" ? parseColorKeyword(t.tag) : null;
             return (
-              <span key={i} className="chip">
+              <span key={i} className={`chip ${editingIndex === i ? "editing" : ""}`}>
                 {t.kind !== "similar" && t.kind !== "cluster" && (
-                  <button type="button" className="chip-edit" aria-label={`Edit ${t.tag} filter`} title="Click to edit" onClick={() => editChip(i)} />
+                  <button type="button" className="chip-edit" aria-label={`Edit ${t.tag} filter`} title={editingIndex === i ? "Editing (click or press Esc to cancel)" : "Click to edit"} onClick={() => editChip(i)} />
                 )}
                 {t.kind === "similar" ? (
                   <>
@@ -302,27 +395,61 @@ export default function SearchPage() {
               </span>
             );
           })}
-          <div className="relative" ref={colorPickerRef}>
-            <button
-              type="button"
-              className={`btn ${colorPickerOpen ? "primary" : ""}`}
-              style={{ padding: "5px 8px" }}
-              title="Search by color or saved palette"
-              aria-label="Search by color"
-              aria-expanded={colorPickerOpen}
-              onClick={() => setColorPickerOpen((v) => !v)}
-            >
-              <Icon name="palette" size={16} />
-            </button>
+          <div className="relative min-w-0 basis-48 flex-1" ref={colorPickerRef}>
+            <TagInput
+              placeholder={tokens.length === 0 ? "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:, path:, w>2000, added:7d)" : editingIndex !== null ? "Edit filter… (Enter to apply, Esc to cancel)" : ""}
+              onCommit={addChip}
+              onRawChange={handleSearchRawChange}
+              onEscape={editingIndex !== null ? cancelChipEdit : undefined}
+              keywords={KEYWORD_NAMES}
+              keywordHints={KEYWORD_HINTS}
+              semanticFallback={mlStatus.data?.state === "ready" && (!hasVectorChip || (editingIndex !== null && tokens[editingIndex] !== undefined && isVectorToken(tokens[editingIndex])))}
+              pathAutocomplete
+              suggestAutocomplete
+              colorAutocomplete
+              suppressDropdown={colorPickerOpen}
+              hotkey
+              seed={seed}
+            />
             {colorPickerOpen && (
-              <div className="color-picker-popover">
+              <div className="color-picker-popover" role="dialog" aria-label="Configure color filter">
                 <div className="mb-2 flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-fg">Color filter</span>
-                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-fg-muted" title="Tighter perceptual match (=color:)">
-                    <input type="checkbox" checked={exactColor} onChange={(e) => setExactColor(e.target.checked)} />
-                    Exact
-                  </label>
+                  <span className="text-xs font-semibold text-fg">
+                    {editingIndex !== null ? "Edit color filter" : "Color filter"}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-fg-muted" title="Tighter perceptual match (=color:)">
+                      <input type="checkbox" checked={exactColor} onChange={(e) => setExactColor(e.target.checked)} />
+                      Exact
+                    </label>
+                    <button
+                      type="button"
+                      className="text-fg-subtle transition hover:text-fg"
+                      aria-label="Close color filter"
+                      onClick={() => closeColorPicker(true)}
+                    >
+                      <Icon name="close" size={14} />
+                    </button>
+                  </div>
                 </div>
+                {pickerColors.length > 0 && (
+                  <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+                    {pickerColors.map((hex) => (
+                      <span key={hex} className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-surface-1 py-0.5 pl-1.5 pr-1 text-[11px] font-mono">
+                        <span className="color-chip-swatch" style={{ background: hex }} aria-hidden="true" />
+                        {hex}
+                        <button
+                          type="button"
+                          className="ml-0.5 text-fg-subtle hover:text-fg"
+                          aria-label={`Remove ${hex}`}
+                          onClick={() => setPickerColors((prev) => prev.filter((c) => c !== hex))}
+                        >
+                          <Icon name="close" size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <div className="mb-2.5 grid grid-cols-8 gap-1.5">
                   {QUICK_SEARCH_COLORS.map((hex) => (
                     <button
@@ -330,11 +457,14 @@ export default function SearchPage() {
                       type="button"
                       className="h-5 w-5 rounded border border-line-strong transition hover:scale-110"
                       style={{ background: hex }}
-                      title={`Filter by ${hex}`}
-                      aria-label={`Filter by ${hex}`}
+                      title={editingIndex !== null || pickerColors.length > 0 ? `Add ${hex}` : `Filter by ${hex}`}
+                      aria-label={editingIndex !== null || pickerColors.length > 0 ? `Add ${hex}` : `Filter by ${hex}`}
                       onClick={() => {
-                        addChip(`${exactColor ? "=" : ""}color:${hex}`);
-                        setColorPickerOpen(false);
+                        if (editingIndex !== null || pickerColors.length > 0) {
+                          setPickerColors((prev) => (prev.includes(hex) || prev.length >= 10 ? prev : [...prev, hex]));
+                        } else {
+                          commitColorChip([hex]);
+                        }
                       }}
                     />
                   ))}
@@ -348,18 +478,48 @@ export default function SearchPage() {
                     onChange={(e) => setCustomHex(e.target.value.toLowerCase())}
                   />
                   <span className="font-mono text-xs text-fg-muted">{customHex}</span>
-                  <button
-                    type="button"
-                    className="btn primary ml-auto"
-                    style={{ padding: "4px 10px", fontSize: 12 }}
-                    onClick={() => {
-                      addChip(`${exactColor ? "=" : ""}color:${customHex}`);
-                      setColorPickerOpen(false);
-                    }}
-                  >
-                    Add
-                  </button>
+                  {editingIndex !== null || pickerColors.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn ml-auto"
+                      style={{ padding: "4px 8px", fontSize: 12 }}
+                      disabled={pickerColors.includes(customHex) || pickerColors.length >= 10}
+                      onClick={() => setPickerColors((prev) => (prev.includes(customHex) || prev.length >= 10 ? prev : [...prev, customHex]))}
+                    >
+                      + Color
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn primary ml-auto"
+                      style={{ padding: "4px 10px", fontSize: 12 }}
+                      onClick={() => commitColorChip([customHex])}
+                    >
+                      Add
+                    </button>
+                  )}
                 </div>
+                {(editingIndex !== null || pickerColors.length > 0) && (
+                  <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-line-subtle pt-2.5">
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "4px 10px", fontSize: 12 }}
+                      onClick={() => closeColorPicker(true)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      style={{ padding: "4px 10px", fontSize: 12 }}
+                      disabled={pickerColors.length === 0}
+                      onClick={() => commitColorChip(pickerColors)}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                )}
                 {(savedPalettes.data?.items.length ?? 0) > 0 && (
                   <div className="mt-3 border-t border-line-subtle pt-2.5">
                     <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">Saved palettes</div>
@@ -369,10 +529,7 @@ export default function SearchPage() {
                           key={`${p.folder}/${p.name}`}
                           type="button"
                           className="flex items-center gap-2 rounded px-1.5 py-1 text-left text-xs transition hover:bg-surface-3"
-                          onClick={() => {
-                            addChip(`${exactColor ? "=" : ""}color:${p.colors.join(",")}`);
-                            setColorPickerOpen(false);
-                          }}
+                          onClick={() => commitColorChip(p.colors)}
                         >
                           <span className="color-chip-stripes" style={{ width: 44, height: 14 }}>
                             {p.colors.map((c, ci) => <span key={ci} style={{ background: c }} />)}
@@ -385,19 +542,6 @@ export default function SearchPage() {
                 )}
               </div>
             )}
-          </div>
-          <div className="min-w-0 basis-48 flex-1">
-            <TagInput
-              placeholder={tokens.length === 0 ? "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:#hex, path:<folder|alias>, w>2000, added:7d)" : ""}
-              onCommit={addChip}
-              keywords={KEYWORD_NAMES}
-              keywordHints={KEYWORD_HINTS}
-              semanticFallback={mlStatus.data?.state === "ready" && !hasVectorChip}
-              pathAutocomplete
-              suggestAutocomplete
-              hotkey
-              seed={seed}
-            />
           </div>
         </div>
           }
