@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import * as config from "refr/server/services/config";
-import { colorRankFromTokens, isVectorToken, tokenSchema, tokensToWhere, resolvePathAliases, resolveTagAliases, withVisible, type Token } from "refr/server/services/search";
+import { colorRankFromTokens, isPositiveAndColorToken, isVectorToken, tokenSchema, tokensToWhere, resolvePathAliases, resolveTagAliases, withVisible, type Token } from "refr/server/services/search";
 import { getRules } from "refr/server/services/tagRules";
 import { executeList, mainTimelineWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
 import { searchTags } from "refr/server/services/tags";
@@ -63,11 +63,17 @@ export const searchRouter = createTRPCRouter({
           ? Number(clusterChip.tag)
           : undefined;
       const colorRank = clusterId ? undefined : colorRankFromTokens(tokens);
+      const model = currentModelId();
       const where = tokens.length === 0
         ? withVisible(mainTimelineWhere())
-        : tokensToWhere(tokens, { model: currentModelId() });
+        : tokensToWhere(tokens, { model });
       if (input.month) return timelineMonth(where, input.month);
-      return executeList({ where, sort: input.sort, cursor, limit: input.limit, clusterId, colorRank });
+      let nonColorWhere: ReturnType<typeof tokensToWhere> | null | undefined;
+      if (colorRank && input.sort === "similarity") {
+        const rest = tokens.filter((t) => !isPositiveAndColorToken(t));
+        nonColorWhere = rest.length === 0 ? null : tokensToWhere(rest, { model });
+      }
+      return executeList({ where, nonColorWhere, sort: input.sort, cursor, limit: input.limit, clusterId, colorRank });
     }),
 
   /** Month buckets for the timeline scrubber, scoped to the same tokens as `query`. */

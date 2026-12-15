@@ -182,5 +182,22 @@ describe("color keyword parsing & SQL color search", () => {
     // Multi-color palette search (2 colors requires matching both) -> clr-red-blue only
     const paletteMatches = await run([makeToken({ tag: "color:#e03131,#1c7ed6" })]);
     expect(paletteMatches).toEqual(["clr-red-blue"]);
+
+    // Pure in-memory top-K path (nonColorWhere: null) respects hidden duplicates, pagination, and fresh storeColors
+    await db.fileMeta.upsert({
+      where: { fileId: "clr-red-blue" },
+      create: { fileId: "clr-red-blue", duplicateOf: "clr-red" },
+      update: { duplicateOf: "clr-red" },
+    });
+    const pureColorRank = colorRankFromTokens([makeToken({ tag: "color:#e03131" })]);
+    const page1 = await executeList({ sort: "similarity", colorRank: pureColorRank, nonColorWhere: null, limit: 1 });
+    expect(page1.items.map((f) => f.id)).toContain("clr-red");
+    const pureAll = await executeList({ sort: "similarity", colorRank: pureColorRank, nonColorWhere: null, limit: 50 });
+    expect(pureAll.items.map((f) => f.id).filter((id) => ids.includes(id))).not.toContain("clr-red-blue");
+    await db.fileMeta.update({ where: { fileId: "clr-red-blue" }, data: { duplicateOf: null } });
+
+    // Date-sorted multi-color palette uses the single-pass SQL path cleanly
+    const datePalette = await run([makeToken({ tag: "color:#e03131,#1c7ed6" })], "date");
+    expect(datePalette).toEqual(["clr-red-blue"]);
   });
 });

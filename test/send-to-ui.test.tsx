@@ -29,8 +29,8 @@ vi.mock("refr/trpc/react", () => ({ api: {
   settings: { get: { useQuery: () => ({ data: { sendToPaths: [
     { path: "/references/drawing", alias: "Drawing references" }, { path: "/references/painting" },
   ] } }) } },
-  ml: { status: { useQuery: () => ({}) } },
-  clusters: { summary: { useQuery: () => ({}) } },
+  ml: { status: { useQuery: () => ({}) }, ready: { useQuery: () => ({}) } },
+  clusters: { summary: { useQuery: () => ({}) }, hasGroups: { useQuery: () => ({}) } },
   files: {
     sendTo: { useMutation: (options: typeof state.options) => { state.options = options; return { mutate: state.mutate }; } },
     setFavorite: { useMutation: () => ({ mutate: vi.fn() }) },

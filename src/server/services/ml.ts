@@ -96,14 +96,21 @@ function log(line: string) {
 
 export async function status(): Promise<MlStatus> {
   const cfg = config.get().ml;
-  const total = await db.file.count();
-  const embedded = await db.fileEmbedding.count({ where: { model: currentModelId() } });
-  const embeddingRunning = cfg.enabled && embedJob.running;
   if (!cfg.enabled) {
-    return { enabled: false, state: "disabled", embedded, total, embeddingRunning, log: runtime.bootLog.slice(-50) };
+    const [total, embedded] = await Promise.all([
+      db.file.count(),
+      db.fileEmbedding.count({ where: { model: currentModelId() } }),
+    ]);
+    return { enabled: false, state: "disabled", embedded, total, embeddingRunning: false, log: runtime.bootLog.slice(-50) };
   }
-  // Live health also covers a functional sidecar reused after a dev restart.
-  const h = await health();
+  // Run counts, health check, and tag stats concurrently instead of sequentially.
+  const [total, embedded, h, tags] = await Promise.all([
+    db.file.count(),
+    db.fileEmbedding.count({ where: { model: currentModelId() } }),
+    health(),
+    tagStats(),
+  ]);
+  const embeddingRunning = cfg.enabled && embedJob.running;
   checkModel(h);
   const live: MlStatus["state"] = h
     ? h.status === "ready" && h.model === currentModelId()
@@ -122,8 +129,17 @@ export async function status(): Promise<MlStatus> {
     embeddingRunning,
     log: runtime.bootLog.slice(-50),
     error: live === "error" ? runtime.lastError : undefined,
-    tags: await tagStats(),
+    tags,
   };
+}
+
+/** Lightweight readiness check (0 DB queries, 3s positive health cache) for pages/menus
+ *  that only need to know whether ML is enabled and ready. */
+export async function readyState(): Promise<{ enabled: boolean; state: MlStatus["state"] }> {
+  const cfg = config.get().ml;
+  if (!cfg.enabled) return { enabled: false, state: "disabled" };
+  if (await isReady()) return { enabled: true, state: "ready" };
+  return { enabled: true, state: runtime.state === "disabled" ? "starting" : runtime.state };
 }
 
 async function tagStats(): Promise<MlStatus["tags"]> {

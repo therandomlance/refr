@@ -229,6 +229,14 @@ function safeParseJson<T>(raw: string, fallback: T): T {
   }
 }
 
+/** Lightweight 1-row check for context menus & viewer — avoids scanning FileEmbedding. */
+export async function hasGroups(): Promise<boolean> {
+  const row = await db.meta.findUnique({ where: { key: META_KEY } });
+  if (!row) return false;
+  const parsed = visualClusterMetaSchema.safeParse(safeParseJson(row.value, null));
+  return Boolean(parsed.success && parsed.data.groupCount > 0);
+}
+
 export async function summary(): Promise<VisualGroupSummary> {
   const currentModel = currentModelId();
   const configuredStrictness = config.get().ml.clusterStrictness;

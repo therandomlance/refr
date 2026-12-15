@@ -254,9 +254,11 @@ const KEYWORD_SQL: Record<(typeof KEYWORD_NAMES)[number], () => Sql> = {
   "is:duplicate": () => ({ text: `EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.duplicateOf IS NOT NULL)`, params: [] }),
 };
 
-/** Excludes near-duplicates hidden by the duplicate finder (§ duplicates.ts). */
+/** Excludes near-duplicates hidden by the duplicate finder (§ duplicates.ts).
+ *  Uses NOT IN over the covering FileMeta(duplicateOf, fileId) index so SQLite
+ *  materializes the (tiny) hidden set once instead of probing FileMeta per File row. */
 export const VISIBLE_SQL: Sql = {
-  text: `NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.duplicateOf IS NOT NULL)`,
+  text: `f.id NOT IN (SELECT m.fileId FROM FileMeta m WHERE m.duplicateOf IS NOT NULL)`,
   params: [],
 };
 
@@ -299,26 +301,34 @@ function colorTokenClause(colors: string[], exact: boolean): Sql {
       params: cond.params,
     };
   }
+  // Single-pass scan over covering index FileColor(fileId, l, a, b, weight) in PK order:
+  // avoids N-way UNION ALL + N temp B-tree GROUP BY sorts.
   const r = exact ? COLOR_RADIUS_EXACT : COLOR_RADIUS_PALETTE;
-  const branches: string[] = [];
+  const hitTerms: string[] = [];
   const params: unknown[] = [];
-  for (let i = 0; i < colors.length; i++) {
-    const cond = oklabBoxCond(colors[i]!, r);
-    branches.push(`SELECT fc.fileId, ${i} AS idx FROM FileColor fc WHERE ${cond.text} GROUP BY fc.fileId`);
+  for (const hex of colors) {
+    const cond = oklabBoxCond(hex, r);
+    hitTerms.push(`MAX(CASE WHEN ${cond.text} THEN 1 ELSE 0 END)`);
     params.push(...cond.params);
   }
   params.push(minPaletteMatches(colors.length));
   return {
-    text: `f.id IN (SELECT c.fileId FROM (${branches.join(" UNION ALL ")}) c GROUP BY c.fileId HAVING COUNT(*) >= ?)`,
+    text: `f.id IN (SELECT fc.fileId FROM FileColor fc GROUP BY fc.fileId HAVING (${hitTerms.join(" + ")}) >= ?)`,
     params,
   };
 }
 
-export type ColorRank = { colors: string[]; radius: number };
+export type ColorGroup = { colors: string[]; radius: number; minMatches: number };
+export type ColorRank = { colors: string[]; radius: number; groups?: ColorGroup[] };
 
 /** True when a token is a positive (non-negated) `color:` filter. */
 export function isPositiveColorToken(t: Token): boolean {
   return t.kind === "tag" && !t.negate && parseColorKeyword(t.tag) !== null;
+}
+
+/** True when a token is a positive, non-OR (AND-conjunctive) `color:` filter. */
+export function isPositiveAndColorToken(t: Token): boolean {
+  return isPositiveColorToken(t) && !t.or;
 }
 
 /** Collect all positive `color:` chips into one color-ranking spec for `sort === "similarity"`. */
@@ -327,10 +337,16 @@ export function colorRankFromTokens(tokens: Token[]): ColorRank | undefined {
   if (colorTokens.length === 0) return undefined;
   const colors: string[] = [];
   const seen = new Set<string>();
+  const groups: ColorGroup[] = [];
   let allExact = true;
   for (const t of colorTokens) {
     if (!t.exact) allExact = false;
-    for (const c of parseColorKeyword(t.tag) ?? []) {
+    const parsed = parseColorKeyword(t.tag) ?? [];
+    if (!t.or && parsed.length > 0) {
+      const r = t.exact ? COLOR_RADIUS_EXACT : parsed.length > 1 ? COLOR_RADIUS_PALETTE : COLOR_RADIUS_NORMAL;
+      groups.push({ colors: parsed, radius: r, minMatches: minPaletteMatches(parsed.length) });
+    }
+    for (const c of parsed) {
       if (!seen.has(c) && colors.length < 10) {
         seen.add(c);
         colors.push(c);
@@ -339,23 +355,32 @@ export function colorRankFromTokens(tokens: Token[]): ColorRank | undefined {
   }
   if (colors.length === 0) return undefined;
   const radius = allExact ? COLOR_RADIUS_EXACT : colors.length > 1 ? COLOR_RADIUS_PALETTE : COLOR_RADIUS_NORMAL;
-  return { colors, radius };
+  return { colors, radius, ...(groups.length > 0 ? { groups } : {}) };
 }
 
 function buildColorRankJoin(rank: ColorRank): Sql {
-  const branches: string[] = [];
+  const aggs: string[] = [];
+  const cntTerms: string[] = [];
+  const distTerms: string[] = [];
+  const wTerms: string[] = [];
   const params: unknown[] = [];
   for (let i = 0; i < rank.colors.length; i++) {
     const hex = rank.colors[i]!;
     const lab = hexToOklab(hex)!;
     const cond = oklabBoxCond(hex, rank.radius);
-    branches.push(
-      `SELECT fc.fileId, ${i} AS idx, MIN((fc.l - ?) * (fc.l - ?) + (fc.a - ?) * (fc.a - ?) + (fc.b - ?) * (fc.b - ?)) AS dist, MAX(fc.weight) AS w FROM FileColor fc WHERE ${cond.text} GROUP BY fc.fileId`,
-    );
-    params.push(lab.l, lab.l, lab.a, lab.a, lab.b, lab.b, ...cond.params);
+    const distExpr = `((fc.l - ?) * (fc.l - ?) + (fc.a - ?) * (fc.a - ?) + (fc.b - ?) * (fc.b - ?))`;
+    aggs.push(`MIN(CASE WHEN ${cond.text} THEN ${distExpr} END) AS d${i}`);
+    params.push(...cond.params, lab.l, lab.l, lab.a, lab.a, lab.b, lab.b);
+    aggs.push(`MAX(CASE WHEN ${cond.text} THEN fc.weight END) AS w${i}`);
+    params.push(...cond.params);
+    cntTerms.push(`(d${i} IS NOT NULL)`);
+    distTerms.push(`COALESCE(d${i}, 0.0)`);
+    wTerms.push(`COALESCE(w${i}, 0.0)`);
   }
+  const cnt = `(${cntTerms.join(" + ")})`;
+  const score = `(${cnt} * -1.0 + (${distTerms.join(" + ")}) / ${cnt} - (${wTerms.join(" + ")}) / ${cnt} * 0.02)`;
   return {
-    text: `JOIN (SELECT c.fileId, (COUNT(*) * -1.0 + AVG(c.dist) - AVG(c.w) * 0.02) AS score FROM (${branches.join(" UNION ALL ")}) c GROUP BY c.fileId) cr ON cr.fileId = f.id`,
+    text: `JOIN (SELECT agg.fileId, ${score} AS score FROM (SELECT fc.fileId, ${aggs.join(", ")} FROM FileColor fc GROUP BY fc.fileId) agg WHERE ${cnt} > 0) cr ON cr.fileId = f.id`,
     params,
   };
 }

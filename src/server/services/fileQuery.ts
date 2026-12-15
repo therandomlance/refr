@@ -4,6 +4,7 @@ import { db } from "refr/server/db";
 import type { TimelineBucket } from "refr/lib/timeline";
 import * as config from "./config";
 import { currentModelId } from "./ml";
+import { rankColorsInMemory } from "./colors";
 import { getRules } from "./tagRules";
 import { resolveAlias } from "refr/lib/tag-rules";
 import {
@@ -35,13 +36,15 @@ export function libraryRootsWhere(roots?: string[]): Sql | undefined {
   return { text: `(${parts.map((p) => p.text).join(" OR ")})`, params: parts.flatMap((p) => p.params) };
 }
 
-/** Files carrying none of `tags` (or any tag beneath them). */
+/** Files carrying none of `tags` (or any tag beneath them).
+ *  Materializes excluded fileIds once via Tag_name_idx + FileTag_tagId_fileId_idx
+ *  instead of running a correlated join per File row. */
 export function withoutTagsWhere(tags: string[]): Sql | undefined {
   if (tags.length === 0) return undefined;
   return {
-    text: `NOT EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ft.fileId = f.id AND (${tags
+    text: `f.id NOT IN (SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ${tags
       .map(() => "t.name = ? OR t.name LIKE ? ESCAPE '\\'")
-      .join(" OR ")}))`,
+      .join(" OR ")})`,
     params: tags.flatMap((t) => [t, escapeLike(t) + "/%"]),
   };
 }
@@ -112,9 +115,94 @@ async function attachTags(items: FileSummary[]): Promise<FileSummary[]> {
   return items.map((f) => ({ ...f, tags: byFile.get(f.id) ?? [] }));
 }
 
+/** Fast path for color-similarity sort: scores all indexed swatches in RAM
+ *  (Float32Array) and only hits SQLite for hidden duplicates / optional extra filters
+ *  plus the final page's FileSummary rows. */
+async function executeColorRankedList(input: {
+  where?: Sql;
+  /** `null` = caller verified no non-color filters exist beyond VISIBLE_SQL;
+   *  `Sql` = extra non-color SQL filter; `undefined` = fall back to filtering by `input.where`. */
+  nonColorWhere?: Sql | null;
+  cursor?: string | null;
+  limit: number;
+  colorRank: ColorRank;
+}): Promise<ListResult> {
+  const rawOffset = input.cursor ? Number(input.cursor) : 0;
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+  const need = offset + input.limit + 1;
+
+  // Case 1: Pure positive color/palette search (no extra tag/path/negation filters).
+  if (input.nonColorWhere === null) {
+    const hiddenRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
+      `SELECT m.fileId FROM FileMeta m WHERE m.duplicateOf IS NOT NULL`,
+    );
+    const excludeIds = hiddenRows.length > 0 ? new Set(hiddenRows.map((r) => r.fileId)) : undefined;
+    const ranked = await rankColorsInMemory({
+      rankColors: input.colorRank.colors,
+      rankRadius: input.colorRank.radius,
+      groups: input.colorRank.groups,
+      excludeIds,
+      topK: need,
+    });
+    const slice = ranked.slice(offset, offset + input.limit + 1);
+    const hasMore = slice.length > input.limit;
+    const pageIds = slice.slice(0, input.limit);
+    const items = await listByOrderedIds(pageIds);
+    return {
+      items,
+      nextCursor: hasMore ? String(offset + items.length) : null,
+      prevCursor: null,
+    };
+  }
+
+  // Case 2: Combined with tags, paths, negations, ORs, or direct caller passing `where`.
+  const filterWhere = input.nonColorWhere ?? input.where;
+  const candidates = await rankColorsInMemory({
+    rankColors: input.colorRank.colors,
+    rankRadius: input.colorRank.radius,
+    groups: input.colorRank.groups,
+  });
+  if (candidates.length === 0) {
+    return { items: [], nextCursor: null, prevCursor: null };
+  }
+
+  const passed: string[] = [];
+  if (!filterWhere) {
+    passed.push(...candidates.slice(0, need));
+  } else {
+    const BATCH = 1000;
+    for (let i = 0; i < candidates.length && passed.length < need; i += BATCH) {
+      const chunk = candidates.slice(i, i + BATCH);
+      const rows = await db.$queryRawUnsafe<{ id: string }[]>(
+        `SELECT f.id FROM File f JOIN json_each(?) j ON j.value = f.id WHERE ${filterWhere.text}`,
+        JSON.stringify(chunk),
+        ...filterWhere.params,
+      );
+      if (rows.length === 0) continue;
+      const allowed = new Set(rows.map((r) => r.id));
+      for (const id of chunk) {
+        if (!allowed.has(id)) continue;
+        passed.push(id);
+        if (passed.length >= need) break;
+      }
+    }
+  }
+
+  const slice = passed.slice(offset, offset + input.limit + 1);
+  const hasMore = slice.length > input.limit;
+  const pageIds = slice.slice(0, input.limit);
+  const items = await listByOrderedIds(pageIds);
+  return {
+    items,
+    nextCursor: hasMore ? String(offset + items.length) : null,
+    prevCursor: null,
+  };
+}
+
 /** Execute the shared list query (§9.4) against the DB. */
 export async function executeList(input: {
   where?: Sql;
+  nonColorWhere?: Sql | null;
   sort: Sort;
   cursor?: string | null;
   limit?: number;
@@ -122,6 +210,15 @@ export async function executeList(input: {
   colorRank?: ColorRank;
 }): Promise<ListResult> {
   const limit = input.limit ?? PAGE_SIZE;
+  if (input.sort === "similarity" && input.colorRank && input.colorRank.colors.length > 0) {
+    return executeColorRankedList({
+      where: input.where,
+      nonColorWhere: input.nonColorWhere,
+      cursor: input.cursor,
+      limit,
+      colorRank: input.colorRank,
+    });
+  }
   const cursor = input.cursor ?? null;
   const backward = cursor?.startsWith("^") ?? false;
   const seek = cursor?.startsWith("!") ?? false;
@@ -306,17 +403,30 @@ export function idsWhere(ids: string[]): Sql {
   };
 }
 
-/** Explicit ordered ids (queue/similar): preserve order, chunk the IN clause. */
+/** Explicit ordered ids (queue/similar/color): preserve order, one SQL query per 500 IDs + tags. */
 export async function listByOrderedIds(ids: string[]): Promise<FileSummary[]> {
   if (ids.length === 0) return [];
   const CHUNK = 500;
   const byId = new Map<string, FileSummary>();
   for (let i = 0; i < ids.length; i += CHUNK) {
-    const rows = await db.file.findMany({
-      where: { id: { in: ids.slice(i, i + CHUNK) } },
-      select: { id: true, mediaType: true, width: true, height: true, duration: true, mtime: true, meta: { select: { favorite: true } } },
-    });
-    for (const { meta, ...r } of rows) byId.set(r.id, { ...r, mtime: r.mtime.getTime(), favorite: meta?.favorite ?? false });
+    const slice = ids.slice(i, i + CHUNK);
+    const rows = await db.$queryRawUnsafe<
+      (Omit<FileSummary, "mtime" | "favorite"> & { mtime: number | bigint | Date; favorite: number | bigint })[]
+    >(
+      `SELECT ${SUMMARY_COLS} FROM File f WHERE f.id IN (${slice.map(() => "?").join(",")})`,
+      ...slice,
+    );
+    for (const r of rows) {
+      byId.set(r.id, {
+        id: r.id,
+        mediaType: r.mediaType,
+        width: r.width,
+        height: r.height,
+        duration: r.duration,
+        mtime: r.mtime instanceof Date ? r.mtime.getTime() : Number(r.mtime),
+        favorite: Boolean(r.favorite),
+      });
+    }
   }
   return attachTags(ids.map((id) => byId.get(id)).filter((r): r is FileSummary => r !== undefined));
 }

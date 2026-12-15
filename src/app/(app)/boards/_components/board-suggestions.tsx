@@ -29,7 +29,7 @@ export function BoardSuggestions({
   onHide: (fileId: string) => void;
   onOpen: (fileIds: string[], fileId: string) => void;
 }) {
-  const ml = api.ml.status.useQuery();
+  const ml = api.ml.ready.useQuery();
   const ready = ml.data?.state === "ready";
   const [open, setOpen] = usePersistentBoolean("refr:boards:suggestions-open", () => true);
   const [width, setWidth] = usePersistentNumber("refr:boards:suggestions-width", 220, MIN_W, MAX_W);

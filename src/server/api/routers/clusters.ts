@@ -27,6 +27,8 @@ export const clustersRouter = createTRPCRouter({
 
   summary: protectedProcedure.query(() => clusters.summary()),
 
+  hasGroups: protectedProcedure.query(() => clusters.hasGroups()),
+
   tree: protectedProcedure.query(() => clusters.tree()),
 
   forFile: protectedProcedure

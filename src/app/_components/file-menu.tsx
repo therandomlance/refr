@@ -47,12 +47,12 @@ export function useFileContextMenu(
     },
   });
   const settings = api.settings.get.useQuery();
-  const mlStatus = api.ml.status.useQuery(undefined, {
+  const mlStatus = api.ml.ready.useQuery(undefined, {
     // keep polling until the sidecar is up — the menu's "Find similar" entry
     // depends on state === "ready", and that can happen long after page load
     refetchInterval: (q) => (q.state.data?.enabled && q.state.data.state !== "ready" ? 3000 : false),
   });
-  const visualSummary = api.clusters.summary.useQuery(undefined, {
+  const hasVisualGroups = api.clusters.hasGroups.useQuery(undefined, {
     staleTime: 60_000,
   });
 
@@ -232,7 +232,7 @@ export function useFileContextMenu(
           ),
       });
     }
-    if (visualSummary.data?.built && visualSummary.data.groupCount > 0) {
+    if (hasVisualGroups.data) {
       items.push({
         label: "Show visual group",
         onClick: () => {

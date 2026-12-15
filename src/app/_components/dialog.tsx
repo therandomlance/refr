@@ -145,7 +145,7 @@ export function TagPromptDialog({
   /** file ids of the selection — shows clickable tag suggestions (viewer-style) */
   suggestFor?: string[];
 }) {
-  const mlStatus = api.ml.status.useQuery();
+  const mlStatus = api.ml.ready.useQuery();
   const suggestedQ = api.ml.suggestTagsForFiles.useQuery(
     { fileIds: suggestFor ?? [] },
     { enabled: !!suggestFor?.length && mlStatus.data?.state === "ready" },

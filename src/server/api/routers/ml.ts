@@ -5,6 +5,8 @@ import * as ml from "refr/server/services/ml";
 export const mlRouter = createTRPCRouter({
   status: protectedProcedure.query(() => ml.status()),
 
+  ready: protectedProcedure.query(() => ml.readyState()),
+
   setEnabled: protectedProcedure
     .input(z.object({ enabled: z.boolean() }))
     .mutation(({ input }) => ml.setEnabled(input.enabled)),

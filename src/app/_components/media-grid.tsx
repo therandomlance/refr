@@ -184,6 +184,13 @@ export function MediaGrid({
     kids: includeKids,
     sort,
   });
+  // Cold-start priority: let the fast 200-item first page (`filesQ` / `searchQ`)
+  // hit SQLite BEFORE `timelineBuckets` (which scans all files) so images appear
+  // immediately instead of blocking behind the scrubber scan on SQLite's single connection.
+  // Warm cache hits still read cached `buckets` immediately (TanStack Query returns
+  // cached data even while `enabled` is false).
+  const [timelineUnlockedKey, setTimelineUnlockedKey] = useState("");
+  const timelineUnlocked = timelineUnlockedKey === filterKey;
   // month buckets for the whole filtered library (timeline scrubber)
   const timelineQ = api.files.timeline.useQuery(
     {
@@ -193,11 +200,11 @@ export function MediaGrid({
       untaggedOnly: source.kind === "files" ? source.untaggedOnly : undefined,
       recursive: includeKids,
     },
-    { enabled: source.kind === "files" && sort === "date" },
+    { enabled: source.kind === "files" && sort === "date" && timelineUnlocked },
   );
   const searchTimelineQ = api.search.timeline.useQuery(
     { tokens: source.kind === "search" ? source.tokens : [] },
-    { enabled: source.kind === "search" && sort === "date" && !suggestionMode && !vectorMode },
+    { enabled: source.kind === "search" && sort === "date" && !suggestionMode && !vectorMode && timelineUnlocked },
   );
   const buckets =
     source.kind === "files"
@@ -317,6 +324,14 @@ export function MediaGrid({
   const firstPageQuery = source.kind === "files" ? filesQ : searchQ;
   const firstPageItems = firstPageQuery.data?.pages[0]?.items;
   const waitingForFirstPage = !firstPageQuery.data && firstPageQuery.isFetching;
+  useEffect(() => {
+    if (timelineUnlocked || sort !== "date" || source.kind === "ids" || suggestionMode || vectorMode) return;
+    // Unlock timeline buckets once cached buckets exist, or once the first page
+    // returned at least one file (0 results need no scrubber query) or errored.
+    if ((buckets?.length ?? 0) > 0 || (firstPageItems && firstPageItems.length > 0) || firstPageQuery.isError) {
+      setTimelineUnlockedKey(filterKey);
+    }
+  }, [timelineUnlocked, sort, source.kind, suggestionMode, vectorMode, buckets?.length, firstPageItems, firstPageQuery.isError, filterKey]);
   const previewMonths = useMemo(() => (buckets ?? []).map((b) => {
     // Use the server's timestamp range, not the browser's possibly different timezone.
     const items = firstPageItems?.filter((f) => f.mtime >= b.minMtime && f.mtime <= b.maxMtime);

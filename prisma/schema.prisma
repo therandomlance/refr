@@ -40,6 +40,7 @@ model FilePath {
     file   File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
     @@index([fileId])
+    @@index([fileId, path])
 }
 
 model Tag {
@@ -128,7 +129,9 @@ model FileMeta {
     file        File      @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
     @@index([favorite])
+    @@index([favorite, fileId])
     @@index([duplicateOf])
+    @@index([duplicateOf, fileId])
 }
 
 /// "Not duplicates" decisions from the duplicate finder; a < b.
@@ -181,4 +184,5 @@ model FileColor {
 
     @@id([fileId, rank])
     @@index([l, a, b, fileId])
+    @@index([fileId, l, a, b, weight])
 }

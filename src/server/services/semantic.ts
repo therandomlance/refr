@@ -24,10 +24,12 @@ export async function vectorSearch(
 
   const rawSkip = cursor ? Number(cursor) : 0;
   const skip = Number.isFinite(rawSkip) && rawSkip > 0 ? Math.floor(rawSkip) : 0;
+  // Without tag/filter chips, avoid over-fetching 2000 kNN hits + 134KB json_each just to return 200.
+  const batchSize = tagChips.length === 0 ? Math.min(2000, Math.max(pageSize + 16, 64)) : 2000;
   const items: Hit[] = [];
   let consumed = skip;
   while (items.length < pageSize) {
-    const batch = await fetchPage(q, 2000, consumed);
+    const batch = await fetchPage(q, batchSize, consumed);
     if (batch.length === 0) break;
     const ids = batch.map((hit) => hit.fileId);
     const rows = await db.$queryRawUnsafe<{ id: string }[]>(
@@ -44,7 +46,7 @@ export async function vectorSearch(
       if (items.length >= pageSize) break;
     }
     consumed += examined;
-    if (batch.length < 2000) break;
+    if (batch.length < batchSize) break;
   }
 
   const summaries = await listByOrderedIds(items.map((i) => i.fileId));
@@ -70,7 +72,8 @@ async function withFallback(
   run: () => ReturnType<typeof vectorSearch>,
 ) {
   // Keep a fallback list in date order through pagination, even if ML recovers.
-  if (cursor?.startsWith("tag:") || (await ml.status()).state !== "ready") return fallback(tagChips, cursor, pageSize);
+  // Use cached ml.isReady() instead of ml.status() (which runs 6 full DB count queries).
+  if (cursor?.startsWith("tag:") || !(await ml.isReady())) return fallback(tagChips, cursor, pageSize);
   try {
     return await run();
   } catch (error) {

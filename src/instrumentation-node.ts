@@ -137,6 +137,16 @@ export async function registerNode() {
     console.error("[schema] FileColor fallback failed:", e instanceof Error ? e.message : e);
   }
 
+  try {
+    // mirrors prisma/migrations/20261215120000_perf_indexes
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FilePath_fileId_path_idx" ON "FilePath"("fileId", "path")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileMeta_favorite_fileId_idx" ON "FileMeta"("favorite", "fileId")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileMeta_duplicateOf_fileId_idx" ON "FileMeta"("duplicateOf", "fileId")`);
+    await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "FileColor_fileId_l_a_b_weight_idx" ON "FileColor"("fileId", "l", "a", "b", "weight")`);
+  } catch (e) {
+    console.error("[schema] perf_indexes fallback failed:", e instanceof Error ? e.message : e);
+  }
+
   const { watch } = await import("./server/services/config");
   watch();
   try {
@@ -151,7 +161,7 @@ export async function registerNode() {
   const { catchUpMissingThumbs, migrateThumbLayout, registerOnThumbDrain, repairRotatedThumbs } = await import("./server/services/thumbs");
   const { bootMl, enqueueEmbeddings } = await import("./server/services/ml");
   const { catchUpDhash } = await import("./server/services/duplicates");
-  const { catchUpColors } = await import("./server/services/colors");
+  const { catchUpColors, warmColorIndex } = await import("./server/services/colors");
   registerOnThumbDrain("embeddings", () => {
     void enqueueEmbeddings();
   });
@@ -163,6 +173,7 @@ export async function registerNode() {
   });
   const moved = await migrateThumbLayout();
   if (moved > 0) console.log(`[thumbs] migrated ${moved} thumbnails into sharded subdirs`);
+  void warmColorIndex().catch((e) => console.error("[colors] index warm failed:", e));
   void catchUpMissingThumbs().catch((e) => console.error("[thumbs] catch-up failed:", e));
   void repairRotatedThumbs().catch((e) => console.error("[thumbs] orientation repair failed:", e));
 

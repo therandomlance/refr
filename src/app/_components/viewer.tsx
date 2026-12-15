@@ -115,17 +115,17 @@ export function Viewer({
   /** what the info panel shows: the current file, or the previous one until it loads */
   const panelFile = file.data;
   const settings = api.settings.get.useQuery();
-  const mlStatus = api.ml.status.useQuery();
+  const mlStatus = api.ml.ready.useQuery();
 
   const tagsQ = api.tags.forFiles.useQuery({ fileIds: [currentId] });
   const suggestedQ = api.ml.suggestTagsForFile.useQuery(
     { fileId: currentId },
     { enabled: mlStatus.data?.state === "ready" },
   );
-  const visualSummaryQ = api.clusters.summary.useQuery(undefined, { staleTime: 60_000 });
+  const hasVisualGroupsQ = api.clusters.hasGroups.useQuery(undefined, { staleTime: 60_000 });
   const visualGroupsQ = api.clusters.forFile.useQuery(
     { fileId: currentId },
-    { enabled: (visualSummaryQ.data?.built ?? false) && (visualSummaryQ.data?.groupCount ?? 0) > 0 },
+    { enabled: hasVisualGroupsQ.data === true },
   );
   const setTags = useTagEdit();
   const utils = api.useUtils();

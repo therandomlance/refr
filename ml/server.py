@@ -62,6 +62,9 @@ def load_model():
     preprocess = pp
     tokenizer = open_clip.get_tokenizer(args.model)
     state["status"] = "ready"
+    # Pre-warm the in-RAM embedding matrix right after the model loads so the first
+    # similar / semantic search doesn't block waiting to load all embeddings from SQLite.
+    threading.Thread(target=knn_cache.refresh_if_needed, daemon=True).start()
 
 
 # ------------------------------------------------------------------ kNN cache
@@ -164,7 +167,7 @@ class KnnCache:
                 if self._try_incremental_append(conn, stamp):
                     return
                 rows = conn.execute(
-                    "SELECT fileId, vector FROM FileEmbedding WHERE model = ? ORDER BY fileId",
+                    "SELECT fileId, vector FROM FileEmbedding WHERE model = ?",
                     (MODEL_ID,),
                 ).fetchall()
                 ids = [r[0] for r in rows]
@@ -380,6 +383,7 @@ def knn(req: KnnReq):
     with knn_cache.lock:
         mat = knn_cache.matrix
         ids = knn_cache.ids
+        index = knn_cache.index
     if mat is None or len(ids) == 0:
         return []
     q = np.asarray(req.vector, dtype=np.float32)
@@ -395,21 +399,28 @@ def knn(req: KnnReq):
         # union with the ids already excluded (manual denials) — don't clobber
         exclude_ids.update(tag_file_ids(req.excludeTag))
 
-    # Over-fetch by the exclusion count so filtering out already-tagged/denied
-    # files doesn't shrink the returned list below k (pigeonhole: among the top
-    # k + len(exclude_ids) candidates at most len(exclude_ids) are excluded).
-    over = min(k + skip + len(exclude_ids), len(ids))
-    if over <= 0:
+    # Mask excluded rows directly in `scores` (already a fresh per-request vector)
+    # so argpartition only selects `k + skip` candidates instead of `k + skip + len(exclude_ids)`.
+    excluded_count = 0
+    if exclude_ids:
+        excl_rows = [index[fid] for fid in exclude_ids if fid in index]
+        if excl_rows:
+            scores[excl_rows] = -np.inf
+            excluded_count = len(excl_rows)
+
+    available = len(ids) - excluded_count
+    over = min(k + skip, len(ids))
+    if over <= 0 or available <= skip:
         return []
     idx = np.argpartition(-scores, over - 1)[:over]
     idx = idx[np.argsort(-scores[idx])]
     out = []
-    for i in idx:
-        fid = ids[i]
-        if fid in exclude_ids:
-            continue
-        out.append({"fileId": fid, "score": float(scores[i])})
-    return out[skip : k + skip]
+    for i in idx[skip : k + skip]:
+        s = float(scores[i])
+        if not np.isfinite(s):
+            break
+        out.append({"fileId": ids[i], "score": s})
+    return out
 
 
 # ------------------------------------------------------------------ per-tag classifier

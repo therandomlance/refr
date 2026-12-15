@@ -156,12 +156,12 @@ export default function BrowsePage() {
     enabled: mode === "tags",
     staleTime: 60_000,
   });
-  const mlStatus = api.ml.status.useQuery();
+  const mlStatus = api.ml.ready.useQuery();
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
     enabled: mode === "visual",
     staleTime: 60_000,
   });
-  const visualSummaryQ = api.clusters.summary.useQuery(undefined, {
+  const hasVisualGroupsQ = api.clusters.hasGroups.useQuery(undefined, {
     enabled: mode !== "visual",
     staleTime: 60_000,
   });
@@ -170,7 +170,7 @@ export default function BrowsePage() {
     refetchInterval: (q) => (q.state.data?.running ? 1200 : false),
   });
   const clusterReadinessQ = api.clusters.readiness.useQuery(undefined, {
-    enabled: mode === "visual" || mlStatus.data?.enabled === true,
+    enabled: mode === "visual" || (selected !== null && mlStatus.data?.enabled === true),
     staleTime: 60_000,
   });
 
@@ -298,7 +298,7 @@ export default function BrowsePage() {
   const tagCounts = useMemo(() => new Map((tags.data ?? []).map((t) => [t.name, t.count])), [tags.data]);
 
   // Visual group lookups & path keys (e.g. "1/5/12") so Tree auto-expands ancestors cleanly.
-  const visualSummary = mode === "visual" ? visualTreeQ.data?.summary : visualSummaryQ.data;
+  const visualSummary = mode === "visual" ? visualTreeQ.data?.summary : undefined;
   const visualNodes = useMemo(() => visualTreeQ.data?.nodes ?? [], [visualTreeQ.data?.nodes]);
   const visualById = useMemo(() => new Map(visualNodes.map((n) => [n.id, n])), [visualNodes]);
   const visualKeyFor = useCallback(
@@ -495,10 +495,13 @@ export default function BrowsePage() {
   };
 
   const showVisualTab =
-    mode === "visual" || mlStatus.data?.enabled === true || (visualSummary?.built ?? false);
+    mode === "visual" || mlStatus.data?.enabled === true || (visualSummary?.built ?? false) || (hasVisualGroupsQ.data ?? false);
   const visualJob = clusterStatusQ.data;
   const visualReadiness = clusterReadinessQ.data;
-  const visualAvailable = (visualSummary?.built ?? false) && (visualSummary?.groupCount ?? 0) > 0;
+  const visualAvailable =
+    mode === "visual"
+      ? (visualSummary?.built ?? false) && (visualSummary?.groupCount ?? 0) > 0
+      : (hasVisualGroupsQ.data ?? false);
   const visualStripEnabled = visualAvailable || mlStatus.data?.state === "ready";
   const canRegroup =
     mlStatus.data?.enabled === true &&

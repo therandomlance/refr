@@ -106,7 +106,7 @@ export default function SearchPage() {
   const hasPositiveClusterChip = tokens.some(isPositiveClusterToken);
   const hasPositiveColorChip = tokens.some(isPositiveColorToken);
   const hasRankedNonVector = hasPositiveClusterChip || hasPositiveColorChip;
-  const mlStatus = api.ml.status.useQuery();
+  const mlStatus = api.ml.ready.useQuery();
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
     enabled: hasClusterChip,
     staleTime: 60_000,
