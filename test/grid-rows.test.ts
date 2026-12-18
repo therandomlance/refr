@@ -167,6 +167,12 @@ describe("buildRows", () => {
     expect(m.cols).toBe(3);
     expect(m.cols * m.slotWidth + (m.cols - 1) * 6).toBeLessThanOrEqual(345 - 36);
 
+    // wider narrow viewport (e.g. 960px with 30px scrubber -> width 930) scales up smoothly
+    const wideNarrow = squareMetrics(930, 300, 6, true);
+    expect(wideNarrow.cols).toBeGreaterThanOrEqual(4);
+    expect(wideNarrow.side).toBeGreaterThan(m.side);
+    expect(wideNarrow.cols * wideNarrow.slotWidth + (wideNarrow.cols - 1) * 6).toBeLessThanOrEqual(930 - 36);
+
     const rows = buildRows({ width: 345, rowH: 300, gap: 6, grouping: "day", items, doGrouping: true, square: true, narrow: true });
     const hs = headers(rows);
     const ts = tiles(rows);

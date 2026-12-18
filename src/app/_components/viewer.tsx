@@ -20,7 +20,7 @@ import { studyFilter, useStudyTools } from "./study-tools";
 import { StudyFilterDefs, StudyImage } from "./study-image";
 import { Markdown } from "./markdown";
 import { thumbUrl } from "refr/lib/thumbs";
-import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
+import { NARROW_MAX_WIDTH, NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 
 /** gap between adjacent panes in the swipe track, px */
 const PANE_GAP = 16;
@@ -52,7 +52,7 @@ export function Viewer({
   // carousel open.
   const [leftOpen, setLeftOpen] = usePersistentBoolean("refr:viewer-left", () => false);
   const [rightOpen, setRightOpen] = usePersistentBoolean("refr:viewer-right", () =>
-    typeof window === "undefined" || window.innerWidth >= 640,
+    typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
   );
   const [carouselOpen, setCarouselOpen] = usePersistentBoolean("refr:viewer-carousel", () => true);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);

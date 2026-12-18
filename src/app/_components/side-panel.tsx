@@ -3,11 +3,12 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { usePathname } from "next/navigation";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
+import { NARROW_MAX_WIDTH } from "refr/lib/media-query";
 import { Icon } from "./icon";
 
 /** Collapsible left sidebar. Collapsed = slim expand strip.
- *  ponytail: on phones (<640px) the open state is a fixed drawer with a backdrop;
- *  on tablet+ it stays in-flow. State persists independently for each app section. */
+ *  ponytail: on narrow screens (<=960px) the open state is a fixed drawer with a backdrop;
+ *  on desktop it stays in-flow. State persists independently for each app section. */
 export function SidePanel({ head, children }: { head: React.ReactNode; children: React.ReactNode }) {
   const page = usePathname().split("/")[1] ?? "browse";
   return <PageSidePanel key={page} page={page} head={head}>{children}</PageSidePanel>;
@@ -15,7 +16,7 @@ export function SidePanel({ head, children }: { head: React.ReactNode; children:
 
 function PageSidePanel({ page, head, children }: { page: string; head: React.ReactNode; children: React.ReactNode }) {
   const [open, setOpen] = usePersistentBoolean(`refr:sidepanel:${page}:open`, () =>
-    typeof window === "undefined" || window.innerWidth >= 640,
+    typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
   );
   const widthKey = `refr:sidepanel:${page}:width`;
   const [width, setWidth] = useState(240);

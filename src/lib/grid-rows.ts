@@ -7,8 +7,9 @@ export type GridRow =
   | { type: "tiles"; files: FileSummary[]; height: number; groupSizes?: number[] };
 
 export const SIZE_SCALE = { small: 1, medium: 1.5, large: 2.25 };
-/** Scale factor applied to rowH when sizing cropped square tiles on narrow screens. */
-const NARROW_SQUARE_SCALE = 0.38;
+/** Scale factor range applied to rowH when sizing cropped square tiles on narrow screens (phones -> 960px). */
+const NARROW_SQUARE_SCALE_MIN = 0.38;
+const NARROW_SQUARE_SCALE_MAX = 0.62;
 
 /** Gap between groups packed onto one row (bigger than the tile gap, for visibility). */
 export const PACK_GAP = 16;
@@ -27,7 +28,11 @@ export function squareMetrics(
   narrow = false,
 ): { cols: number; side: number; slotWidth: number } {
   const avail = Math.max(2 * PAD + 1, width - 36);
-  const target = narrow ? rowH * NARROW_SQUARE_SCALE : rowH;
+  const narrowScale = Math.min(
+    NARROW_SQUARE_SCALE_MAX,
+    Math.max(NARROW_SQUARE_SCALE_MIN, NARROW_SQUARE_SCALE_MIN + ((avail - 360) / 540) * (NARROW_SQUARE_SCALE_MAX - NARROW_SQUARE_SCALE_MIN)),
+  );
+  const target = narrow ? rowH * narrowScale : rowH;
   const minCols = narrow && avail >= 160 ? 2 : 1;
   const cols = Math.max(minCols, Math.round((avail + gap) / (target + 2 * PAD + gap)));
   const slotWidth = Math.max(2 * PAD + 1, Math.floor((avail - gap * (cols - 1)) / cols));

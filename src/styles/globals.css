@@ -188,8 +188,8 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 .action-feedback .btn:last-child { background: transparent; border-color: transparent; }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 10px) scale(.98); } }
 @keyframes pulse { 50% { opacity: .35; } }
-@media (max-width: 640px) {
-  .action-feedback { bottom: calc(var(--mobile-bar) + 8px + env(safe-area-inset-bottom)); width: calc(100vw - 24px); }
+@media (max-width: 960px) {
+  .action-feedback { bottom: calc(var(--mobile-bar) + 8px + env(safe-area-inset-bottom)); max-width: calc(100vw - 24px); }
 }
 
 /* =====================================================================
@@ -248,7 +248,7 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 .maintenance-panel > div { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .maintenance-panel > div + div { margin-top: 12px; }
 
-@media (max-width: 640px) {
+@media (max-width: 960px) {
   .gallery-search { flex-basis: 100%; }
   /* phone: compact header + one swipeable control row instead of 2–3 wrapped rows */
   .page-header { padding: 10px 12px 4px; min-height: 44px; }
@@ -318,10 +318,10 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
    position:fixed decouples the rail from the flex flow so the column sizing can't
    collapse it (which is what happened with flex-col-reverse: the space was reserved
    but the buttons rendered at 0 height). z-index 45 sits above the sidepanel drawer. */
-@media (max-width: 640px) {
+@media (max-width: 960px) {
   .rail {
     position: fixed; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom));
-    width: auto; height: auto; flex: none; flex-direction: row; align-items: center;
+    width: auto; max-width: 560px; margin-inline: auto; height: auto; flex: none; flex-direction: row; align-items: center;
     justify-content: space-around; padding: 6px;
     border: 1px solid var(--line-subtle); border-radius: 20px;
     background: var(--glass); box-shadow: var(--shadow-3);
@@ -493,7 +493,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 @media (hover: none) {
   .tile .tile-menu, .tile .check, .tile .deny { opacity: 1; min-width: 44px; min-height: 44px; }
 }
-@media (hover: none) and (max-width: 640px) {
+@media (hover: none) and (max-width: 960px) {
   .tile .tile-menu, .tile .check:not(.review), .tile .deny:not(.review) { min-width: 30px; min-height: 30px; }
   .tile .check:not(.review) { top: 4px; left: 4px; }
   .tile .deny:not(.review) { top: 4px; right: 4px; }
@@ -712,7 +712,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 @keyframes vsheet-up { from { transform: translateY(100%); } }
 
 /* ponytail: on narrow screens the side panels overlay the stage instead of squeezing it */
-@media (max-width: 640px) {
+@media (max-width: 960px) {
   .vside {
     position: absolute; top: 0; bottom: 0; right: 0; width: 82vw; max-width: 340px; z-index: 4;
     padding-bottom: calc(16px + env(safe-area-inset-bottom)); box-shadow: var(--shadow-3);
@@ -767,8 +767,8 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .sidepanel-resize:hover, .sidepanel-resize:focus-visible { background: var(--accent-ring); }
 .sidepanel-collapsed { background: var(--surface-1); border-right: 1px solid var(--line-subtle); }
 
-@media (max-width: 640px) {
-  .dialog { min-width: 0; width: calc(100vw - 24px); max-width: calc(100vw - 24px); max-height: calc(100vh - 64px); overflow-y: auto; }
+@media (max-width: 960px) {
+  .dialog { min-width: 0; width: min(480px, calc(100vw - 24px)); max-width: calc(100vw - 24px); max-height: calc(100vh - 64px); overflow-y: auto; }
   .sidepanel {
     position: fixed; top: 0; left: 0; width: 82vw; max-width: 310px; z-index: 40;
     bottom: 0; padding-bottom: calc(var(--mobile-bar) + env(safe-area-inset-bottom));
@@ -899,7 +899,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .tl-placeholder { background: var(--surface-1); }
 .tl-placeholder .state-message { position: sticky; top: 0; }
 
-@media (max-width: 640px) {
+@media (max-width: 960px) {
   .tl-scrub { width: 30px; }
   .tl-year, .tl-dot { display: none; }
   .tl-thumb { width: 22px; }
@@ -1149,7 +1149,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .board-suggest-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 10px; }
 .board-suggest-tile { width: 100%; height: auto; aspect-ratio: 1; flex: none; }
 .board-pane .glyph { font-size: 16px; line-height: 1; }
-@media (max-width: 640px) { .board-suggest:not(.collapsed) { width: 150px; } }
+@media (max-width: 960px) { .board-suggest:not(.collapsed) { width: 150px; } }
 .board-marquee {
   position: absolute; z-index: 1; pointer-events: none; border-radius: 2px;
   border: 1px solid var(--accent); background: var(--accent-soft);

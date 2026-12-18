@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
 
 /** Breakpoint where the left rail moves to the floating bottom bar (globals.css). */
-export const NARROW_MEDIA_QUERY = "(max-width: 640px)";
+export const NARROW_MAX_WIDTH = 960;
+export const NARROW_MEDIA_QUERY = `(max-width: ${NARROW_MAX_WIDTH}px)`;
 
 /** SSR- and test-safe reactive wrapper around `window.matchMedia`. */
 export function useMediaQuery(query: string): boolean {
