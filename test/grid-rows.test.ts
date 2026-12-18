@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildRows, tileWidth, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
+import { buildRows, squareMetrics, tileWidth, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
 import type { FileSummary } from "refr/server/services/search";
 
 const DAY = 24 * 3600 * 1000;
@@ -128,5 +128,52 @@ describe("buildRows", () => {
     expect(ts[0]!.groupSizes).toEqual([5]);
     expect(ts[1]!.groupSizes).toEqual([1]);
     expect(PACK_GAP).toBeGreaterThan(4); // gap wider than tile gap
+  });
+
+  it("square mode crops mixed aspect ratios into uniform square rows filling width without overflow", () => {
+    const items = [
+      img("portrait", d0, 500, 1000),
+      img("wide", d0, 3000, 1000),
+      img("panorama", d0, 10000, 1000),
+      img("unknown", d0, 0, 0),
+      img("tall", d0, 400, 1600),
+      img("sq", d0, 1000, 1000),
+      img("extra", d0, 1600, 900),
+    ];
+    const m = squareMetrics(OPTS.width, OPTS.rowH, OPTS.gap, false);
+    const rows = tiles(buildRows({ ...OPTS, items, doGrouping: false, square: true }));
+    expect(m.cols).toBeGreaterThanOrEqual(4);
+    expect(m.slotWidth).toBe(m.side + 2 * PAD);
+    expect(m.cols * m.slotWidth + (m.cols - 1) * OPTS.gap).toBeLessThanOrEqual(OPTS.width - 36);
+    expect(rows.map((r) => r.files.length)).toEqual([m.cols, items.length - m.cols]);
+    for (const row of rows) {
+      expect(row.height).toBe(m.side);
+      for (const file of row.files) {
+        expect(tileWidth(file, row.height, OPTS.width - 36, true)).toBe(m.slotWidth);
+      }
+    }
+  });
+
+  it("narrow square mode scales into multi-column grids and keeps full-width date headers", () => {
+    const items = [
+      img("a1", d0, 2000, 1000),
+      img("b1", d0 + DAY, 500, 1000),
+      img("b2", d0 + DAY, 1000, 1000),
+      img("b3", d0 + DAY, 4000, 1000),
+      img("b4", d0 + DAY, 1000, 1000),
+    ];
+    // 375px phone with 30px timeline scrubber -> width 345, desktop medium rowH = 300
+    const m = squareMetrics(345, 300, 6, true);
+    expect(m.cols).toBe(3);
+    expect(m.cols * m.slotWidth + (m.cols - 1) * 6).toBeLessThanOrEqual(345 - 36);
+
+    const rows = buildRows({ width: 345, rowH: 300, gap: 6, grouping: "day", items, doGrouping: true, square: true, narrow: true });
+    const hs = headers(rows);
+    const ts = tiles(rows);
+    // narrow never packs distinct days onto one row so date headers stay full width
+    expect(hs).toHaveLength(2);
+    expect(hs.every((h) => h.segs.length === 1 && h.segs[0]!.width === undefined)).toBe(true);
+    expect(ts.map((r) => r.files.map((f) => f.id))).toEqual([["a1"], ["b1", "b2", "b3"], ["b4"]]);
+    expect(ts.every((r) => r.height === m.side && r.groupSizes === undefined)).toBe(true);
   });
 });

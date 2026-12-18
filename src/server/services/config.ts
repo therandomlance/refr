@@ -45,6 +45,7 @@ const configObject = z.object({
     .nullable()
     .default("03:00"),
   defaultThumbnailSize: z.enum(["small", "medium", "large"]).default("medium"),
+  defaultThumbnailLayout: z.enum(["horizontal", "vertical", "square"]).default("horizontal"),
   skipTagRemoveConfirm: z.boolean().default(false),
   sendToPaths: sendToPathsSchema.default([]),
   /** Kept out of the unfiltered main timeline (still indexed and searchable).

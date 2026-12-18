@@ -48,3 +48,17 @@ it.each(["day", "month", "year"] as const)("reserves the unloaded remainder afte
   expect(loaded.rows.filter((r) => r.monthIndex === 0).some((r) => r.type === "placeholder")).toBe(false);
   expect(loaded.rows.flatMap((r) => r.type === "tiles" ? r.files : [])).toEqual(month);
 });
+
+it.each([false, true])("computes exact square timeline layout and seek mapping (narrow=%s)", (narrow) => {
+  const width = narrow ? 390 : 1200;
+  const opts = { ...options, width, rowH: 300, gap: 6, square: true, narrow };
+  const unloaded = buildTimelineLayout({ ...opts, months: [] });
+  const loaded = buildTimelineLayout({ ...opts, months: [images(3), images(2), images(1)] });
+  // Square mode knows exact column count + row height for month grouping, so unloaded matches loaded.
+  expect(unloaded.height).toBe(loaded.height);
+  const target = { year: 2025, month: 2, fraction: 0.42 };
+  const mapped = timelinePosition(loaded, timelineOffset(unloaded, target))!;
+  expect(mapped.year).toBe(2025);
+  expect(mapped.month).toBe(2);
+  expect(mapped.fraction).toBeCloseTo(0.42);
+});

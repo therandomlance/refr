@@ -8,7 +8,8 @@ import type { FileSummary, Sort, Token } from "refr/server/services/search";
 import { isPositiveColorToken, isVectorToken } from "refr/server/services/search";
 import type { TimelineBucket } from "refr/lib/timeline";
 import { buildTimelineLayout, timelineOffset, timelinePosition, timelineRowHeight, type TimelineLayout, type TimelineRow } from "refr/lib/timeline-layout";
-import { buildRows, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
+import { buildRows, squareMetrics, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
+import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { publishViewerList } from "./viewer-store";
 import { Viewer } from "./viewer";
 import { ContextMenu } from "./context-menu";
@@ -28,7 +29,7 @@ export type GridSource =
   | { kind: "search"; tokens: Token[] }
   | { kind: "ids"; ids: string[] };
 
-export type Layout = "horizontal" | "vertical";
+export type Layout = "horizontal" | "vertical" | "square";
 export type Grouping = "day" | "month" | "year";
 export type TileSize = "small" | "medium" | "large";
 
@@ -99,23 +100,34 @@ export function MediaGrid({
   const sort: Sort = !supportsSimilarity && rawSort === "similarity" ? "date" : rawSort;
   const setSort = onSortChange ?? setInternalSort;
   const [grouping, setGrouping] = useState<Grouping>("day");
-  const [layout, setLayout] = useState<Layout>("horizontal");
-  const [size, setSize] = useState<TileSize>("medium");
+  const settings = api.settings.get.useQuery();
+  const [layout, setLayout] = useState<Layout>(() => settings.data?.defaultThumbnailLayout ?? "horizontal");
+  const [size, setSize] = useState<TileSize>(() => settings.data?.defaultThumbnailSize ?? "medium");
+  const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
+  // Automatically transition full thumbnails to a square grid when the window narrows (rail moves to bottom).
+  const effectiveLayout: Layout = isNarrow ? "square" : layout;
+  const isSquare = effectiveLayout === "square";
   // include files from subfolders/subtags (default true; only relevant for
   // files sources with a pathPrefix or tag filter)
   const [internalIncludeKids, setInternalIncludeKids] = useState(true);
   const includeKids = controlledRecursive ?? internalIncludeKids;
   const setIncludeKids = onRecursiveChange ?? setInternalIncludeKids;
-  const settings = api.settings.get.useQuery();
   const utils = api.useUtils();
   const notify = useActionFeedback();
   const patchSettings = api.settings.patch.useMutation({
     onSuccess: () => void utils.settings.get.invalidate(),
   });
+  const changeLayout = (l: Layout) => {
+    setLayout(l);
+    patchSettings.mutate({ defaultThumbnailLayout: l }); // persist so it survives reloads
+  };
   const changeSize = (s: TileSize) => {
     setSize(s);
     patchSettings.mutate({ defaultThumbnailSize: s }); // persist so it survives reloads
   };
+  useEffect(() => {
+    if (settings.data?.defaultThumbnailLayout) setLayout(settings.data.defaultThumbnailLayout);
+  }, [settings.data?.defaultThumbnailLayout]);
   useEffect(() => {
     if (settings.data?.defaultThumbnailSize) setSize(settings.data.defaultThumbnailSize);
   }, [settings.data?.defaultThumbnailSize]);
@@ -212,7 +224,7 @@ export function MediaGrid({
       : source.kind === "search"
         ? searchTimelineQ.data
         : undefined;
-  const timelineMode = sort === "date" && layout === "horizontal" && !suggestionMode && !vectorMode && (buckets?.length ?? 0) > 0;
+  const timelineMode = sort === "date" && effectiveLayout !== "vertical" && !suggestionMode && !vectorMode && (buckets?.length ?? 0) > 0;
   const showTimeline = timelineMode;
   const [visibleMonths, setVisibleMonths] = useState({ key: "", indices: [0] });
   const filesQ = api.files.list.useInfiniteQuery(
@@ -431,15 +443,15 @@ export function MediaGrid({
     buckets: timelineMode ? buckets ?? [] : [],
     months: monthQueries.map((q) => hiddenIds?.size ? q.items?.filter((f) => !hiddenIds.has(f.id)) : q.items),
     partialMonths: monthQueries.map((q) => q.partial),
-    width, rowH, gap, grouping,
-  }), [timelineMode, buckets, monthQueries, hiddenIds, width, rowH, gap, grouping]);
+    width, rowH, gap, grouping, square: isSquare, narrow: isNarrow,
+  }), [timelineMode, buckets, monthQueries, hiddenIds, width, rowH, gap, grouping, isSquare, isNarrow]);
   // Keep the track fixed while months load, as Immich does. Actual canvas
   // geometry changes underneath it, but a pointer coordinate keeps its date.
   const scrubberHeights = useMemo(() => buildTimelineLayout({
-    buckets: buckets ?? [], months: [], width, rowH, gap, grouping,
-  }).positions.map((p) => p.height), [buckets, width, rowH, gap, grouping]);
+    buckets: buckets ?? [], months: [], width, rowH, gap, grouping, square: isSquare, narrow: isNarrow,
+  }).positions.map((p) => p.height), [buckets, width, rowH, gap, grouping, isSquare, isNarrow]);
   const rows: (GridRow | TimelineRow)[] = useMemo(() => {
-    if (layout === "vertical") return [];
+    if (effectiveLayout === "vertical") return [];
     if (timelineMode) return timelineLayout.rows;
     return buildRows({
       items: visibleItems,
@@ -448,14 +460,16 @@ export function MediaGrid({
       gap,
       grouping,
       doGrouping: sort === "date" && source.kind !== "ids",
+      square: isSquare,
+      narrow: isNarrow,
     });
-  }, [visibleItems, layout, timelineMode, timelineLayout, width, rowH, gap, sort, grouping, source.kind]);
+  }, [visibleItems, effectiveLayout, isSquare, isNarrow, timelineMode, timelineLayout, width, rowH, gap, sort, grouping, source.kind]);
 
   // vertical: assign each item to the shortest column
   const colWidth = Math.round(rowH * 1.3);
   const colCount = Math.max(1, Math.floor((width - 36) / (colWidth + gap)));
   const columns = useMemo(() => {
-    if (layout !== "vertical") return [];
+    if (effectiveLayout !== "vertical") return [];
     const heights = new Array<number>(colCount).fill(0);
     const cols: { file: FileSummary; top: number; height: number }[][] = Array.from({ length: colCount }, () => []);
     for (const f of visibleItems) {
@@ -465,7 +479,7 @@ export function MediaGrid({
       heights[c]! += h + gap;
     }
     return cols;
-  }, [visibleItems, layout, colCount, colWidth, gap]);
+  }, [visibleItems, effectiveLayout, colCount, colWidth, gap]);
 
   // ---------------- virtualization
   // Stable per-content keys so prepended rows keep their measured sizes instead
@@ -489,9 +503,10 @@ export function MediaGrid({
     scrollMargin: headerHeight,
     overscan: 4,
   });
+  const squareSide = isSquare ? squareMetrics(width, rowH, gap, isNarrow).side : 0;
   useLayoutEffect(() => {
-    if (timelineMode) rowVirtualizer.measure();
-  }, [timelineMode, rowH, rowVirtualizer]);
+    rowVirtualizer.measure();
+  }, [timelineMode, rowH, gap, isSquare, squareSide, rowVirtualizer]);
 
   const indexOf = useMemo(() => new Map(items.map((f, i) => [f.id, i])), [items]);
 
@@ -554,18 +569,18 @@ export function MediaGrid({
       ? prev : { key: filterKey, indices: next });
   }, [timelineMode, virtualRows, rows, viewportHeight, timelineLayout.positions.length, filterKey, scrollTop]);
 
-  // infinite scroll trigger (rows mode)
+  // infinite scroll trigger (rows / square mode)
   useEffect(() => {
     const v = rowVirtualizer.getVirtualItems();
     const last = v[v.length - 1];
     const atEnd = last ? last.index >= rows.length - 3 : items.length > 0 && visibleItems.length === 0;
-    if (layout === "horizontal" && atEnd && hasNextPage && !activeQuery.isFetching) void fetchNextPage();
+    if (effectiveLayout !== "vertical" && atEnd && hasNextPage && !activeQuery.isFetching) void fetchNextPage();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rowVirtualizer.getVirtualItems(), rows.length, items.length, visibleItems.length, layout, hasNextPage, activeQuery.isFetching]);
+  }, [rowVirtualizer.getVirtualItems(), rows.length, items.length, visibleItems.length, effectiveLayout, hasNextPage, activeQuery.isFetching]);
 
   // infinite scroll trigger (columns mode)
   useEffect(() => {
-    if (layout !== "vertical") return;
+    if (effectiveLayout !== "vertical") return;
     const el = scrollRef.current;
     if (!el) return;
     const onScroll = () => {
@@ -573,7 +588,7 @@ export function MediaGrid({
     };
     el.addEventListener("scroll", onScroll);
     return () => el.removeEventListener("scroll", onScroll);
-  }, [layout, hasNextPage, fetchNextPage]);
+  }, [effectiveLayout, hasNextPage, fetchNextPage]);
 
   // ---------------- selection
   const [selectingAll, setSelectingAll] = useState(false);
@@ -1055,10 +1070,16 @@ export function MediaGrid({
   const viewControls = (
     <div className="gallery-view-controls">
       {suggestionMode && <button className="btn" disabled={searchQ.isFetching} onClick={() => void searchQ.refetch()}>Refresh suggestions</button>}
-      <div className="seg">
-        {(["horizontal", "vertical"] as const).map((l) => (
-          <button key={l} className={layout === l ? "on" : ""} aria-pressed={layout === l} onClick={() => setLayout(l)}>
-            {l === "horizontal" ? "Rows" : "Columns"}
+      <div className="seg gallery-layout-control">
+        {(["horizontal", "vertical", "square"] as const).map((l) => (
+          <button
+            key={l}
+            className={layout === l ? "on" : ""}
+            aria-pressed={layout === l}
+            title={l === "horizontal" ? "Full thumbnails in rows" : l === "vertical" ? "Full thumbnails in columns" : "Cropped square thumbnails"}
+            onClick={() => changeLayout(l)}
+          >
+            {l === "horizontal" ? "Rows" : l === "vertical" ? "Columns" : "Square"}
           </button>
         ))}
       </div>
@@ -1163,7 +1184,7 @@ export function MediaGrid({
         {!timelineMode && items.length === 0 && !activeQuery.isLoading && !activeQuery.isError && (
           <div className="empty-state">{emptyState ?? "Nothing here yet."}</div>
         )}
-        {layout === "horizontal" && rows.length > 0 && (
+        {effectiveLayout !== "vertical" && rows.length > 0 && (
           <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
             {rowVirtualizer.getVirtualItems().map((vr) => {
               const row = rows[vr.index]!;
@@ -1214,7 +1235,7 @@ export function MediaGrid({
                       {chunkGroups(row.files, row.groupSizes).map((gf, gi) => (
                         <div key={gi} className="flex" style={{ gap }}>
                           {gf.map((f) => (
-                            <div key={f.id} style={{ width: tileWidth(f, row.height, width - 36), height: row.height, padding: `0 ${PAD}px`, flex: "none" }}>
+                            <div key={f.id} style={{ width: tileWidth(f, row.height, width - 36, isSquare), height: row.height, padding: `0 ${PAD}px`, flex: "none" }}>
                               {renderTileSized(f)}
                             </div>
                           ))}
@@ -1227,7 +1248,7 @@ export function MediaGrid({
             })}
           </div>
         )}
-        {layout === "vertical" && (
+        {effectiveLayout === "vertical" && (
           <div className="flex" style={{ gap }}>
             {columns.map((col, ci) => (
               <ColumnView key={ci} col={col} width={colWidth} gap={gap} scrollRef={scrollRef} renderTileSized={renderTileSized} />

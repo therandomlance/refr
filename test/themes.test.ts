@@ -22,14 +22,18 @@ function tokens(selector: string) {
   return Object.fromEntries([...block.matchAll(/--([\w-]+):\s*(#[\da-f]{6})\b/g)].map((m) => [m[1]!, m[2]!]));
 }
 
-it("persists theme, accent and density", () => {
-  const { theme, accent, density } = config.get();
+it("persists theme, accent, density and defaultThumbnailLayout", () => {
+  const { theme, accent, density, defaultThumbnailLayout } = config.get();
   try {
     for (const t of THEMES) { config.patch({ theme: t }); expect(config.get().theme).toBe(t); }
     for (const a of ACCENTS) { config.patch({ accent: a }); expect(config.get().accent).toBe(a); }
     for (const d of DENSITIES) { config.patch({ density: d }); expect(config.get().density).toBe(d); }
+    for (const l of ["horizontal", "vertical", "square"] as const) {
+      config.patch({ defaultThumbnailLayout: l });
+      expect(config.get().defaultThumbnailLayout).toBe(l);
+    }
   } finally {
-    config.patch({ theme, accent, density });
+    config.patch({ theme, accent, density, defaultThumbnailLayout });
   }
 });
 

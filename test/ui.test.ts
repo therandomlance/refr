@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined }));
+const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined }));
 // Capture the rendered control to exercise its async handler without a DOM dependency.
 vi.mock("react/jsx-dev-runtime", async (original) => {
   const runtime = await original<typeof import("react/jsx-dev-runtime")>();
@@ -14,6 +14,10 @@ vi.mock("react/jsx-dev-runtime", async (original) => {
   } };
 });
 vi.mock("refr/app/_components/action-feedback", () => ({ useActionFeedback: () => state.notify }));
+vi.mock("refr/lib/media-query", async (original) => {
+  const mod = await original<typeof import("refr/lib/media-query")>();
+  return { ...mod, useMediaQuery: (q: string) => q === mod.NARROW_MEDIA_QUERY && state.narrow };
+});
 vi.mock("next/navigation", () => ({
   usePathname: () => "/queue", useRouter: () => ({ push: vi.fn() }), useSearchParams: () => new URLSearchParams(),
 }));
@@ -48,7 +52,7 @@ vi.mock("refr/trpc/react", () => {
     },
     files: { list: { useQuery: query, useInfiniteQuery: query }, timeline: { useQuery: timeline }, setFavorite: { useMutation: mutation } },
     search: { query: { useInfiniteQuery: (_input: unknown, options: { staleTime?: string }) => { state.searchOptions = options; return query(); } }, timeline: { useQuery: timeline } },
-    settings: { get: { useQuery: () => ({}) }, patch: { useMutation: mutation } },
+    settings: { get: { useQuery: () => ({ data: state.defaultLayout ? { defaultThumbnailLayout: state.defaultLayout } : undefined }) }, patch: { useMutation: () => ({ isPending: false, mutate: state.patchSettings }) } },
     tags: {
       forFiles: { useQuery: (_input: unknown, options?: { enabled?: boolean }) => { state.tagQueryEnabled.push(options?.enabled ?? true); return { data: [] }; } },
       setTags: { useMutation: mutation },
@@ -213,4 +217,41 @@ it("renders embedded tile tags without enabling per-tile tags.forFiles queries",
   expect(html).toContain('class="tile-tag"');
   expect(html).toContain("reference/pose");
   expect(state.tagQueryEnabled).toEqual([false]);
+});
+
+it("renders cropped square thumbnails when selected and transitions automatically on narrow viewports", () => {
+  state.extraFiles = true;
+  state.patchSettings.mockClear();
+  const props = { source: { kind: "ids" as const, ids: ["ui1", "ui2", "ui3"] }, selection: new Set<string>(), onSelectionChange: vi.fn() };
+  const sizes = (markup: string) => [...markup.matchAll(/width:([\d.]+)px;height:([\d.]+)px;padding/g)].map((m) => [Number(m[1]), Number(m[2])] as const);
+  try {
+    // Wide + default horizontal: mixed aspect ratios have distinct widths
+    state.narrow = false;
+    state.defaultLayout = "horizontal";
+    const wideFull = sizes(renderToStaticMarkup(createElement(MediaGrid, props)));
+    expect(wideFull).toHaveLength(3);
+    expect(new Set(wideFull.map(([w]) => w)).size).toBe(3);
+
+    // Wide + explicit square option: all tiles share identical square dimensions (width === height + 2*PAD)
+    state.defaultLayout = "square";
+    const wideSquare = sizes(renderToStaticMarkup(createElement(MediaGrid, props)));
+    expect(wideSquare).toHaveLength(3);
+    expect(new Set(wideSquare.map(([w, h]) => `${w}x${h}`)).size).toBe(1);
+    expect(wideSquare[0]![0]).toBe(wideSquare[0]![1] + 6);
+
+    // Narrow viewport with full horizontal or vertical preference: transitions automatically to square grid without persisting
+    for (const saved of ["horizontal", "vertical"] as const) {
+      state.defaultLayout = saved;
+      state.narrow = true;
+      const narrowSquare = sizes(renderToStaticMarkup(createElement(MediaGrid, props)));
+      expect(narrowSquare).toHaveLength(3);
+      expect(new Set(narrowSquare.map(([w, h]) => `${w}x${h}`)).size).toBe(1);
+      expect(narrowSquare[0]![0]).toBe(narrowSquare[0]![1] + 6);
+    }
+    expect(state.patchSettings).not.toHaveBeenCalled();
+  } finally {
+    state.extraFiles = false;
+    state.narrow = false;
+    state.defaultLayout = undefined;
+  }
 });

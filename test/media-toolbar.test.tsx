@@ -23,7 +23,7 @@ it("renders search, view controls, selection actions, and thumbnail sizes in one
   expect(html.indexOf('class="gallery-toolbar"')).toBeLessThan(html.indexOf('aria-label="Search references"'));
   expect(html.indexOf('aria-label="Search references"')).toBeLessThan(html.indexOf('class="gallery-toolbar-end"'));
   expect(html.indexOf('class="gallery-toolbar-end"')).toBeLessThan(html.indexOf('class="gallery-view-controls"'));
-  for (const label of ["Rows", "Columns", "Sort images", "Group images", "Select all", "Clear selection", "Selection actions", "small thumbnails", "medium thumbnails", "large thumbnails"]) {
+  for (const label of ["Rows", "Columns", "Square", "Sort images", "Group images", "Select all", "Clear selection", "Selection actions", "small thumbnails", "medium thumbnails", "large thumbnails"]) {
     expect(html).toContain(label);
   }
   const withoutSearch = renderToStaticMarkup(

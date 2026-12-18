@@ -1,0 +1,18 @@
+import { useSyncExternalStore } from "react";
+
+/** Breakpoint where the left rail moves to the floating bottom bar (globals.css). */
+export const NARROW_MEDIA_QUERY = "(max-width: 640px)";
+
+/** SSR- and test-safe reactive wrapper around `window.matchMedia`. */
+export function useMediaQuery(query: string): boolean {
+  return useSyncExternalStore(
+    (cb) => {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => undefined;
+      const mq = window.matchMedia(query);
+      mq.addEventListener("change", cb);
+      return () => mq.removeEventListener("change", cb);
+    },
+    () => (typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(query).matches : false),
+    () => false,
+  );
+}

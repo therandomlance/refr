@@ -1,4 +1,4 @@
-import { buildRows, PAD, type GridRow } from "./grid-rows";
+import { buildRows, PAD, squareMetrics, type GridRow } from "./grid-rows";
 import type { FileSummary } from "refr/server/services/search";
 import type { TimelineBucket } from "./timeline";
 
@@ -11,7 +11,7 @@ export function timelineRowHeight(row: LayoutRow, gap: number): number {
   return row.type === "header" ? HEADER_HEIGHT : row.type === "placeholder" ? row.height : row.height + 2 * PAD + gap;
 }
 
-export function buildTimelineLayout({ buckets, months, partialMonths, width, rowH, gap, grouping }: {
+export function buildTimelineLayout({ buckets, months, partialMonths, width, rowH, gap, grouping, square = false, narrow = false }: {
   buckets: TimelineBucket[];
   months: (FileSummary[] | undefined)[];
   partialMonths?: boolean[];
@@ -19,18 +19,22 @@ export function buildTimelineLayout({ buckets, months, partialMonths, width, row
   rowH: number;
   gap: number;
   grouping: "day" | "month" | "year";
+  square?: boolean;
+  narrow?: boolean;
 }) {
   const rows: TimelineRow[] = [];
   let top = 0;
+  const sq = square ? squareMetrics(width, rowH, gap, narrow) : null;
+  const perRow = sq ? sq.cols : Math.max(1, Math.floor((width - 36) / (rowH * 1.5 + 2 * PAD + gap)));
+  const estRowH = sq ? sq.side : rowH;
   const positions = buckets.map((bucket, monthIndex) => {
     const items = months[monthIndex];
-    // ponytail: estimate unloaded rows at 3:2 aspect; replace with actual geometry on load.
-    const perRow = Math.max(1, Math.floor((width - 36) / (rowH * 1.5 + 2 * PAD + gap)));
+    // ponytail: estimate unloaded rows at 3:2 aspect (exact grid geometry in square mode); replace on load.
     const yearContinuation = grouping === "year" && buckets[monthIndex - 1]?.year === bucket.year;
-    const estimatedHeight = Math.ceil(bucket.count / perRow) * (rowH + 2 * PAD + gap)
+    const estimatedHeight = Math.ceil(bucket.count / perRow) * (estRowH + 2 * PAD + gap)
       + (grouping === "day" ? Math.min(bucket.count, 31) : yearContinuation ? 0 : 1) * HEADER_HEIGHT;
     const monthRows: (GridRow | { type: "placeholder"; height: number })[] = items
-      ? buildRows({ items, width, rowH, gap, grouping, doGrouping: true }).filter((row) => !yearContinuation || row.type !== "header")
+      ? buildRows({ items, width, rowH, gap, grouping, doGrouping: true, square, narrow }).filter((row) => !yearContinuation || row.type !== "header")
       : [{ type: "placeholder", height: estimatedHeight }];
     if (grouping === "year" && !yearContinuation && monthRows[0]?.type === "header") {
       monthRows[0].segs[0]!.ids = months.flatMap((files, i) => buckets[i]?.year === bucket.year ? files?.map((f) => f.id) ?? [] : []);

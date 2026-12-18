@@ -7,15 +7,37 @@ export type GridRow =
   | { type: "tiles"; files: FileSummary[]; height: number; groupSizes?: number[] };
 
 export const SIZE_SCALE = { small: 1, medium: 1.5, large: 2.25 };
+/** Scale factor applied to rowH when sizing cropped square tiles on narrow screens. */
+const NARROW_SQUARE_SCALE = 0.38;
 
 /** Gap between groups packed onto one row (bigger than the tile gap, for visibility). */
 export const PACK_GAP = 16;
 /** Padding around every thumb (per side). Tiles are laid out footprint = h*aspect + 2*PAD. */
 export const PAD = 3;
 
-/** Fixed-height footprint; crop panoramas only when a single tile cannot fit. */
-export function tileWidth(file: FileSummary, height: number, available: number): number {
-  const aspect = file.width && file.height ? file.width / file.height : 1;
+/**
+ * Column count and uniform square tile geometry for `width`.
+ * `slotWidth` is the tile footprint (inner square `side` + `2 * PAD`), floored to
+ * integer pixels so `cols` tiles + `(cols - 1)` gaps never exceed `avail`.
+ */
+export function squareMetrics(
+  width: number,
+  rowH: number,
+  gap: number,
+  narrow = false,
+): { cols: number; side: number; slotWidth: number } {
+  const avail = Math.max(2 * PAD + 1, width - 36);
+  const target = narrow ? rowH * NARROW_SQUARE_SCALE : rowH;
+  const minCols = narrow && avail >= 160 ? 2 : 1;
+  const cols = Math.max(minCols, Math.round((avail + gap) / (target + 2 * PAD + gap)));
+  const slotWidth = Math.max(2 * PAD + 1, Math.floor((avail - gap * (cols - 1)) / cols));
+  const side = Math.max(1, slotWidth - 2 * PAD);
+  return { cols, side, slotWidth };
+}
+
+/** Fixed-height footprint; crop panoramas only when a single tile cannot fit (or force 1:1 when `square`). */
+export function tileWidth(file: FileSummary, height: number, available: number, square = false): number {
+  const aspect = square ? 1 : file.width && file.height ? file.width / file.height : 1;
   return Math.min(height * aspect + 2 * PAD, Math.max(2 * PAD + 1, available));
 }
 
@@ -52,6 +74,8 @@ export function buildRows({
   gap,
   grouping,
   doGrouping,
+  square = false,
+  narrow = false,
 }: {
   items: FileSummary[];
   width: number;
@@ -59,11 +83,17 @@ export function buildRows({
   gap: number;
   grouping: "day" | "month" | "year";
   doGrouping: boolean;
+  square?: boolean;
+  narrow?: boolean;
 }): GridRow[] {
   const avail = width - 36; // page padding
+  const sq = square ? squareMetrics(width, rowH, gap, narrow) : null;
+  const tileH = sq ? sq.side : rowH;
   const out: GridRow[] = [];
   const natWidth = (files: FileSummary[], h: number) =>
-    files.reduce((s, f) => s + tileWidth(f, h, avail), 0) + gap * (files.length - 1);
+    sq
+      ? files.length * sq.slotWidth + gap * (files.length - 1)
+      : files.reduce((s, f) => s + tileWidth(f, h, avail), 0) + gap * (files.length - 1);
 
   // split into consecutive groups (single unlabeled group when not grouping)
   const groups: { label: string | null; files: FileSummary[] }[] = [];
@@ -81,16 +111,22 @@ export function buildRows({
 
   /** Wrap before overflow; never stretch sparse or final rows. */
   const partition = (files: FileSummary[]) => {
+    if (sq) {
+      for (let i = 0; i < files.length; i += sq.cols) {
+        out.push({ type: "tiles", files: files.slice(i, i + sq.cols), height: tileH });
+      }
+      return;
+    }
     let cur: FileSummary[] = [];
     let sum = 0;
     const flush = () => {
       if (cur.length === 0) return;
-      out.push({ type: "tiles", files: cur, height: rowH });
+      out.push({ type: "tiles", files: cur, height: tileH });
       cur = [];
       sum = 0;
     };
     for (const f of files) {
-      const w = tileWidth(f, rowH, avail);
+      const w = tileWidth(f, tileH, avail);
       if (cur.length && sum + gap + w > avail) flush();
       sum += (cur.length ? gap : 0) + w;
       cur.push(f);
@@ -104,21 +140,23 @@ export function buildRows({
     if (pack.length === 0) return;
     out.push({
       type: "header",
-      segs: pack.map((g) => ({ label: g.label, ids: g.files.map((f) => f.id), width: natWidth(g.files, rowH) })),
+      segs: pack.map((g) => ({ label: g.label, ids: g.files.map((f) => f.id), width: natWidth(g.files, tileH) })),
     });
     out.push({
       type: "tiles",
       files: pack.flatMap((g) => g.files),
-      height: rowH,
+      height: tileH,
       groupSizes: pack.map((g) => g.files.length),
     });
     pack = [];
     packW = 0;
   };
 
+  // On narrow screens date headers get full width instead of packing side by side.
+  const allowPack = doGrouping && !narrow;
   for (const g of groups) {
-    const w = natWidth(g.files, rowH);
-    if (!doGrouping || w > avail) {
+    const w = natWidth(g.files, tileH);
+    if (!allowPack || w > avail) {
       flushPack();
       if (g.label !== null) out.push({ type: "header", segs: [{ label: g.label, ids: g.files.map((f) => f.id) }] });
       partition(g.files);

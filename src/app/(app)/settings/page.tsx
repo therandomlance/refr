@@ -119,6 +119,18 @@ export default function SettingsPage() {
             </select>
           </label>
           <label className="mt-2 flex items-center gap-2 text-sm">
+            Default thumbnail layout
+            <select
+              className="input"
+              value={s.defaultThumbnailLayout}
+              onChange={(e) => save({ defaultThumbnailLayout: e.target.value as "horizontal" | "vertical" | "square" })}
+            >
+              <option value="horizontal">Rows (full)</option>
+              <option value="vertical">Columns (full)</option>
+              <option value="square">Square (cropped)</option>
+            </select>
+          </label>
+          <label className="mt-2 flex items-center gap-2 text-sm">
             <input
               type="checkbox"
               checked={s.skipTagRemoveConfirm}

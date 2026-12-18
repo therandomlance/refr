@@ -1,7 +1,7 @@
 "use client";
 import { Icon } from "./icon";
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "refr/trpc/react";
 import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
@@ -20,22 +20,11 @@ import { studyFilter, useStudyTools } from "./study-tools";
 import { StudyFilterDefs, StudyImage } from "./study-image";
 import { Markdown } from "./markdown";
 import { thumbUrl } from "refr/lib/thumbs";
+import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 
 /** gap between adjacent panes in the swipe track, px */
 const PANE_GAP = 16;
 const SNAP_MS = 220;
-
-function useMediaQuery(query: string): boolean {
-  return useSyncExternalStore(
-    (cb) => {
-      const mq = window.matchMedia(query);
-      mq.addEventListener("change", cb);
-      return () => mq.removeEventListener("change", cb);
-    },
-    () => window.matchMedia(query).matches,
-    () => false,
-  );
-}
 
 /**
  * Fullscreen viewer (§10.2). Left panel: metadata + options. Right: tag manager
@@ -69,7 +58,7 @@ export function Viewer({
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
 
   // phone layout: the thumbnail strip lives in a bottom-sheet popup instead of over the image
-  const isPhone = useMediaQuery("(max-width: 640px)");
+  const isPhone = useMediaQuery(NARROW_MEDIA_QUERY);
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const [sheetOpen, setSheetOpen] = useState(false);
   useEffect(() => { if (!isPhone) setSheetOpen(false); }, [isPhone]);

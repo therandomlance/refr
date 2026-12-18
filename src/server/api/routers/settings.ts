@@ -28,6 +28,7 @@ export const settingsRouter = createTRPCRouter({
           timelineExclude: z.object({ paths: z.array(z.string()), tags: z.array(z.string()) }).partial(),
           scanTime: z.string().regex(/^\d{2}:\d{2}$/).nullable(),
           defaultThumbnailSize: z.enum(["small", "medium", "large"]),
+          defaultThumbnailLayout: z.enum(["horizontal", "vertical", "square"]),
           skipTagRemoveConfirm: z.boolean(),
           sendToPaths: config.sendToPathsSchema,
           sessionHistoryCap: z.number().int().min(1),
