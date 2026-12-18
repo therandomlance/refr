@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { api } from "refr/trpc/react";
-import { SidePanel } from "refr/app/_components/side-panel";
+import { NewFolderButton, SidePanel } from "refr/app/_components/side-panel";
 import type { MenuItem } from "refr/app/_components/context-menu";
 import { FolderTree } from "refr/app/_components/folder-tree";
 import { BoardCanvas } from "./_components/board-canvas";
@@ -18,6 +18,7 @@ export default function BoardsPage() {
   const boards = api.boards.list.useQuery();
   const tree = api.boards.tree.useQuery();
   const [newPrompt, setNewPrompt] = useState(false);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [renameOf, setRenameOf] = useState<string | null>(null);
   const [deleteOf, setDeleteOf] = useState<string | null>(null);
   const [resetOf, setResetOf] = useState<{ name: string; count: number } | null>(null);
@@ -77,15 +78,17 @@ export default function BoardsPage() {
   return (
     <div className="flex min-h-0 flex-1">
       <SidePanel
-        head={
+        title="Boards"
+        actions={
           <>
-            <h2 className="text-[13px] font-semibold">Boards</h2>
-            <button className="btn" style={{ fontSize: 12 }} onClick={() => setNewPrompt(true)}>New</button>
+            <button type="button" className="btn sm" onClick={() => setNewPrompt(true)}>New</button>
+            <NewFolderButton onClick={() => setNewFolderOpen(true)} />
           </>
         }
       >
         <FolderTree
           nodes={tree.data ?? []}
+          storageKey="boards"
           ops={{
             move: (v) => moveM.mutate(v),
             createFolder: (v) => createFolderM.mutate(v),
@@ -95,7 +98,10 @@ export default function BoardsPage() {
           onOpen={(b) => open(b.name)}
           leafMenu={(b) => boardMenu(b.name)}
           isSelected={(b) => b.name === current}
+          selectedLeafName={current}
           leafCount={(b) => info.get(b.name)?.count}
+          newFolderOpen={newFolderOpen}
+          onNewFolderClose={() => setNewFolderOpen(false)}
           empty={
             tree.data && (
               <p className="px-2 text-xs text-fg-subtle">No boards.</p>

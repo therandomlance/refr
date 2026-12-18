@@ -18,17 +18,23 @@ export const palettesRouter = createTRPCRouter({
       palettes.save({ name: input.name, colors: input.colors, sourceFileId: input.sourceFileId }, input.folder, input.overwrite),
     ),
 
+  tree: protectedProcedure.query(() => palettes.tree()),
+
   createFolder: protectedProcedure
-    .input(z.object({ folder: z.string().min(1) }))
-    .mutation(({ input }) => palettes.createFolder(input.folder)),
+    .input(z.object({ name: z.string().min(1), parent: z.string().nullable() }))
+    .mutation(({ input }) => palettes.createFolderIn(input.name, input.parent)),
 
   renameFolder: protectedProcedure
-    .input(z.object({ from: z.string().min(1), to: z.string().min(1) }))
-    .mutation(({ input }) => palettes.renameFolder(input.from, input.to)),
+    .input(z.object({ path: z.string().min(1), newName: z.string().min(1) }))
+    .mutation(({ input }) => palettes.renameFolderAt(input.path, input.newName)),
 
   deleteFolder: protectedProcedure
-    .input(z.object({ folder: z.string().min(1) }))
-    .mutation(({ input }) => palettes.deleteFolder(input.folder)),
+    .input(z.object({ path: z.string().min(1) }))
+    .mutation(({ input }) => palettes.deleteFolderAt(input.path)),
+
+  moveFolder: protectedProcedure
+    .input(z.object({ key: z.string(), parent: z.string().nullable(), beforeKey: z.string().nullable() }))
+    .mutation(({ input }) => palettes.moveFolder(input.key, input.parent, input.beforeKey)),
 
   delete: protectedProcedure
     .input(z.object({ name: z.string(), folder: z.string().default("") }))

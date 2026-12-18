@@ -1,7 +1,22 @@
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import { db } from "refr/server/db";
-import { createFolder, deleteFolder, extract, list, move, remove, renameFolder, save } from "refr/server/services/palettes";
+import {
+  createFolder,
+  createFolderIn,
+  deleteFolder,
+  deleteFolderAt,
+  extract,
+  list,
+  move,
+  moveFolder,
+  remove,
+  renameFolder,
+  renameFolderAt,
+  save,
+  tree,
+} from "refr/server/services/palettes";
+import type { FolderOnlyNode } from "refr/lib/folder-tree";
 
 describe("palette median cut", () => {
   it("returns N well-formed hex colors", async () => {
@@ -101,6 +116,48 @@ describe("palette storage", () => {
     } finally {
       remove("vitest-root-safe", "");
       remove("vitest-slash-pal", "");
+    }
+  });
+
+  it("folder tree supports custom order, in-place rename, and cross-folder reparenting on disk", () => {
+    const shape = (ns: FolderOnlyNode[]): string[] =>
+      ns
+        .filter((n) => n.name.startsWith("vt-"))
+        .map((n) => `${n.name}(${shape(n.children as FolderOnlyNode[]).join(",")})`);
+    const cleanup = () => {
+      for (const f of ["vt-a", "vt-b", "vt-c", "vt-renamed"]) {
+        if (list().folders.includes(f)) deleteFolderAt(f);
+      }
+      remove("vt-pal", "");
+    };
+    cleanup();
+    try {
+      expect(createFolderIn("vt-a", null)).toBe("vt-a");
+      expect(createFolderIn("vt-b", null)).toBe("vt-b");
+      expect(createFolderIn("vt-c", "vt-a")).toBe("vt-a/vt-c");
+      save({ name: "vt-pal", colors: ["#112233"] }, "vt-a/vt-c");
+
+      // reorder vt-b before vt-a at root
+      expect(moveFolder("f:vt-b", null, "f:vt-a")).toEqual({ from: "vt-b", to: "vt-b" });
+      expect(shape(tree())).toEqual(["vt-b()", "vt-a(vt-c())"]);
+
+      // reparent vt-a/vt-c into vt-b (moves on disk too)
+      expect(moveFolder("f:vt-a/vt-c", "vt-b", null)).toEqual({ from: "vt-a/vt-c", to: "vt-b/vt-c" });
+      expect(shape(tree())).toEqual(["vt-b(vt-c())", "vt-a()"]);
+      expect(list().items.find((p) => p.name === "vt-pal")?.folder).toBe("vt-b/vt-c");
+
+      // self/descendant move is a no-op
+      expect(moveFolder("f:vt-b", "vt-b/vt-c", null)).toBeNull();
+
+      // rename subfolder in place
+      expect(renameFolderAt("vt-b/vt-c", "vt-renamed")).toBe("vt-b/vt-renamed");
+      expect(shape(tree())).toEqual(["vt-b(vt-renamed())", "vt-a()"]);
+      expect(list().items.find((p) => p.name === "vt-pal")?.folder).toBe("vt-b/vt-renamed");
+
+      deleteFolderAt("vt-b");
+      expect(list().items.find((p) => p.name === "vt-pal")?.folder).toBe("");
+    } finally {
+      cleanup();
     }
   });
 });

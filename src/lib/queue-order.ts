@@ -1,3 +1,9 @@
+import type { TreeNode } from "./folder-tree";
+
+/** Sidebar entry for a saved queue (folders/order are stored in data/queues.json). */
+export type QueueLeaf = { t: "queue"; name: string };
+export type QueueTreeNode = TreeNode<QueueLeaf>;
+
 /** Move selected items one slot without changing their relative order. */
 export function moveQueueItems(ids: string[], selected: ReadonlySet<string>, direction: -1 | 1): string[] {
   const next = [...ids];

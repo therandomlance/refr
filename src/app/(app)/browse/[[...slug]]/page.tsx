@@ -538,7 +538,7 @@ export default function BrowsePage() {
 
   return (
     <div className="flex min-h-0 flex-1">
-      <SidePanel head={<h2 className="text-[13px] font-semibold">Browse</h2>}>
+      <SidePanel title="Browse">
         <div className="px-3 pb-2">
           <div className="seg seg-fill">
             <button className={mode === "tags" ? "on" : ""} onClick={() => switchMode("tags")}>Tags</button>

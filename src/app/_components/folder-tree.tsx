@@ -1,10 +1,21 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icon";
 import { ContextMenu, type MenuItem } from "./context-menu";
 import { ConfirmDialog, PromptDialog } from "./dialog";
-import { isFolder, nodeKeyAt, type TreeLeaf, type TreeNode } from "refr/lib/folder-tree";
+import { TreeRow, type DropState } from "./tree-row";
+import { usePersistentStringSet } from "refr/lib/persistent-state";
+import {
+  ancestorPaths,
+  folderPathOfLeaf,
+  isFolder,
+  isValidMoveTarget,
+  nodeKeyAt,
+  type TreeFolder,
+  type TreeLeaf,
+  type TreeNode,
+} from "refr/lib/folder-tree";
 
 export type FolderTreeOps = {
   move: (v: { key: string; parent: string | null; beforeKey: string | null }) => void;
@@ -13,32 +24,67 @@ export type FolderTreeOps = {
   deleteFolder: (v: { path: string }) => void;
 };
 
+export type ExternalFolderDrop = {
+  canDrop: (e: React.DragEvent) => boolean;
+  onDrop: (e: React.DragEvent, targetFolder: string | null) => void;
+};
+
 type Prompt = { kind: "newFolder"; parent: string | null } | { kind: "renameFolder"; path: string; name: string };
 
 /**
- * Sidebar of leaves in a nested folder tree: renamable, collapsible, and
- * reorderable/movable by native drag-and-drop. The server owns the tree;
- * leaf actions (open, rename, delete…) belong to the caller.
+ * Shared editable nested folder tree for saved items (Search, Boards, Queue)
+ * and folder-filter views (Palettes). Reuses `TreeRow` so visuals, chevrons,
+ * counts, actions, and drag/drop feel identical to Browse's `Tree`.
  */
 export function FolderTree<L extends TreeLeaf>({
   nodes,
   ops,
+  storageKey,
   onOpen,
   leafMenu,
   isSelected,
+  selectedLeafName,
   leafCount,
+  onSelectFolder,
+  selectedFolder,
+  folderCount,
+  folderOnly = false,
+  deleteFolderBody,
+  newFolderOpen = false,
+  onNewFolderClose,
+  externalDrop,
+  header,
   empty,
 }: {
   nodes: TreeNode<L>[];
   ops: FolderTreeOps;
-  onOpen: (leaf: L) => void;
-  leafMenu: (leaf: L) => MenuItem[];
+  /** localStorage namespace for remembering collapsed folders (e.g. "boards"). */
+  storageKey?: string;
+  onOpen?: (leaf: L) => void;
+  leafMenu?: (leaf: L) => MenuItem[];
   isSelected?: (leaf: L) => boolean;
+  /** Optional selected leaf name; expands its ancestor folders when it changes. */
+  selectedLeafName?: string | null;
   leafCount?: (leaf: L) => number | undefined;
-  /** shown when the tree has no nodes at all */
+  /** When provided, clicking a folder selects it while the caret toggles expand/collapse. */
+  onSelectFolder?: (path: string) => void;
+  selectedFolder?: string | null;
+  /** Custom count badge on folder rows; defaults to `folder.children.length`. */
+  folderCount?: (folder: TreeFolder<L>, path: string) => number | undefined;
+  /** Folder-filter mode: hides carets & "Drop here" rows on folders with no subfolders. */
+  folderOnly?: boolean;
+  deleteFolderBody?: (path: string) => React.ReactNode;
+  /** Controlled trigger from a sidebar header button to create a root folder. */
+  newFolderOpen?: boolean;
+  onNewFolderClose?: () => void;
+  /** Accept external draggable items (e.g. palette cards) onto folders or root empty space. */
+  externalDrop?: ExternalFolderDrop;
+  /** Optional pinned rows rendered above the folder tree inside the same scroll body. */
+  header?: React.ReactNode;
+  /** Shown when the tree has no nodes at all. */
   empty?: React.ReactNode;
 }) {
-  const [closed, setClosed] = useState<Set<string>>(new Set());
+  const [closed, setClosed] = usePersistentStringSet(storageKey ? `refr:tree:${storageKey}:closed` : null);
   const toggleFolder = (path: string) =>
     setClosed((prev) => {
       const next = new Set(prev);
@@ -47,50 +93,67 @@ export function FolderTree<L extends TreeLeaf>({
       return next;
     });
 
+  // Reveal ancestors when the active folder or leaf selection changes (without
+  // preventing the user from manually collapsing a folder afterwards).
+  const prevTargetRef = useRef<string | null>(null);
+  const activeFolderPath = selectedFolder ?? (selectedLeafName ? folderPathOfLeaf(nodes, selectedLeafName) : null);
+  useEffect(() => {
+    if (!activeFolderPath || activeFolderPath === prevTargetRef.current) return;
+    prevTargetRef.current = activeFolderPath;
+    const toOpen = selectedFolder ? ancestorPaths(activeFolderPath) : [...ancestorPaths(activeFolderPath), activeFolderPath];
+    if (toOpen.length === 0) return;
+    setClosed((prev) => {
+      if (toOpen.every((p) => !prev.has(p))) return prev as Set<string>;
+      const next = new Set(prev);
+      for (const p of toOpen) next.delete(p);
+      return next;
+    });
+  }, [activeFolderPath, selectedFolder, setClosed]);
+
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
-  // -------- drag state
+  // -------- drag state (internal reorder/reparent + optional external card drop)
   const [dragging, setDragging] = useState<string | null>(null);
   const [dropAt, setDropAt] = useState<{ parent: string | null; beforeKey: string | null } | null>(null);
+  const [extDropFolder, setExtDropFolder] = useState<string | null>(null);
 
   const resetDrag = () => {
     setDragging(null);
     setDropAt(null);
+    setExtDropFolder(null);
   };
-  const drop = () => {
-    if (dragging && dropAt) ops.move({ key: dragging, parent: dropAt.parent, beforeKey: dropAt.beforeKey });
+  const dropInternal = () => {
+    if (dragging && dropAt && isValidMoveTarget(dragging, dropAt.parent)) {
+      ops.move({ key: dragging, parent: dropAt.parent, beforeKey: dropAt.beforeKey });
+    }
     resetDrag();
-  };
-  // rows stop propagation so the container's onDrop (empty-space → root) doesn't double-fire
-  const dropRow = (e: React.DragEvent) => {
-    e.stopPropagation();
-    drop();
   };
   const dragStart = (key: string) => (e: React.DragEvent) => {
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", key);
     setDragging(key);
   };
-  // top/bottom edge of a row → insert before/after it (within its own parent)
-  const edgeDrop = (parent: string | null, key: string, nextKey: string | null) => (e: React.DragEvent) => {
+
+  // top/bottom half of a leaf row → insert before/after it within its parent
+  const leafDragOver = (parent: string | null, key: string, nextKey: string | null) => (e: React.DragEvent) => {
+    if (!dragging || dragging === key || !isValidMoveTarget(dragging, parent)) return;
     e.preventDefault();
-    if (!dragging || dragging === key) return;
     const r = e.currentTarget.getBoundingClientRect();
     const before = e.clientY < r.top + r.height / 2;
     setDropAt({ parent, beforeKey: before ? key : nextKey });
   };
-  const dropStyle = (parent: string | null, key: string, nextKey: string | null) => {
-    if (!dragging || dropAt?.parent !== parent) return undefined;
-    if (dropAt.beforeKey === key) return { boxShadow: "inset 0 2px 0 var(--accent)" };
-    if (dropAt.beforeKey === null && nextKey === null) return { boxShadow: "inset 0 -2px 0 var(--accent)" };
-    return undefined;
+
+  const rowDropState = (parent: string | null, key: string, nextKey: string | null, folderPath?: string): DropState => {
+    if (folderPath !== undefined && extDropFolder === folderPath) return "inside";
+    if (!dragging || !dropAt) return null;
+    if (folderPath !== undefined && dropAt.parent === folderPath && dropAt.beforeKey === null) return "inside";
+    if (dropAt.parent !== parent) return null;
+    if (dropAt.beforeKey === key) return "before";
+    if (dropAt.beforeKey === null && nextKey === null) return "after";
+    return null;
   };
-  const insideStyle = (path: string) =>
-    dragging && dropAt?.parent === path && dropAt.beforeKey === null
-      ? { background: "var(--accent-soft)", outline: "1px solid var(--accent)" }
-      : undefined;
 
   const folderMenu = (path: string): MenuItem[] => [
     { label: "New folder…", onClick: () => setPrompt({ kind: "newFolder", parent: path }) },
@@ -105,119 +168,167 @@ export function FolderTree<L extends TreeLeaf>({
       if (!isFolder(n)) {
         const selected = isSelected?.(n) ?? false;
         const count = leafCount?.(n);
+        const menuItems = leafMenu?.(n);
         return (
-          <div
+          <TreeRow
             key={key}
-            className={`trow ${selected ? "sel" : ""}`}
+            name={n.name}
+            selected={selected}
+            expandable={false}
+            onSelect={() => onOpen?.(n)}
+            count={count}
+            onContext={menuItems ? (x, y) => setMenu({ x, y, items: menuItems }) : undefined}
             draggable
+            dragging={dragging === key}
+            dropState={rowDropState(parent, key, next)}
             onDragStart={dragStart(key)}
             onDragEnd={resetDrag}
-            onDragOver={edgeDrop(parent, key, next)}
-            onDrop={dropRow}
-            style={dropStyle(parent, key, next)}
-            onContextMenu={(e) => {
-              e.preventDefault();
+            onDragOver={leafDragOver(parent, key, next)}
+            onDrop={(e) => {
               e.stopPropagation();
-              setMenu({ x: e.clientX, y: e.clientY, items: leafMenu(n) });
+              dropInternal();
             }}
-          >
-            <span className="caret" />
-            <button type="button" className="tree-select" aria-current={selected ? "true" : undefined} onClick={() => onOpen(n)}>{n.name}</button>
-            {count !== undefined && <span className="count">{count}</span>}
-            <button type="button" className="tree-actions" aria-label={`Actions for ${n.name}`} onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              setMenu({ x: r.left, y: r.bottom, items: leafMenu(n) });
-            }}><Icon name="more" /></button>
-          </div>
+          />
         );
       }
+
       const path = parent ? `${parent}/${n.name}` : n.name;
-      const open = !closed.has(path);
+      const hasChildren = n.children.length > 0;
+      const expandable = folderOnly ? hasChildren : true;
+      const open = expandable && !closed.has(path);
+      const count = folderCount ? folderCount(n, path) : n.children.length;
+      const isFolderSelected = selectedFolder === path;
+
       return (
         <div key={key}>
-          <div
-            className="trow"
+          <TreeRow
+            name={n.name}
+            tooltip={path}
+            selected={isFolderSelected}
+            expandable={expandable}
+            expanded={open}
+            onToggle={() => toggleFolder(path)}
+            onSelect={() => (onSelectFolder ? onSelectFolder(path) : toggleFolder(path))}
+            leading={<span className="tree-icon"><Icon name="folder" size={14} /></span>}
+            count={count}
+            onContext={(x, y) => setMenu({ x, y, items: folderMenu(path) })}
             draggable
+            dragging={dragging === key}
+            dropState={rowDropState(parent, key, next, path)}
             onDragStart={dragStart(key)}
             onDragEnd={resetDrag}
             onDragOver={(e) => {
-              e.preventDefault();
-              if (!dragging) return;
+              if (!dragging && externalDrop?.canDrop(e)) {
+                e.preventDefault();
+                setExtDropFolder(path);
+                return;
+              }
+              if (!dragging || dragging === key) return;
               const r = e.currentTarget.getBoundingClientRect();
               const rel = (e.clientY - r.top) / r.height;
-              // middle band → drop inside the folder; edges → reorder at this level
-              if (rel > 0.3 && rel < 0.7) setDropAt({ parent: path, beforeKey: null });
-              else setDropAt({ parent, beforeKey: rel <= 0.3 ? key : next });
+              if (rel > 0.3 && rel < 0.7) {
+                if (!isValidMoveTarget(dragging, path)) return;
+                e.preventDefault();
+                setDropAt({ parent: path, beforeKey: null });
+              } else {
+                if (!isValidMoveTarget(dragging, parent)) return;
+                e.preventDefault();
+                setDropAt({ parent, beforeKey: rel <= 0.3 ? key : next });
+              }
             }}
-            onDrop={dropRow}
-            style={{ ...dropStyle(parent, key, next), ...insideStyle(path) }}
-            onContextMenu={(e) => {
-              e.preventDefault();
+            onDragLeave={() => {
+              setExtDropFolder((cur) => (cur === path ? null : cur));
+            }}
+            onDrop={(e) => {
               e.stopPropagation();
-              setMenu({ x: e.clientX, y: e.clientY, items: folderMenu(path) });
+              if (!dragging && externalDrop?.canDrop(e)) {
+                e.preventDefault();
+                setExtDropFolder(null);
+                externalDrop.onDrop(e, path);
+                return;
+              }
+              dropInternal();
             }}
-          >
-            <button type="button" className="caret" aria-label={`${open ? "Collapse" : "Expand"} ${n.name}`} aria-expanded={open} onClick={() => toggleFolder(path)}>{open ? "▾" : "▸"}</button>
-            <button type="button" className="tree-select" onClick={() => toggleFolder(path)}>{n.name}</button>
-            <span className="count">{n.children.length}</span>
-            <button type="button" className="tree-actions" aria-label={`Actions for ${n.name}`} onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              setMenu({ x: r.left, y: r.bottom, items: folderMenu(path) });
-            }}><Icon name="more" /></button>
-          </div>
+          />
           {open && (
             <div className="tkids">
-              {n.children.length > 0
-                ? renderNodes(n.children, path)
-                : (
-                  <div
-                    className="trow text-fg-subtle text-xs"
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      if (dragging) setDropAt({ parent: path, beforeKey: null });
-                    }}
-                    onDrop={dropRow}
-                  >
-                    Drop here
-                  </div>
-                )}
+              {hasChildren ? (
+                renderNodes(n.children, path)
+              ) : (
+                <div
+                  className={`tree-empty-drop${dragging && dropAt?.parent === path && dropAt.beforeKey === null ? " drop-inside" : ""}`}
+                  onDragOver={(e) => {
+                    if (!dragging || !isValidMoveTarget(dragging, path)) return;
+                    e.preventDefault();
+                    setDropAt({ parent: path, beforeKey: null });
+                  }}
+                  onDrop={(e) => {
+                    e.stopPropagation();
+                    dropInternal();
+                  }}
+                >
+                  Drop here
+                </div>
+              )}
             </div>
           )}
         </div>
       );
     });
 
+  const activeNewFolderParent = prompt?.kind === "newFolder" ? prompt.parent : newFolderOpen ? null : undefined;
+  const closeNewFolder = () => {
+    setPrompt(null);
+    onNewFolderClose?.();
+  };
+
   return (
     <div
       className="flex-1 px-2 pb-4"
       onContextMenu={(e) => {
         e.preventDefault();
-        setMenu({ x: e.clientX, y: e.clientY, items: [{ label: "New folder", onClick: () => setPrompt({ kind: "newFolder", parent: null }) }] });
+        setMenu({ x: e.clientX, y: e.clientY, items: [{ label: "New folder…", onClick: () => setPrompt({ kind: "newFolder", parent: null }) }] });
       }}
       onDragOver={(e) => {
-        // empty space (not a row) → append to root
-        if (e.target === e.currentTarget) {
+        if (e.target !== e.currentTarget) return;
+        if (!dragging && externalDrop?.canDrop(e)) {
+          e.preventDefault();
+          setExtDropFolder(null);
+          return;
+        }
+        if (dragging) {
           e.preventDefault();
           setDropAt({ parent: null, beforeKey: null });
         }
       }}
-      onDrop={drop}
+      onDrop={(e) => {
+        if (!dragging && externalDrop?.canDrop(e)) {
+          e.preventDefault();
+          setExtDropFolder(null);
+          externalDrop.onDrop(e, null);
+          return;
+        }
+        dropInternal();
+      }}
       onDragLeave={(e) => {
-        if (e.target === e.currentTarget) setDropAt(null);
+        if (e.target === e.currentTarget) {
+          setDropAt(null);
+          setExtDropFolder(null);
+        }
       }}
     >
+      {header}
       {renderNodes(nodes, null)}
-      <button type="button" className="btn mt-2" onClick={() => setPrompt({ kind: "newFolder", parent: null })}>+ New folder</button>
       {nodes.length === 0 && empty}
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
 
-      {prompt?.kind === "newFolder" && (
+      {activeNewFolderParent !== undefined && (
         <PromptDialog
           title="New folder"
           label="Folder name"
-          onSubmit={(name) => ops.createFolder({ name, parent: prompt.parent })}
-          onClose={() => setPrompt(null)}
+          onSubmit={(name) => ops.createFolder({ name, parent: activeNewFolderParent })}
+          onClose={closeNewFolder}
         />
       )}
       {prompt?.kind === "renameFolder" && (
@@ -232,7 +343,11 @@ export function FolderTree<L extends TreeLeaf>({
       {confirmDelete !== null && (
         <ConfirmDialog
           title="Delete folder"
-          body={<>Delete <b>{confirmDelete}</b>? Contents move up to the parent folder.</>}
+          body={
+            deleteFolderBody
+              ? deleteFolderBody(confirmDelete)
+              : <>Delete <b>{confirmDelete}</b>? Contents move up to the parent folder.</>
+          }
           confirmLabel="Delete"
           danger
           onConfirm={() => ops.deleteFolder({ path: confirmDelete })}

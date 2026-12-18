@@ -3,8 +3,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { api } from "refr/trpc/react";
-import { ConfirmDialog, Dialog, PromptDialog } from "refr/app/_components/dialog";
-import { SidePanel } from "refr/app/_components/side-panel";
+import { ConfirmDialog, Dialog } from "refr/app/_components/dialog";
+import { NewFolderButton, SidePanel } from "refr/app/_components/side-panel";
+import { FolderTree } from "refr/app/_components/folder-tree";
+import { TreeRow } from "refr/app/_components/tree-row";
 import { ContextMenu } from "refr/app/_components/context-menu";
 import { MAX_PALETTE_COLORS, contrast, exportPng, normalizeHex, reorderColor } from "refr/lib/palette-colors";
 import { exportAse, exportGpl, exportProcreateSwatches } from "refr/lib/palette-exports";
@@ -35,19 +37,20 @@ export default function PalettesPage() {
   const [menu, setMenu] = useState<{ p: { name: string; folder: string }; x: number; y: number } | null>(null);
   const [deleteOf, setDeleteOf] = useState<{ name: string; folder: string } | null>(null);
   const [moveOf, setMoveOf] = useState<{ name: string; folder: string } | null>(null);
-  const [newFolder, setNewFolder] = useState(false);
-  const [folderMenu, setFolderMenu] = useState<{ folder: string; x: number; y: number } | null>(null);
-  const [renameFolderOf, setRenameFolderOf] = useState<string | null>(null);
-  const [deleteFolderOf, setDeleteFolderOf] = useState<string | null>(null);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [filter, setFilter] = useState("");
-  const [dropOn, setDropOn] = useState<string | null>(null);
+  const [dropOnUnfiled, setDropOnUnfiled] = useState(false);
   const dragPal = useRef<{ name: string; folder: string } | null>(null);
   // the card being dragged, dimmed like a queue tile during drag-reorder
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
 
   const utils = api.useUtils();
   const palettes = api.palettes.list.useQuery();
-  const invalidate = () => void utils.palettes.list.invalidate();
+  const folderTree = api.palettes.tree.useQuery();
+  const invalidate = () => {
+    void utils.palettes.list.invalidate();
+    void utils.palettes.tree.invalidate();
+  };
   const extract = api.palettes.extract.useMutation();
   const save = api.palettes.save.useMutation({ onSuccess: invalidate });
   const del = api.palettes.delete.useMutation({ onSuccess: invalidate });
@@ -56,9 +59,13 @@ export default function PalettesPage() {
   const createFolder = api.palettes.createFolder.useMutation({ onSuccess: invalidate });
   const renameFolder = api.palettes.renameFolder.useMutation({ onSuccess: invalidate });
   const deleteFolder = api.palettes.deleteFolder.useMutation({ onSuccess: invalidate });
+  const moveFolder = api.palettes.moveFolder.useMutation({ onSuccess: invalidate });
 
   const items = palettes.data?.items ?? [];
   const folders = palettes.data?.folders ?? [];
+  const folderCounts = new Map<string, number>();
+  for (const p of items) folderCounts.set(p.folder, (folderCounts.get(p.folder) ?? 0) + 1);
+  const unfiledCount = folderCounts.get("") ?? 0;
 
   // context action from grids: /palettes?extract=<fileId>. The param is dropped once
   // handled so refresh / back-navigation doesn't re-extract and reopen the editor.
@@ -89,60 +96,94 @@ export default function PalettesPage() {
     router.push(`/search?q=${encodeURIComponent(JSON.stringify(tokens))}`);
   };
 
-  // drag a palette card onto a sidebar folder row to move it
-  const dropProps = (toFolder: string) => ({
-    onDragOver: (e: React.DragEvent) => {
-      if (!e.dataTransfer.types.includes(PALETTE_DRAG)) return;
-      e.preventDefault();
-      setDropOn(toFolder);
-    },
-    onDragLeave: () => setDropOn((d) => (d === toFolder ? null : d)),
-    onDrop: (e: React.DragEvent) => {
-      const d = dragPal.current;
-      dragPal.current = null;
-      setDropOn(null);
-      if (!e.dataTransfer.types.includes(PALETTE_DRAG)) return;
-      e.preventDefault();
-      if (d && d.folder !== toFolder) move.mutate({ name: d.name, fromFolder: d.folder, toFolder });
-    },
-  });
+  // drag a palette card onto Unfiled or any sidebar folder row to move it
+  const dropPaletteInto = (toFolder: string) => {
+    const d = dragPal.current;
+    dragPal.current = null;
+    setDropOnUnfiled(false);
+    if (d && d.folder !== toFolder) move.mutate({ name: d.name, fromFolder: d.folder, toFolder });
+  };
 
-  // folders under `root` (or root itself) follow a rename/delete of root
+  // folders under `root` (or root itself) follow a rename/move/delete of root
   const under = (f: string, root: string) => f === root || f.startsWith(root + "/");
 
   return (
     <div className="flex min-h-0 flex-1">
-      <SidePanel head={<>
-          <h2 className="text-[13px] font-semibold">Folders</h2>
-          <button className="btn" style={{ padding: "3px 8px", fontSize: 12 }} title="New folder" onClick={() => setNewFolder(true)}>
-            + Folder
-          </button>
-        </>}>
-        <div className="flex-1 px-2 pb-4">
-          <div className={`trow ${folder === null ? "sel" : ""}`} onClick={() => setFolder(null)}>
-            All palettes
-            <span className="count">{items.length}</span>
-          </div>
-          <div className={`trow ${folder === "" ? "sel" : ""} ${dropOn === "" ? "drop" : ""}`} onClick={() => setFolder("")} {...dropProps("")}>
-            Unfiled
-          </div>
-          {folders.map((f) => (
-            <div
-              key={f}
-              className={`trow ${folder === f ? "sel" : ""} ${dropOn === f ? "drop" : ""}`}
-              style={{ paddingLeft: 8 + 14 * (f.split("/").length - 1) }}
-              title={f}
-              onClick={() => setFolder(f)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setFolderMenu({ folder: f, x: e.clientX, y: e.clientY });
-              }}
-              {...dropProps(f)}
-            >
-              {f.split("/").pop()}
-            </div>
-          ))}
-        </div>
+      <SidePanel
+        title="Palettes"
+        actions={<NewFolderButton onClick={() => setNewFolderOpen(true)} />}
+      >
+        <FolderTree
+          nodes={folderTree.data ?? []}
+          storageKey="palettes"
+          folderOnly
+          selectedFolder={folder && folder !== "" ? folder : null}
+          onSelectFolder={(path) => setFolder(path)}
+          folderCount={(_f, path) => folderCounts.get(path) ?? 0}
+          newFolderOpen={newFolderOpen}
+          onNewFolderClose={() => setNewFolderOpen(false)}
+          deleteFolderBody={(path) => (
+            <>Delete folder <b>{path}</b>? Its palettes (including subfolders) move to unfiled.</>
+          )}
+          ops={{
+            move: (v) =>
+              moveFolder.mutate(v, {
+                onSuccess: (moved) => {
+                  if (!moved || moved.from === moved.to) return;
+                  setFolder((cur) => (cur !== null && under(cur, moved.from) ? moved.to + cur.slice(moved.from.length) : cur));
+                },
+              }),
+            createFolder: (v) => createFolder.mutate(v),
+            renameFolder: (v) =>
+              renameFolder.mutate(v, {
+                onSuccess: (to) => {
+                  setFolder((cur) => (cur !== null && under(cur, v.path) ? to + cur.slice(v.path.length) : cur));
+                },
+              }),
+            deleteFolder: (v) =>
+              deleteFolder.mutate(v, {
+                onSuccess: () => {
+                  setFolder((cur) => (cur !== null && under(cur, v.path) ? "" : cur));
+                },
+              }),
+          }}
+          externalDrop={{
+            canDrop: (e) => e.dataTransfer.types.includes(PALETTE_DRAG),
+            onDrop: (_e, targetFolder) => dropPaletteInto(targetFolder ?? ""),
+          }}
+          header={
+            <>
+              <TreeRow
+                name="All palettes"
+                selected={folder === null}
+                onSelect={() => setFolder(null)}
+                count={items.length}
+                scrollSelectedIntoView={false}
+              />
+              <TreeRow
+                name="Unfiled"
+                selected={folder === ""}
+                onSelect={() => setFolder("")}
+                count={unfiledCount}
+                dropState={dropOnUnfiled ? "inside" : null}
+                scrollSelectedIntoView={false}
+                onDragOver={(e) => {
+                  if (!e.dataTransfer.types.includes(PALETTE_DRAG)) return;
+                  e.preventDefault();
+                  setDropOnUnfiled(true);
+                }}
+                onDragLeave={() => setDropOnUnfiled(false)}
+                onDrop={(e) => {
+                  e.stopPropagation();
+                  if (!e.dataTransfer.types.includes(PALETTE_DRAG)) return;
+                  e.preventDefault();
+                  dropPaletteInto("");
+                }}
+              />
+              {(folderTree.data?.length ?? 0) > 0 && <div className="tree-divider" />}
+            </>
+          }
+        />
       </SidePanel>
 
       <main className="scroll-thin min-w-0 flex-1 overflow-y-auto p-6">
@@ -183,7 +224,7 @@ export default function PalettesPage() {
                 setTranslucentDragImage(e);
                 setDraggingKey(`${p.folder}/${p.name}`);
               }}
-              onDragEnd={() => { dragPal.current = null; setDropOn(null); setDraggingKey(null); }}
+              onDragEnd={() => { dragPal.current = null; setDropOnUnfiled(false); setDraggingKey(null); }}
               onDoubleClick={() => open(p)}
               onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) open(p); }}
               onContextMenu={(e) => {
@@ -282,55 +323,6 @@ export default function PalettesPage() {
           danger
           onConfirm={() => del.mutate(deleteOf)}
           onClose={() => setDeleteOf(null)}
-        />
-      )}
-      {newFolder && (
-        <PromptDialog
-          title="New folder"
-          label="Folder name (use / for nesting)"
-          onSubmit={(f) => createFolder.mutate({ folder: f })}
-          onClose={() => setNewFolder(false)}
-        />
-      )}
-      {folderMenu && (
-        <ContextMenu
-          x={folderMenu.x}
-          y={folderMenu.y}
-          onClose={() => setFolderMenu(null)}
-          items={[
-            { label: "Rename…", onClick: () => setRenameFolderOf(folderMenu.folder) },
-            { label: "Delete…", onClick: () => setDeleteFolderOf(folderMenu.folder), danger: true },
-          ]}
-        />
-      )}
-      {renameFolderOf && (
-        <PromptDialog
-          title="Rename folder"
-          label="New name (use / for nesting)"
-          initial={renameFolderOf}
-          onSubmit={(to) => {
-            const from = renameFolderOf;
-            // follow the selection only once the rename actually happened
-            renameFolder.mutate({ from, to }, {
-              onSuccess: () => setFolder((cur) => (cur !== null && under(cur, from) ? to + cur.slice(from.length) : cur)),
-            });
-          }}
-          onClose={() => setRenameFolderOf(null)}
-        />
-      )}
-      {deleteFolderOf && (
-        <ConfirmDialog
-          title="Delete folder"
-          body={<>Delete folder <b>{deleteFolderOf}</b>? Its palettes (including subfolders) move to unfiled.</>}
-          confirmLabel="Delete"
-          danger
-          onConfirm={() => {
-            const f = deleteFolderOf;
-            deleteFolder.mutate({ folder: f }, {
-              onSuccess: () => setFolder((cur) => (cur !== null && under(cur, f) ? "" : cur)),
-            });
-          }}
-          onClose={() => setDeleteFolderOf(null)}
         />
       )}
     </div>

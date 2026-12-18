@@ -23,10 +23,14 @@ export const paths = {
   secret: path.join(DATA_DIR, ".secret"),
   thumbnails: path.join(DATA_DIR, "thumbnails"),
   queues: path.join(DATA_DIR, "queues"),
+  /** sidebar folder tree + order of saved queues in queues/ */
+  queuesIndex: path.join(DATA_DIR, "queues.json"),
   sessions: path.join(DATA_DIR, "sessions"),
   searches: path.join(DATA_DIR, "searches"),
   searchesIndex: path.join(DATA_DIR, "searches.json"),
   palettes: path.join(DATA_DIR, "palettes"),
+  /** sidebar folder order of directories under palettes/ */
+  palettesIndex: path.join(DATA_DIR, "palettes.json"),
   boards: path.join(DATA_DIR, "boards"),
   /** sidebar folder tree + order of the boards in boards/ */
   boardsIndex: path.join(DATA_DIR, "boards.json"),

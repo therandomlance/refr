@@ -26,7 +26,7 @@ vi.mock("react/jsx-dev-runtime", async (original) => {
   return { ...runtime, jsxDEV: capture };
 });
 vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams(), useRouter: () => ({ replace: vi.fn() }) }));
-vi.mock("refr/app/_components/side-panel", () => ({ SidePanel: () => null }));
+vi.mock("refr/app/_components/side-panel", () => ({ SidePanel: () => null, NewFolderButton: () => null }));
 vi.mock("refr/app/_components/dialog", () => ({
   Dialog: ({ children }: { children: React.ReactNode }) => children,
   ConfirmDialog: () => null,
@@ -38,10 +38,12 @@ vi.mock("refr/trpc/react", () => {
     useUtils: () => ({}),
     palettes: {
       list: { useQuery: () => ({ data: { items: [], folders: [] } }) },
+      tree: { useQuery: () => ({ data: [] }) },
       save: { useMutation: () => ({ ...mutation(), mutateAsync: state.save }) },
       delete: { useMutation: () => ({ ...mutation(), mutateAsync: state.remove }) },
       extract: { useMutation: mutation }, move: { useMutation: mutation },
-      createFolder: { useMutation: mutation }, renameFolder: { useMutation: mutation }, deleteFolder: { useMutation: mutation },
+      createFolder: { useMutation: mutation }, renameFolder: { useMutation: mutation },
+      deleteFolder: { useMutation: mutation }, moveFolder: { useMutation: mutation },
     },
   } };
 });

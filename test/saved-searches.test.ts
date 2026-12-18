@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  ancestorPaths,
+  folderPathOfLeaf,
+  isValidMoveTarget,
+  reconcileFolders,
+  type FolderOnlyNode,
+} from "refr/lib/folder-tree";
+import {
   childrenAt,
   locateFolder,
   moveNode,
@@ -69,5 +76,35 @@ describe("tree helpers", () => {
     expect(locateFolder(items, "F1/Nope")).toBeNull();
     expect(names(childrenAt(items, "F1")!)).toEqual(["[F2:deep]", "kid"]);
     expect(names(childrenAt(items, null)!)).toEqual(["[F1:[F2:deep],kid]", "root"]);
+  });
+
+  it("validates move targets against self and descendants", () => {
+    expect(isValidMoveTarget("f:A", null)).toBe(true);
+    expect(isValidMoveTarget("f:A", "B")).toBe(true);
+    expect(isValidMoveTarget("f:A", "AB")).toBe(true);
+    expect(isValidMoveTarget("f:A", "A")).toBe(false);
+    expect(isValidMoveTarget("f:A", "A/B")).toBe(false);
+    expect(isValidMoveTarget("s:A", "A")).toBe(true);
+  });
+
+  it("computes ancestor paths and leaf parent paths", () => {
+    expect(ancestorPaths("a")).toEqual([]);
+    expect(ancestorPaths("a/b/c")).toEqual(["a", "a/b"]);
+    expect(folderPathOfLeaf(items, "deep")).toBe("F1/F2");
+    expect(folderPathOfLeaf(items, "kid")).toBe("F1");
+    expect(folderPathOfLeaf(items, "root")).toBeNull();
+    expect(folderPathOfLeaf(items, "missing")).toBeNull();
+  });
+
+  it("reconciles folder-only trees with disk paths while keeping custom order", () => {
+    const stored: FolderOnlyNode[] = [
+      { t: "folder", name: "Warm", children: [{ t: "folder", name: "Skin", children: [] }] },
+      { t: "folder", name: "Gone", children: [] },
+      { t: "folder", name: "Cool", children: [] },
+    ];
+    const reconciled = reconcileFolders(stored, ["Cool", "Warm", "Warm/Skin", "Warm/Sunset", "Added/Deep"]);
+    const shape = (ns: FolderOnlyNode[]): string[] =>
+      ns.map((n) => `[${n.name}:${shape(n.children as FolderOnlyNode[]).join(",")}]`);
+    expect(shape(reconciled)).toEqual(["[Warm:[Skin:],[Sunset:]]", "[Cool:]", "[Added:[Deep:]]"]);
   });
 });

@@ -6,12 +6,44 @@ import { usePersistentBoolean } from "refr/lib/persistent-state";
 import { NARROW_MAX_WIDTH } from "refr/lib/media-query";
 import { Icon } from "./icon";
 
+/** Compact 28×28 header button for creating a root folder in a sidebar tree. */
+export function NewFolderButton({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
+  return (
+    <button
+      type="button"
+      className="rail-btn sidepanel-icon-btn"
+      title="New folder"
+      aria-label="New folder"
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <Icon name="folder-plus" size={16} />
+    </button>
+  );
+}
+
 /** Collapsible left sidebar. Collapsed = slim expand strip.
  *  ponytail: on narrow screens (<=960px) the open state is a fixed drawer with a backdrop;
  *  on desktop it stays in-flow. State persists independently for each app section. */
-export function SidePanel({ head, children }: { head: React.ReactNode; children: React.ReactNode }) {
+export function SidePanel({
+  head,
+  title,
+  actions,
+  children,
+}: {
+  head?: React.ReactNode;
+  title?: string;
+  actions?: React.ReactNode;
+  children: React.ReactNode;
+}) {
   const page = usePathname().split("/")[1] ?? "browse";
-  return <PageSidePanel key={page} page={page} head={head}>{children}</PageSidePanel>;
+  const resolvedHead = head ?? (
+    <>
+      {title && <h2 className="truncate text-[13px] font-semibold">{title}</h2>}
+      {actions && <div className="sidepanel-head-actions">{actions}</div>}
+    </>
+  );
+  return <PageSidePanel key={page} page={page} head={resolvedHead}>{children}</PageSidePanel>;
 }
 
 function PageSidePanel({ page, head, children }: { page: string; head: React.ReactNode; children: React.ReactNode }) {
@@ -38,8 +70,8 @@ function PageSidePanel({ page, head, children }: { page: string; head: React.Rea
         className="sidepanel-collapsed flex w-9 flex-none flex-col items-center pt-4"
       >
         <button
-          className="rail-btn"
-          style={{ width: 28, height: 28 }}
+          type="button"
+          className="rail-btn sidepanel-icon-btn"
           title="Show sidebar"
           aria-label="Show sidebar"
           onClick={() => setOpen(true)}
@@ -60,8 +92,8 @@ function PageSidePanel({ page, head, children }: { page: string; head: React.Rea
           <div className="flex items-center justify-between gap-2 px-4 pt-5 pb-3">
             <div className="flex min-w-0 flex-1 items-center justify-between gap-2">{head}</div>
             <button
-              className="rail-btn flex-none"
-              style={{ width: 28, height: 28 }}
+              type="button"
+              className="rail-btn sidepanel-icon-btn"
               title="Hide sidebar"
               aria-label="Hide sidebar"
               onClick={() => setOpen(false)}

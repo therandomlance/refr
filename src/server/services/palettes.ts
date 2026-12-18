@@ -6,6 +6,15 @@ import { paths } from "./dataDir";
 import { readJson, safeName, writeJson } from "./jsonStore";
 import { db } from "refr/server/db";
 import { MAX_PALETTE_COLORS } from "refr/lib/palette-colors";
+import {
+  addFolder,
+  cleanFolderName,
+  isValidMoveTarget,
+  moveNode,
+  reconcileFolders,
+  renameFolderIn,
+  type FolderOnlyNode,
+} from "refr/lib/folder-tree";
 
 export const paletteSchema = z.object({
   name: z.string().min(1),
@@ -122,6 +131,70 @@ export function deleteFolder(folder: string) {
     fs.rmSync(fileFor(p.folder, p.name), { force: true });
   }
   fs.rmSync(targetDir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- sidebar folder tree
+
+const folderNodeSchema: z.ZodType<FolderOnlyNode, z.ZodTypeDef, unknown> = z.lazy(() =>
+  z.object({ t: z.literal("folder"), name: z.string().min(1), children: z.array(folderNodeSchema) }),
+);
+const folderStoreSchema = z.object({ items: z.array(folderNodeSchema) });
+
+function persistTree(items: FolderOnlyNode[]) {
+  writeJson(paths.palettesIndex, { items });
+}
+
+/** Nested folder tree reconciled with directories under data/palettes/. */
+export function tree(): FolderOnlyNode[] {
+  const stored = readJson(paths.palettesIndex, folderStoreSchema)?.items ?? [];
+  return reconcileFolders(stored, list().folders);
+}
+
+export function createFolderIn(name: string, parent: string | null): string {
+  const seg = safeName(cleanFolderName(name));
+  const normParent = parent ? normFolder(parent) : "";
+  const full = normParent ? `${normParent}/${seg}` : seg;
+  const items = tree();
+  createFolder(full);
+  if (addFolder(items, seg, normParent || null)) persistTree(items);
+  return full;
+}
+
+export function renameFolderAt(folderPath: string, newName: string): string {
+  const from = normFolder(folderPath);
+  if (!from) throw new Error("invalid folder name");
+  const clean = safeName(cleanFolderName(newName));
+  const parent = from.includes("/") ? from.slice(0, from.lastIndexOf("/")) : "";
+  const to = parent ? `${parent}/${clean}` : clean;
+  if (from === to) return from;
+  const items = tree();
+  renameFolder(from, to);
+  if (renameFolderIn(items, from, clean)) persistTree(items);
+  return to;
+}
+
+export function deleteFolderAt(folderPath: string) {
+  deleteFolder(folderPath);
+  persistTree(tree());
+}
+
+/** Reorder a folder within its parent or reparent it on disk into another folder/root. */
+export function moveFolder(
+  key: string,
+  parent: string | null,
+  beforeKey: string | null,
+): { from: string; to: string } | null {
+  if (!key.startsWith("f:")) return null;
+  const from = normFolder(key.slice(2));
+  const normParent = parent ? normFolder(parent) : null;
+  if (!from || !isValidMoveTarget(`f:${from}`, normParent)) return null;
+  const leafName = from.split("/").pop()!;
+  const oldParent = from.includes("/") ? from.slice(0, from.lastIndexOf("/")) : null;
+  const to = normParent ? `${normParent}/${leafName}` : leafName;
+  const items = tree();
+  if (oldParent !== normParent) renameFolder(from, to);
+  persistTree(moveNode(items, `f:${from}`, normParent, beforeKey));
+  return { from, to };
 }
 
 // ---------------------------------------------------------------- extraction

@@ -75,3 +75,39 @@ export function usePersistentString<T extends string>(
   );
   return [value, update] as const;
 }
+
+/** A string set persisted as a JSON array in localStorage (SSR-safe). */
+export function usePersistentStringSet(
+  key: string | null,
+): readonly [ReadonlySet<string>, (updater: (prev: ReadonlySet<string>) => Set<string>) => void] {
+  const [value, setValue] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    if (!key) return;
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setValue(new Set(parsed.filter((v): v is string => typeof v === "string")));
+          return;
+        }
+      }
+      setValue(new Set());
+    } catch {
+      setValue(new Set());
+    }
+  }, [key]);
+  const update = useCallback(
+    (updater: (prev: ReadonlySet<string>) => Set<string>) => {
+      setValue((prev) => {
+        const next = updater(prev);
+        if (key) {
+          try { localStorage.setItem(key, JSON.stringify([...next])); } catch { /* ignore */ }
+        }
+        return next;
+      });
+    },
+    [key],
+  );
+  return [value, update] as const;
+}

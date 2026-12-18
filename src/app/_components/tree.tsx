@@ -1,8 +1,8 @@
 "use client";
 
 import { memo, useEffect, useRef, useState } from "react";
-import { Icon } from "./icon";
 import { thumbUrl } from "refr/lib/thumbs";
+import { TreeRow } from "./tree-row";
 
 export type TreeNodeData = {
   name: string; // display label
@@ -80,7 +80,6 @@ const TreeNode = memo(function TreeNode({
   const [children, setChildren] = useState<TreeNodeData[] | null>(node.children ?? null);
   const expandable = node.hasChildren !== false;
   const isSelected = selected === node.key;
-  const rowRef = useRef<HTMLDivElement>(null);
   const loadingRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -90,13 +89,6 @@ const TreeNode = memo(function TreeNode({
       mountedRef.current = false;
     };
   }, []);
-
-  // scroll the selected row into view once it mounts or becomes selected
-  useEffect(() => {
-    if (isSelected && rowRef.current) {
-      rowRef.current.scrollIntoView({ block: "nearest" });
-    }
-  }, [isSelected]);
 
   // auto-expand the selected node and its ancestors so the full path is
   // visible on page load / URL navigation
@@ -157,54 +149,32 @@ const TreeNode = memo(function TreeNode({
 
   return (
     <div>
-      <div
-        ref={rowRef}
-        className={`trow ${isSelected ? "sel" : ""}`}
-        onClick={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
-          onSelect(node.key);
-        }}
-        onContextMenu={(e) => {
-          if (!onContext) return;
-          e.preventDefault();
-          onContext(node.key, e.clientX, e.clientY);
-        }}
-      >
-        <button
-          type="button"
-          className="caret"
-          aria-label={`${open ? "Collapse" : "Expand"} ${node.name}`}
-          aria-expanded={expandable ? open : undefined}
-          disabled={!expandable}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (expandable) toggle();
-          }}
-        >
-          {expandable ? <Icon name={open ? "down" : "right"} /> : null}
-        </button>
-        <button
-          type="button"
-          className="tree-select"
-          title={node.tooltip ?? node.name}
-          onClick={() => onSelect(node.key)}
-          aria-current={isSelected ? "true" : undefined}
-        >
-          {node.thumbId && (
+      <TreeRow
+        name={node.name}
+        label={
+          node.autoLabel ? (
+            <>
+              <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>
+              {node.name}
+            </>
+          ) : undefined
+        }
+        tooltip={node.tooltip ?? node.name}
+        selected={isSelected}
+        expandable={expandable}
+        expanded={open}
+        onToggle={toggle}
+        onSelect={() => onSelect(node.key)}
+        leading={
+          node.thumbId ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={thumbUrl(node.thumbId)} alt="" className="tree-thumb" loading="lazy" decoding="async" />
-          )}
-          <span className={`min-w-0 truncate ${node.autoLabel ? "text-fg-muted" : ""}`}>
-            {node.autoLabel && <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>}
-            {node.name}
-          </span>
-        </button>
-        {node.count !== undefined && <span className="count">{node.count}</span>}
-        {onContext && <button type="button" className="tree-actions" aria-label={`Actions for ${node.name}`} onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          onContext(node.key, r.left, r.bottom);
-        }}><Icon name="more" /></button>}
-      </div>
+          ) : undefined
+        }
+        muted={node.autoLabel}
+        count={node.count}
+        onContext={onContext ? (x, y) => onContext(node.key, x, y) : undefined}
+      />
       {open && children && children.length > 0 && (
         <div className="tkids">
           {children.map((c) => (

@@ -7,6 +7,8 @@
 export type TreeLeaf = { t: string; name: string };
 export type TreeFolder<L extends TreeLeaf> = { t: "folder"; name: string; children: TreeNode<L>[] };
 export type TreeNode<L extends TreeLeaf> = L | TreeFolder<L>;
+/** Folder-only tree node (e.g. Palettes folder-filter sidebar). */
+export type FolderOnlyNode = TreeFolder<never>;
 
 export function isFolder<L extends TreeLeaf>(n: TreeNode<L>): n is TreeFolder<L> {
   return n.t === "folder";
@@ -41,6 +43,15 @@ export function locateFolder<L extends TreeLeaf>(
   return null;
 }
 
+/** False when dragging a folder onto itself or one of its descendants. */
+export function isValidMoveTarget(key: string, parent: string | null): boolean {
+  if (key.startsWith("f:") && parent !== null) {
+    const path = key.slice(2);
+    if (parent === path || parent.startsWith(path + "/")) return false;
+  }
+  return true;
+}
+
 /**
  * Remove `key` from the tree and re-insert it into `parent` (folder path, null
  * = root) immediately before `beforeKey`, or appended when `beforeKey` is
@@ -52,10 +63,7 @@ export function moveNode<L extends TreeLeaf>(
   parent: string | null,
   beforeKey: string | null,
 ): TreeNode<L>[] {
-  if (key.startsWith("f:") && parent !== null) {
-    const path = key.slice(2);
-    if (parent === path || parent.startsWith(path + "/")) return items;
-  }
+  if (!isValidMoveTarget(key, parent)) return items;
   const next = JSON.parse(JSON.stringify(items)) as TreeNode<L>[];
   const node = extractNode(next, key);
   if (!node) return items;
@@ -147,4 +155,75 @@ export function findLeaf<L extends TreeLeaf>(items: TreeNode<L>[], name: string)
     }
   }
   return null;
+}
+
+/** Ancestor folder paths for `folderPath` (strict ancestors only: `"a/b/c"` → `["a", "a/b"]`). */
+export function ancestorPaths(folderPath: string): string[] {
+  const parts = folderPath.split("/").filter(Boolean);
+  const out: string[] = [];
+  for (let i = 1; i < parts.length; i++) out.push(parts.slice(0, i).join("/"));
+  return out;
+}
+
+/** Parent folder path containing leaf `name` (`null` if at root or absent). */
+export function folderPathOfLeaf<L extends TreeLeaf>(items: TreeNode<L>[], name: string, parent: string | null = null): string | null {
+  for (const n of items) {
+    if (!isFolder(n)) {
+      if (n.name === name) return parent;
+    } else {
+      const path = parent ? `${parent}/${n.name}` : n.name;
+      const found = folderPathOfLeaf(n.children, name, path);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Reconcile a stored ordered folder-only tree with flat on-disk folder paths
+ * (e.g. `["a", "a/b", "c"]`). Keeps custom order for folders that still exist,
+ * drops removed ones, and appends newly discovered folders alphabetically
+ * under their parent. Pure.
+ */
+export function reconcileFolders(stored: FolderOnlyNode[], diskFolders: string[]): FolderOnlyNode[] {
+  const diskSet = new Set<string>();
+  for (const raw of diskFolders) {
+    const parts = raw.split("/").filter(Boolean);
+    for (let i = 1; i <= parts.length; i++) diskSet.add(parts.slice(0, i).join("/"));
+  }
+  const seen = new Set<string>();
+  const prune = (nodes: FolderOnlyNode[], parent: string | null): FolderOnlyNode[] => {
+    const out: FolderOnlyNode[] = [];
+    for (const n of nodes) {
+      if (!isFolder(n)) continue;
+      const full = parent ? `${parent}/${n.name}` : n.name;
+      if (!diskSet.has(full) || seen.has(full)) continue;
+      seen.add(full);
+      out.push({ t: "folder", name: n.name, children: prune(n.children, full) });
+    }
+    return out;
+  };
+  const root = prune(stored, null);
+  const ensure = (full: string): FolderOnlyNode => {
+    const parts = full.split("/");
+    let siblings = root;
+    let cur = "";
+    let node!: FolderOnlyNode;
+    for (const seg of parts) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      let existing = siblings.find((n) => n.name === seg);
+      if (!existing) {
+        existing = { t: "folder", name: seg, children: [] };
+        siblings.push(existing);
+        seen.add(cur);
+      }
+      node = existing;
+      siblings = existing.children;
+    }
+    return node;
+  };
+  for (const full of [...diskSet].sort((a, b) => a.localeCompare(b))) {
+    if (!seen.has(full)) ensure(full);
+  }
+  return root;
 }

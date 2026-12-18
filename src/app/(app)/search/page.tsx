@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { api } from "refr/trpc/react";
 import { MediaGrid } from "refr/app/_components/media-grid";
-import { SidePanel } from "refr/app/_components/side-panel";
+import { NewFolderButton, SidePanel } from "refr/app/_components/side-panel";
 import { TagInput } from "refr/app/_components/tag-input";
 import { useFileContextMenu } from "refr/app/_components/file-menu";
 import { SavedSearches } from "refr/app/_components/saved-searches";
@@ -37,6 +37,7 @@ export default function SearchPage() {
   const skipAutoSortRef = useRef(false);
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [savePrompt, setSavePrompt] = useState(false);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
   const [pickerColors, setPickerColors] = useState<string[]>([]);
   const [customHex, setCustomHex] = useState("#e05a47");
@@ -280,12 +281,13 @@ export default function SearchPage() {
   return (
     <div className="flex min-h-0 flex-1">
       <SidePanel
-        head={
+        title="Saved searches"
+        actions={
           <>
-            <h2 className="text-[13px] font-semibold">Saved searches</h2>
-            <button className="btn" style={{ padding: "3px 10px", fontSize: 12 }} onClick={() => setSavePrompt(true)} disabled={tokens.length === 0} title={editingSaved ? "Save as a new search" : undefined}>
+            <button type="button" className="btn sm" onClick={() => setSavePrompt(true)} disabled={tokens.length === 0} title={editingSaved ? "Save as a new search" : undefined}>
               Save
             </button>
+            <NewFolderButton onClick={() => setNewFolderOpen(true)} />
           </>
         }
       >
@@ -309,6 +311,8 @@ export default function SearchPage() {
           }}
           editing={editingSaved}
           onRenamed={(oldName, newName) => setEditingSaved((cur) => (cur === oldName ? newName : cur))}
+          newFolderOpen={newFolderOpen}
+          onNewFolderClose={() => setNewFolderOpen(false)}
         />
       </SidePanel>
 

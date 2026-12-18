@@ -3,9 +3,10 @@
 import { useState } from "react";
 import { api } from "refr/trpc/react";
 import { MediaGrid } from "refr/app/_components/media-grid";
-import { SidePanel } from "refr/app/_components/side-panel";
+import { NewFolderButton, SidePanel } from "refr/app/_components/side-panel";
+import { FolderTree } from "refr/app/_components/folder-tree";
 import { useFileContextMenu } from "refr/app/_components/file-menu";
-import { ContextMenu } from "refr/app/_components/context-menu";
+import type { MenuItem } from "refr/app/_components/context-menu";
 import { ConfirmDialog, PromptDialog } from "refr/app/_components/dialog";
 import { moveQueueItems } from "refr/lib/queue-order";
 import { Icon } from "refr/app/_components/icon";
@@ -15,14 +16,21 @@ import { useReferenceWindow } from "refr/app/_components/reference-window";
 export default function QueuePage() {
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [savePrompt, setSavePrompt] = useState(false);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [clearConfirm, setClearConfirm] = useState(false);
   const [loadOf, setLoadOf] = useState<string | null>(null);
+  const [renameOf, setRenameOf] = useState<string | null>(null);
   const [deleteOf, setDeleteOf] = useState<string | null>(null);
-  const [savedMenu, setSavedMenu] = useState<{ name: string; x: number; y: number } | null>(null);
 
   const utils = api.useUtils();
   const queue = api.queue.get.useQuery();
-  const saved = api.queue.listSaved.useQuery();
+  const savedMeta = api.queue.listSavedMeta.useQuery();
+  const savedTree = api.queue.tree.useQuery();
+  const invalidateSaved = () => {
+    void utils.queue.tree.invalidate();
+    void utils.queue.listSavedMeta.invalidate();
+    void utils.queue.listSaved.invalidate();
+  };
   // optimistic: reorders show immediately instead of snapping back until the refetch
   const setQueue = api.queue.set.useMutation({
     onMutate: async ({ fileIds }) => {
@@ -35,9 +43,16 @@ export default function QueuePage() {
     onSettled: () => void utils.queue.get.invalidate(),
   });
   const clear = api.queue.clear.useMutation({ onSuccess: () => void utils.queue.get.invalidate() });
-  const save = api.queue.save.useMutation({ onSuccess: () => void utils.queue.listSaved.invalidate() });
+  const save = api.queue.save.useMutation({ onSuccess: invalidateSaved });
   const load = api.queue.load.useMutation({ onSuccess: () => void utils.queue.get.invalidate() });
-  const deleteSaved = api.queue.deleteSaved.useMutation({ onSuccess: () => void utils.queue.listSaved.invalidate() });
+  const renameSaved = api.queue.renameSaved.useMutation({ onSuccess: invalidateSaved });
+  const deleteSaved = api.queue.deleteSaved.useMutation({ onSuccess: invalidateSaved });
+
+  const invalidateTree = () => void utils.queue.tree.invalidate();
+  const moveM = api.queue.move.useMutation({ onSuccess: invalidateTree });
+  const createFolderM = api.queue.createFolder.useMutation({ onSuccess: invalidateTree });
+  const renameFolderM = api.queue.renameFolder.useMutation({ onSuccess: invalidateTree });
+  const deleteFolderM = api.queue.deleteFolder.useMutation({ onSuccess: invalidateTree });
 
   const ids = queue.data ?? [];
   const up = moveQueueItems(ids, selection, -1);
@@ -52,54 +67,76 @@ export default function QueuePage() {
     onReorder: (next) => setQueue.mutate({ fileIds: next }),
   });
 
+  const openSaved = (name: string) => {
+    if (ids.length > 0) setLoadOf(name);
+    else load.mutate({ name });
+  };
+
+  const counts = new Map((savedMeta.data ?? []).map((q) => [q.name, q.count]));
+  const queueMenu = (name: string): MenuItem[] => [
+    { label: "Load queue", onClick: () => openSaved(name) },
+    { label: "Rename…", onClick: () => setRenameOf(name) },
+    "sep",
+    { label: "Delete…", onClick: () => setDeleteOf(name), danger: true },
+  ];
+
   return (
     <div className="flex min-h-0 flex-1">
       <SidePanel
-        head={
-          <h2 className="text-[13px] font-semibold">Queue</h2>
+        title="Saved queues"
+        actions={
+          <>
+            <button type="button" className="btn sm" disabled={ids.length === 0} onClick={() => setSavePrompt(true)}>
+              Save
+            </button>
+            <NewFolderButton onClick={() => setNewFolderOpen(true)} />
+          </>
         }
       >
-        <div className="flex gap-2 px-4 pb-3">
-          <button className="btn flex-1" style={{ fontSize: 12 }} disabled={ids.length === 0} onClick={() => setSavePrompt(true)}>Save as…</button>
-          <button className="btn flex-1" style={{ fontSize: 12 }} disabled={ids.length === 0} onClick={() => setClearConfirm(true)}>Clear</button>
-        </div>
-        <div className="label px-4 pt-2 pb-1">
-          Saved queues
-        </div>
-        <div className="flex-1 px-2 pb-4">
-          {(saved.data ?? []).map((name) => (
-            <div
-              key={name}
-              className="trow"
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setSavedMenu({ name, x: e.clientX, y: e.clientY });
-              }}
-            >
-              <button type="button" className="tree-select" onClick={() => (ids.length > 0 ? setLoadOf(name) : load.mutate({ name }))}>{name}</button>
-              <button type="button" className="tree-actions" aria-label={`Actions for ${name}`} onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                setSavedMenu({ name, x: r.left, y: r.bottom });
-              }}><Icon name="more" /></button>
-            </div>
-          ))}
-          {saved.data?.length === 0 && (
-            <p className="px-2 text-xs text-fg-subtle">No saved queues.</p>
-          )}
-        </div>
+        <FolderTree
+          nodes={savedTree.data ?? []}
+          storageKey="queue"
+          ops={{
+            move: (v) => moveM.mutate(v),
+            createFolder: (v) => createFolderM.mutate(v),
+            renameFolder: (v) => renameFolderM.mutate(v),
+            deleteFolder: (v) => deleteFolderM.mutate(v),
+          }}
+          onOpen={(q) => openSaved(q.name)}
+          leafMenu={(q) => queueMenu(q.name)}
+          leafCount={(q) => counts.get(q.name)}
+          newFolderOpen={newFolderOpen}
+          onNewFolderClose={() => setNewFolderOpen(false)}
+          empty={
+            savedTree.data && (
+              <p className="px-2 text-xs text-fg-subtle">No saved queues.</p>
+            )
+          }
+        />
       </SidePanel>
 
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="page-header">
           <div><h1>Queue</h1><p>{ids.length} images</p></div>
-          <button
-            className="btn ml-auto"
-            disabled={ids.length === 0}
-            title={hasDocumentPip() ? "Open the queue in a window that stays on top of other apps" : "Open the queue in a separate window"}
-            onClick={openPopout}
-          >
-            <Icon name="popout" size={16} /> Pop out
-          </button>
+          <div className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              className="btn"
+              disabled={ids.length === 0}
+              onClick={() => setClearConfirm(true)}
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={ids.length === 0}
+              title={hasDocumentPip() ? "Open the queue in a window that stays on top of other apps" : "Open the queue in a separate window"}
+              onClick={openPopout}
+            >
+              <Icon name="popout" size={16} /> Pop out
+            </button>
+          </div>
         </header>
         <div className="flex flex-wrap items-center gap-2 px-4 py-2 text-xs text-fg-muted">
           <span>Select images to reorder. Drag or use:</span>
@@ -113,7 +150,7 @@ export default function QueuePage() {
           onContextMenu={fileMenu.open}
           onFileKey={fileMenu.handleKey}
           onReorder={(next) => setQueue.mutate({ fileIds: next })}
-            emptyState="Queue is empty. Open an image’s actions menu elsewhere to add it."
+          emptyState="Queue is empty. Open an image’s actions menu elsewhere to add it."
         />
       </main>
 
@@ -145,12 +182,13 @@ export default function QueuePage() {
           onClose={() => setLoadOf(null)}
         />
       )}
-      {savedMenu && (
-        <ContextMenu
-          x={savedMenu.x}
-          y={savedMenu.y}
-          onClose={() => setSavedMenu(null)}
-          items={[{ label: "Delete…", onClick: () => setDeleteOf(savedMenu.name), danger: true }]}
+      {renameOf && (
+        <PromptDialog
+          title="Rename saved queue"
+          label="Queue name"
+          initial={renameOf}
+          onSubmit={(to) => renameSaved.mutate({ from: renameOf, to })}
+          onClose={() => setRenameOf(null)}
         />
       )}
       {deleteOf && (

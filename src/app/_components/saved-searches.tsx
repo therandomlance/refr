@@ -17,6 +17,8 @@ export function SavedSearches({
   onEdit,
   editing,
   onRenamed,
+  newFolderOpen,
+  onNewFolderClose,
 }: {
   nodes: SavedNode[];
   onOpen: (s: SavedSearchNode) => void;
@@ -25,6 +27,8 @@ export function SavedSearches({
   /** name of the search currently being edited (highlighted) */
   editing?: string | null;
   onRenamed?: (oldName: string, newName: string) => void;
+  newFolderOpen?: boolean;
+  onNewFolderClose?: () => void;
 }) {
   const utils = api.useUtils();
   const invalidate = () => void utils.searches.list.invalidate();
@@ -48,6 +52,7 @@ export function SavedSearches({
     <>
       <FolderTree
         nodes={nodes}
+        storageKey="searches"
         ops={{
           move: (v) => moveM.mutate(v),
           createFolder: (v) => createFolderM.mutate(v),
@@ -57,6 +62,9 @@ export function SavedSearches({
         onOpen={onOpen}
         leafMenu={searchMenu}
         isSelected={(s) => editing === s.name}
+        selectedLeafName={editing}
+        newFolderOpen={newFolderOpen}
+        onNewFolderClose={onNewFolderClose}
         empty={
           <p className="px-2 text-xs text-fg-subtle">
             No saved searches.
