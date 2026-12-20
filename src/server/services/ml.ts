@@ -64,7 +64,7 @@ type MlRuntime = {
 
 const globalForMl = globalThis as typeof globalThis & {
   refrMl?: MlRuntime;
-  refrEmbedJob?: { running: boolean; rerun?: boolean };
+  refrEmbedJob?: { running: boolean; rerun?: boolean; promise?: Promise<void> | null };
 };
 // Next's instrumentation and request graphs share the actual process owner.
 const runtime = globalForMl.refrMl ??= {
@@ -518,59 +518,73 @@ export async function bootMl() {
 const embedJob = globalForMl.refrEmbedJob ??= { running: false };
 
 /** Background: embed files lacking a current-model embedding, batches of 8 thumbnails. */
-export async function enqueueEmbeddings() {
-  if (!config.get().ml.enabled || thumbStatus().running) return;
+export function enqueueEmbeddings(): Promise<void> {
+  if (!config.get().ml.enabled || thumbStatus().running) return Promise.resolve();
   if (embedJob.running) {
     // the running pass's keyset cursor may already be past newly missing rows
     // (e.g. after reembedAll) — sweep again once it finishes
     embedJob.rerun = true;
-    return;
+    return Promise.resolve();
   }
   embedJob.running = true;
   embedJob.rerun = false;
-  try {
-    if (!(await isReady())) return;
-    const modelId = currentModelId();
-    // ponytail: keyset-page by f.id so a run of thumbless files can't stall the
-    // queue — they're skipped (continue), not aborted. Next boot retries them
-    // once their thumbnails exist. Batch is small (8) so search requests
-    // interleave with embedding batches at the sidecar.
-    let cursor = "";
-    for (;;) {
-      if (!(await isReady()) || thumbStatus().running) return;
-      const batch = await db.$queryRawUnsafe<{ fileId: string }[]>(
-        `SELECT f.id AS fileId FROM File f
-         LEFT JOIN FileEmbedding fe ON fe.fileId = f.id AND fe.model = ?
-         WHERE fe.fileId IS NULL AND f.id > ?
-         ORDER BY f.id LIMIT 8`,
-        modelId,
-        cursor,
-      );
-      if (batch.length === 0) return;
-      cursor = batch[batch.length - 1]!.fileId;
-      const withThumbs = batch.filter((b) => hasThumb(b.fileId));
-      if (withThumbs.length === 0) continue;
-      try {
-        const { vectors, kept } = await embedImages(withThumbs.map((b) => thumbPath(b.fileId)));
-        for (let i = 0; i < kept.length; i++) {
-          const fileId = withThumbs[kept[i]!]!.fileId;
-          await db.fileEmbedding.upsert({
-            where: { fileId },
-            create: { fileId, vector: vecToBytes(vectors[i]!), model: modelId },
-            update: { vector: vecToBytes(vectors[i]!), model: modelId },
-          });
+  const run = (async () => {
+    try {
+      do {
+        embedJob.rerun = false;
+        if (!config.get().ml.enabled || thumbStatus().running || !(await isReady())) return;
+        const modelId = currentModelId();
+        // ponytail: keyset-page by f.id so a run of thumbless files can't stall the
+        // queue — they're skipped (continue), not aborted. Next boot retries them
+        // once their thumbnails exist. Batch is small (8) so search requests
+        // interleave with embedding batches at the sidecar.
+        let cursor = "";
+        for (;;) {
+          if (!config.get().ml.enabled || !(await isReady()) || thumbStatus().running) return;
+          const batch = await db.$queryRawUnsafe<{ fileId: string }[]>(
+            `SELECT f.id AS fileId FROM File f
+             LEFT JOIN FileEmbedding fe ON fe.fileId = f.id AND fe.model = ?
+             WHERE fe.fileId IS NULL AND f.id > ?
+             ORDER BY f.id LIMIT 8`,
+            modelId,
+            cursor,
+          );
+          if (batch.length === 0) break;
+          cursor = batch[batch.length - 1]!.fileId;
+          const withThumbs = batch.filter((b) => hasThumb(b.fileId));
+          if (withThumbs.length === 0) continue;
+          try {
+            const { vectors, kept } = await embedImages(withThumbs.map((b) => thumbPath(b.fileId)));
+            for (let i = 0; i < kept.length; i++) {
+              const fileId = withThumbs[kept[i]!]!.fileId;
+              await db.fileEmbedding.upsert({
+                where: { fileId },
+                create: { fileId, vector: vecToBytes(vectors[i]!), model: modelId },
+                update: { vector: vecToBytes(vectors[i]!), model: modelId },
+              });
+            }
+          } catch {
+            return; // sidecar hiccup — next scan/boot retries
+          }
         }
-      } catch {
-        return; // sidecar hiccup — next scan/boot retries
-      }
-    }
-  } finally {
-    embedJob.running = false;
-    if (embedJob.rerun) {
+      } while (embedJob.rerun);
+    } finally {
+      embedJob.running = false;
       embedJob.rerun = false;
-      void enqueueEmbeddings();
+      embedJob.promise = null;
+      void enqueueTagVectors();
     }
-    void enqueueTagVectors();
+  })();
+  if (embedJob.running) embedJob.promise = run;
+  return run;
+}
+
+/** Kick off embeddings (or schedule a rerun if one is in flight) and wait for completion. */
+export async function waitForEmbeddings(): Promise<void> {
+  if (!config.get().ml.enabled || thumbStatus().running) return;
+  void enqueueEmbeddings();
+  while (embedJob.running && embedJob.promise) {
+    await embedJob.promise;
   }
 }
 

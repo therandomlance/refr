@@ -13,40 +13,65 @@ function msUntilNext(time: string): number {
   return next.getTime() - now.getTime();
 }
 
+const AUTO_CLUSTER_HOOK_KEY = "scheduler:autoCluster";
+
+/**
+ * Refresh canonical visual groups after a nightly scan once thumbnails and
+ * embeddings have settled. If thumbnails are still running, defers to thumb
+ * drain (re-deferring if thumbs restart mid-embedding) so newly scanned files
+ * are embedded before staleness is checked and visual groups are rebuilt.
+ */
+export async function refreshVisualGroupsAfterScan(): Promise<void> {
+  if (!get().ml.enabled || !get().ml.autoCluster) return;
+  const { thumbStatus, registerOnThumbDrain, unregisterOnThumbDrain } = await import("./thumbs");
+
+  if (thumbStatus().running) {
+    registerOnThumbDrain(AUTO_CLUSTER_HOOK_KEY, () => {
+      unregisterOnThumbDrain(AUTO_CLUSTER_HOOK_KEY);
+      void refreshVisualGroupsAfterScan().catch((e) =>
+        console.error("[scheduler] post-thumb visual groups refresh failed:", e),
+      );
+    });
+    return;
+  }
+
+  const { waitForEmbeddings } = await import("./ml");
+  await waitForEmbeddings();
+
+  if (!get().ml.enabled || !get().ml.autoCluster) return;
+  if (thumbStatus().running) {
+    // Thumbnails restarted while embeddings were running (pausing the embed pass);
+    // wait for this thumb pass to drain before rebuilding visual groups.
+    registerOnThumbDrain(AUTO_CLUSTER_HOOK_KEY, () => {
+      unregisterOnThumbDrain(AUTO_CLUSTER_HOOK_KEY);
+      void refreshVisualGroupsAfterScan().catch((e) =>
+        console.error("[scheduler] post-thumb visual groups refresh failed:", e),
+      );
+    });
+    return;
+  }
+
+  const { rebuildIfStale } = await import("./clusters");
+  await rebuildIfStale();
+}
+
+export async function runNightlyTasks(): Promise<void> {
+  await scanNow();
+  await refreshVisualGroupsAfterScan().catch((e) =>
+    console.error("[scheduler] visual groups refresh failed:", e),
+  );
+  if (!get().backup.enabled) return;
+  const { snapshotDb } = await import("./backup");
+  await snapshotDb();
+}
+
 function arm() {
   if (timer) clearTimeout(timer);
   timer = null;
   const scanTime = get().scanTime;
   if (!scanTime) return;
   timer = setTimeout(() => {
-    void scanNow()
-      .then(async () => {
-        if (get().ml.enabled && get().ml.autoCluster) {
-          const { thumbStatus, registerOnThumbDrain } = await import("./thumbs");
-          const { rebuildIfStale } = await import("./clusters");
-          if (thumbStatus().running) {
-            // New files from tonight's scan are still getting thumbnails/embeddings;
-            // refresh visual groups once the thumb drain + embedding pass finishes.
-            let fired = false;
-            registerOnThumbDrain("scheduler:autoCluster", () => {
-              if (fired) return;
-              fired = true;
-              void (async () => {
-                const { enqueueEmbeddings } = await import("./ml");
-                await enqueueEmbeddings();
-                if (get().ml.enabled && get().ml.autoCluster) {
-                  await rebuildIfStale();
-                }
-              })().catch((e) => console.error("[scheduler] post-thumb visual groups refresh failed:", e));
-            });
-          } else {
-            await rebuildIfStale().catch((e) => console.error("[scheduler] visual groups refresh failed:", e));
-          }
-        }
-        if (!get().backup.enabled) return;
-        const { snapshotDb } = await import("./backup");
-        await snapshotDb();
-      })
+    void runNightlyTasks()
       .catch((e) => console.error("[scheduler] nightly scan/backup failed:", e))
       .finally(arm);
   }, msUntilNext(scanTime));

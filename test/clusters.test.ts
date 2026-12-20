@@ -1,4 +1,19 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import type { ChildProcess } from "node:child_process";
+
+const spawnState = vi.hoisted(() => ({
+  handler: null as ((cmd: string, args: string[]) => ChildProcess) | null,
+}));
+
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: (cmd: string, args: string[] = [], opts?: Parameters<typeof actual.spawn>[2]) =>
+      spawnState.handler ? spawnState.handler(cmd, args) : opts ? actual.spawn(cmd, args, opts) : actual.spawn(cmd, args),
+  };
+});
 import { db } from "refr/server/db";
 import { initDataDir } from "refr/server/services/dataDir";
 import * as clusters from "refr/server/services/clusters";
@@ -540,6 +555,121 @@ describe("integrated visual groups", () => {
       expect(afterStrictness.staleStrictness).toBe(true);
     } finally {
       config.patch({ ml: prevMl });
+    }
+  });
+
+  it("rebuildIfStale skips when completely up to date and triggers even for a single newly embedded file", async () => {
+    const prevMl = config.get().ml;
+    const metaRow = await db.meta.findUnique({ where: { key: "visualClusters:meta" } });
+    const existsReal = fs.existsSync;
+    const readdirReal = fs.readdirSync;
+    // Stub ml/.venv readiness checks without needing a real Python venv.
+    const existsSpy = vi.spyOn(fs, "existsSync").mockImplementation((p) => {
+      const s = String(p);
+      if (s.includes("ml/.venv")) return true;
+      return existsReal(p);
+    });
+    const readdirSpy = vi.spyOn(fs, "readdirSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      if (String(p).endsWith("ml/.venv/lib")) return ["python3.12"];
+      return (readdirReal as (path: fs.PathLike, options?: unknown) => unknown)(p, opts);
+    }) as typeof fs.readdirSync);
+
+    const singleId = `${PREFIX}single_new`;
+    try {
+      config.patch({ ml: { enabled: true, autoCluster: true, clusterStrictness: "balanced" } });
+      const current = await clusters.summary();
+      // Mark meta as freshly built with exact current totalFiles and builtAt in the future -> 0 stale.
+      const freshMeta = {
+        model: MODEL,
+        strictness: "balanced",
+        builtAt: Date.now() + 60_000,
+        durationMs: 1200,
+        totalFiles: current.currentModelEmbedded,
+        clusteredFiles: 4,
+        unclusteredCount: Math.max(0, current.currentModelEmbedded - 4),
+        unclusteredPreviewIds: [],
+        groupCount: 3,
+        rootCount: 1,
+        levelCount: 2,
+      };
+      await db.meta.upsert({
+        where: { key: "visualClusters:meta" },
+        create: { key: "visualClusters:meta", value: JSON.stringify(freshMeta) },
+        update: { value: JSON.stringify(freshMeta) },
+      });
+
+      const freshSummary = await clusters.summary();
+      expect(freshSummary.staleCount).toBe(0);
+      expect(await clusters.rebuildIfStale()).toBe(false);
+
+      // Adding just 1 new visible embedded file makes staleCount === 1 (previously blocked by 5%/25 threshold).
+      await db.file.create({
+        data: { id: singleId, size: 100n, mtime: new Date(), width: 100, height: 100, mediaType: "image" },
+      });
+      await db.fileEmbedding.create({
+        data: { fileId: singleId, vector: fakeVec(3), model: MODEL },
+      });
+      const staleSummary = await clusters.summary();
+      expect(staleSummary.staleCount).toBe(1);
+
+      const { EventEmitter } = await import("node:events");
+      let spawnCount = 0;
+      const makeFakeChild = (mode: "done" | "error") => {
+        spawnCount++;
+        const child = Object.assign(new EventEmitter(), {
+          stdout: new EventEmitter(),
+          stderr: new EventEmitter(),
+          exitCode: null as number | null,
+          kill: vi.fn(() => true),
+        });
+        queueMicrotask(() => {
+          if (mode === "done") {
+            child.stdout.emit("data", Buffer.from(JSON.stringify({ type: "done", totalFiles: 7, groupCount: 3 }) + "\n"));
+            child.exitCode = 0;
+            child.emit("close", 0, null);
+          } else {
+            child.stdout.emit("data", Buffer.from(JSON.stringify({ type: "error", message: "boom" }) + "\n"));
+            child.exitCode = 1;
+            child.emit("close", 1, null);
+          }
+        });
+        return child as unknown as ChildProcess;
+      };
+
+      // Success path: rebuildIfStale() triggers for staleCount === 1 and returns true.
+      spawnState.handler = () => makeFakeChild("done");
+      expect(await clusters.rebuildIfStale()).toBe(true);
+      expect(spawnCount).toBe(1);
+      expect(clusters.jobStatus().stage).toBe("done");
+
+      // Error path: logs the failure and returns false.
+      spawnState.handler = () => makeFakeChild("error");
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await clusters.rebuildIfStale()).toBe(false);
+        expect(spawnCount).toBe(2);
+        expect(clusters.jobStatus().stage).toBe("error");
+        expect(errorSpy).toHaveBeenCalledWith(
+          "[clusters] nightly visual groups rebuild failed:",
+          "boom",
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    } finally {
+      spawnState.handler = null;
+      existsSpy.mockRestore();
+      readdirSpy.mockRestore();
+      config.patch({ ml: prevMl });
+      await db.fileEmbedding.deleteMany({ where: { fileId: singleId } });
+      await db.file.deleteMany({ where: { id: singleId } });
+      if (metaRow) {
+        await db.meta.upsert({
+          where: { key: "visualClusters:meta" },
+          create: { key: "visualClusters:meta", value: metaRow.value },
+          update: { value: metaRow.value },
+        });
+      }
     }
   });
 });

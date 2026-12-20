@@ -718,7 +718,7 @@ export async function rebuild(opts?: { strictness?: ClusterStrictness }): Promis
   return jobStatus();
 }
 
-/** Called after nightly scan when autoCluster is enabled. Only rebuilds when meaningfully stale. */
+/** Called after nightly scan when autoCluster is enabled. Rebuilds whenever visual groups are missing or stale. */
 export async function rebuildIfStale(): Promise<boolean> {
   if (runtime.running) return false;
   const cfg = config.get().ml;
@@ -726,15 +726,18 @@ export async function rebuildIfStale(): Promise<boolean> {
   const env = await readiness();
   if (!env.pythonExists || !env.evocInstalled || env.embeddedCount < MIN_CLUSTER_FILES) return false;
   const sum = await summary();
-  const minDelta = Math.max(25, Math.round(sum.totalFiles * 0.05));
-  const needsBuild = !sum.built || sum.staleModel || sum.staleStrictness || sum.staleCount >= minDelta;
+  const needsBuild = !sum.built || sum.staleModel || sum.staleStrictness || sum.staleCount > 0;
   if (!needsBuild) return false;
 
   await rebuild();
   if (runtime.running) {
     await new Promise<void>((resolve) => runtime.waiters.push(resolve));
   }
-  return runtime.error === null;
+  if (runtime.error) {
+    console.error("[clusters] nightly visual groups rebuild failed:", runtime.error);
+    return false;
+  }
+  return true;
 }
 
 export function cancelJob(): VisualGroupJobStatus {

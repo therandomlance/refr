@@ -90,6 +90,11 @@ export function registerOnThumbDrain(key: string, cb: () => void) {
   drainHooks.set(key, cb);
 }
 
+/** Remove a named drain callback. */
+export function unregisterOnThumbDrain(key: string) {
+  drainHooks.delete(key);
+}
+
 /** Process-wide queue progress, including work started by instrumentation. */
 export function thumbStatus() {
   return { running: worker.producers > 0 || queue.length > 0 || worker.workers > 0, pending: queue.length + worker.workers, processed: worker.processed, total: worker.total };
@@ -137,7 +142,7 @@ function notifyDrain() {
   if (!queue.length && !worker.workers) {
     if (worker.producers === 0) {
       worker.onDrain?.();
-      for (const hook of drainHooks.values()) hook();
+      for (const hook of [...drainHooks.values()]) hook();
     }
     for (const resolve of capacityWaiters.splice(0)) resolve();
   }
