@@ -14,41 +14,49 @@ function msUntilNext(time: string): number {
 }
 
 const AUTO_CLUSTER_HOOK_KEY = "scheduler:autoCluster";
+let activeThumbWaiter: (() => void) | null = null;
+
+async function waitForThumbDrain(): Promise<void> {
+  const { thumbStatus, registerOnThumbDrain, unregisterOnThumbDrain } = await import("./thumbs");
+  if (!thumbStatus().running) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (activeThumbWaiter === done) activeThumbWaiter = null;
+      unregisterOnThumbDrain(AUTO_CLUSTER_HOOK_KEY);
+      resolve();
+    };
+    activeThumbWaiter?.();
+    activeThumbWaiter = done;
+    registerOnThumbDrain(AUTO_CLUSTER_HOOK_KEY, done);
+    if (!thumbStatus().running) done();
+  });
+}
 
 /**
  * Refresh canonical visual groups after a nightly scan once thumbnails and
- * embeddings have settled. If thumbnails are still running, defers to thumb
- * drain (re-deferring if thumbs restart mid-embedding) so newly scanned files
- * are embedded before staleness is checked and visual groups are rebuilt.
+ * embeddings have settled. Awaits thumb drain (looping if thumbs restart
+ * mid-embedding), embedding completion, and visual group rebuild so nightly
+ * tasks stay strictly sequenced (no VACUUM INTO contending with thumbs,
+ * embeddings, or cluster.py).
  */
 export async function refreshVisualGroupsAfterScan(): Promise<void> {
   if (!get().ml.enabled || !get().ml.autoCluster) return;
-  const { thumbStatus, registerOnThumbDrain, unregisterOnThumbDrain } = await import("./thumbs");
-
-  if (thumbStatus().running) {
-    registerOnThumbDrain(AUTO_CLUSTER_HOOK_KEY, () => {
-      unregisterOnThumbDrain(AUTO_CLUSTER_HOOK_KEY);
-      void refreshVisualGroupsAfterScan().catch((e) =>
-        console.error("[scheduler] post-thumb visual groups refresh failed:", e),
-      );
-    });
-    return;
-  }
-
+  const { thumbStatus } = await import("./thumbs");
   const { waitForEmbeddings } = await import("./ml");
-  await waitForEmbeddings();
 
-  if (!get().ml.enabled || !get().ml.autoCluster) return;
-  if (thumbStatus().running) {
-    // Thumbnails restarted while embeddings were running (pausing the embed pass);
-    // wait for this thumb pass to drain before rebuilding visual groups.
-    registerOnThumbDrain(AUTO_CLUSTER_HOOK_KEY, () => {
-      unregisterOnThumbDrain(AUTO_CLUSTER_HOOK_KEY);
-      void refreshVisualGroupsAfterScan().catch((e) =>
-        console.error("[scheduler] post-thumb visual groups refresh failed:", e),
-      );
-    });
-    return;
+  for (;;) {
+    if (!get().ml.enabled || !get().ml.autoCluster) return;
+    if (thumbStatus().running) {
+      await waitForThumbDrain();
+      continue;
+    }
+    await waitForEmbeddings();
+    if (!get().ml.enabled || !get().ml.autoCluster) return;
+    if (thumbStatus().running) continue;
+    break;
   }
 
   const { rebuildIfStale } = await import("./clusters");
@@ -61,6 +69,9 @@ export async function runNightlyTasks(): Promise<void> {
     console.error("[scheduler] visual groups refresh failed:", e),
   );
   if (!get().backup.enabled) return;
+  // Wait for any thumbnail catch-up to finish before VACUUM INTO so the backup
+  // doesn't contend with catchUpMissingThumbs() on Prisma's single SQLite connection.
+  await waitForThumbDrain();
   const { snapshotDb } = await import("./backup");
   await snapshotDb();
 }

@@ -32,6 +32,7 @@ type ThumbWorker = {
   failed?: Set<string>;
   workers: number;
   catchup: Promise<void> | null;
+  catchupRerun?: boolean;
   orientationRepair?: Promise<void> | null;
   rebuild?: Promise<void> | null;
   producers: number;
@@ -101,37 +102,49 @@ export function thumbStatus() {
 }
 
 /** Single-flight, keyset-paged sweep; disk checks and production stay off request paths. */
-export function catchUpMissingThumbs(): Promise<void> {
-  if (worker.catchup) return worker.catchup;
+export function catchUpMissingThumbs(opts?: { rerun?: boolean }): Promise<void> {
+  if (worker.catchup) {
+    if (opts?.rerun) {
+      // A scan may have inserted File rows whose sha256 sorts before the active cursor;
+      // sweep once more before draining so newly scanned files are never skipped.
+      worker.catchupRerun = true;
+    }
+    return worker.catchup;
+  }
   resetCountersIfIdle();
   worker.producers++;
+  worker.catchupRerun = false;
   worker.catchup = (async () => {
-    let cursor: string | undefined;
-    for (;;) {
-      const files = await db.file.findMany({
-        ...(cursor ? { where: { id: { gt: cursor } } } : {}),
-        orderBy: { id: "asc" },
-        take: PAGE_SIZE,
-        select: { id: true, mediaType: true, paths: { select: { path: true } } },
-      });
-      if (files.length === 0) break;
-      cursor = files[files.length - 1]!.id;
-      const missing = await Promise.all(files.map(async (f) => {
-        if (f.paths.length === 0 || failedThumbs.has(f.id)) return null;
-        if (await fsp.access(thumbPath(f.id)).then(() => true, () => false)) return null;
-        const readable = await firstAccessiblePath(f.paths);
-        if (!readable) return null;
-        return { fileId: f.id, mediaType: f.mediaType, path: readable };
-      }));
-      for (const job of missing) {
-        if (!job) continue;
-        while (queue.length + worker.workers >= MAX_PENDING) await new Promise<void>((resolve) => capacityWaiters.push(resolve));
-        enqueueThumbs([job]);
+    do {
+      worker.catchupRerun = false;
+      let cursor: string | undefined;
+      for (;;) {
+        const files = await db.file.findMany({
+          ...(cursor ? { where: { id: { gt: cursor } } } : {}),
+          orderBy: { id: "asc" },
+          take: PAGE_SIZE,
+          select: { id: true, mediaType: true, paths: { select: { path: true } } },
+        });
+        if (files.length === 0) break;
+        cursor = files[files.length - 1]!.id;
+        const missing = await Promise.all(files.map(async (f) => {
+          if (f.paths.length === 0 || failedThumbs.has(f.id)) return null;
+          if (await fsp.access(thumbPath(f.id)).then(() => true, () => false)) return null;
+          const readable = await firstAccessiblePath(f.paths);
+          if (!readable) return null;
+          return { fileId: f.id, mediaType: f.mediaType, path: readable };
+        }));
+        for (const job of missing) {
+          if (!job) continue;
+          while (queue.length + worker.workers >= MAX_PENDING) await new Promise<void>((resolve) => capacityWaiters.push(resolve));
+          enqueueThumbs([job]);
+        }
+        if (files.length < PAGE_SIZE) break;
       }
-      if (files.length < PAGE_SIZE) break;
-    }
+    } while (worker.catchupRerun);
   })().finally(() => {
     worker.catchup = null;
+    worker.catchupRerun = false;
     worker.producers--;
     notifyDrain();
   });

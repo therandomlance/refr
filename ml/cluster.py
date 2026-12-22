@@ -491,7 +491,8 @@ def load_embeddings_and_tags(
 ) -> tuple[list[str], np.ndarray, list[list[str]]]:
     """Load embedded files and their tags from refr.db (excluding hidden duplicates by default)."""
     uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
     try:
         file_ids: list[str] = []
         vec_chunks: list[np.ndarray] = []
@@ -590,7 +591,8 @@ def load_embeddings_and_tags(
 def load_existing_clusters(db_path: str) -> list[tuple[int, int, set[str]]]:
     """Load existing (id, level, member_file_ids) from refr.db for stable ID matching."""
     uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
     try:
         level_by_id: dict[int, int] = {}
         for cid, level in conn.execute("SELECT id, level FROM VisualCluster"):
@@ -822,6 +824,9 @@ def main() -> int:
         return 1
 
     t0 = time.monotonic()
+    # Stamp before reading embeddings so files embedded while clustering runs
+    # have updatedAt > builtAt and are detected as stale on the next check.
+    built_at = int(round(time.time() * 1000))
     overrides = json.loads(args.params) if args.params else {}
 
     allowed_ids: set[str] | None = None
@@ -856,7 +861,6 @@ def main() -> int:
     )
 
     duration_ms = int(round((time.monotonic() - t0) * 1000))
-    built_at = int(round(time.time() * 1000))
     root_count = sum(1 for node in nodes if node["parentId"] is None)
     clustered_files = n - len(unclustered_indices)
 

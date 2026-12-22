@@ -720,15 +720,26 @@ export async function rebuild(opts?: { strictness?: ClusterStrictness }): Promis
 
 /** Called after nightly scan when autoCluster is enabled. Rebuilds whenever visual groups are missing or stale. */
 export async function rebuildIfStale(): Promise<boolean> {
-  if (runtime.running) return false;
+  if (runtime.running) {
+    console.log("[clusters] nightly visual groups rebuild skipped: build already running");
+    return false;
+  }
   const cfg = config.get().ml;
   if (!cfg.enabled || !cfg.autoCluster) return false;
   const env = await readiness();
-  if (!env.pythonExists || !env.evocInstalled || env.embeddedCount < MIN_CLUSTER_FILES) return false;
+  if (!env.pythonExists || !env.evocInstalled || env.embeddedCount < MIN_CLUSTER_FILES) {
+    console.log(
+      `[clusters] nightly visual groups rebuild skipped: not ready (python=${env.pythonExists}, evoc=${env.evocInstalled}, embedded=${env.embeddedCount})`,
+    );
+    return false;
+  }
   const sum = await summary();
   const needsBuild = !sum.built || sum.staleModel || sum.staleStrictness || sum.staleCount > 0;
   if (!needsBuild) return false;
 
+  console.log(
+    `[clusters] nightly visual groups rebuild starting (built=${sum.built}, staleCount=${sum.staleCount}, staleModel=${sum.staleModel}, staleStrictness=${sum.staleStrictness})`,
+  );
   await rebuild();
   if (runtime.running) {
     await new Promise<void>((resolve) => runtime.waiters.push(resolve));
@@ -737,6 +748,7 @@ export async function rebuildIfStale(): Promise<boolean> {
     console.error("[clusters] nightly visual groups rebuild failed:", runtime.error);
     return false;
   }
+  console.log("[clusters] nightly visual groups rebuild complete");
   return true;
 }
 

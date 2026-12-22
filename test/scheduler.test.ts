@@ -11,6 +11,8 @@ const state = vi.hoisted(() => ({
   drainHooks: new Map<string, () => void>(),
   rebuildCalls: 0,
   onRebuild: null as (() => void) | null,
+  events: [] as string[],
+  scanStartsThumbs: false,
 }));
 
 vi.mock("refr/server/services/thumbs", async (original) => {
@@ -33,14 +35,29 @@ vi.mock("refr/server/services/clusters", async (original) => {
     ...actual,
     rebuildIfStale: vi.fn(async () => {
       state.rebuildCalls++;
+      state.events.push("rebuild");
       state.onRebuild?.();
       return true;
     }),
   };
 });
 
+vi.mock("refr/server/services/scanner", () => ({
+  scanNow: vi.fn(async () => {
+    state.events.push("scan");
+    if (state.scanStartsThumbs) state.thumbRunning = true;
+  }),
+}));
+
+vi.mock("refr/server/services/backup", () => ({
+  snapshotDb: vi.fn(async () => {
+    state.events.push("backup");
+    return "refr-test.db";
+  }),
+}));
+
 import * as ml from "refr/server/services/ml";
-import { refreshVisualGroupsAfterScan } from "refr/server/services/scheduler";
+import { refreshVisualGroupsAfterScan, runNightlyTasks } from "refr/server/services/scheduler";
 
 const PREFIX = "sched_vg_";
 
@@ -58,12 +75,15 @@ function fireThumbDrain() {
 describe("nightly visual groups scheduler refresh", () => {
   let stub: http.Server;
   let holdImages = false;
+  let failImagesOnce = false;
   let releaseImages: (() => void) | undefined;
   let prevMl: config.Config["ml"];
+  let prevBackup: config.Config["backup"];
   const createdThumbPaths: string[] = [];
 
   beforeAll(async () => {
     prevMl = config.get().ml;
+    prevBackup = config.get().backup;
     stub = http.createServer((req, res) => {
       let body = "";
       req.on("data", (c) => (body += c));
@@ -73,6 +93,12 @@ describe("nightly visual groups scheduler refresh", () => {
           const cfg = config.get().ml;
           res.end(JSON.stringify({ status: "ready", device: "cpu", model: `${cfg.model}__${cfg.pretrained}` }));
         } else if (req.url === "/embed/image") {
+          if (failImagesOnce) {
+            failImagesOnce = false;
+            res.statusCode = 500;
+            res.end("transient error");
+            return;
+          }
           const paths = parsed.paths ?? [];
           const reply = () =>
             res.end(JSON.stringify({ vectors: paths.map((_, i) => fakeVec(i)), kept: paths.map((_, i) => i) }));
@@ -85,7 +111,7 @@ describe("nightly visual groups scheduler refresh", () => {
     });
     await new Promise<void>((resolve) => stub.listen(0, resolve));
     const port = (stub.address() as { port: number }).port;
-    config.patch({ ml: { enabled: true, autoCluster: true, port } });
+    config.patch({ ml: { enabled: true, autoCluster: true, port }, backup: { enabled: true } });
     ml._setStateForTest("ready");
   });
 
@@ -94,12 +120,15 @@ describe("nightly visual groups scheduler refresh", () => {
     state.drainHooks.clear();
     state.rebuildCalls = 0;
     state.onRebuild = null;
+    state.events.length = 0;
+    state.scanStartsThumbs = false;
     holdImages = false;
+    failImagesOnce = false;
     releaseImages = undefined;
   });
 
   afterAll(async () => {
-    config.patch({ ml: prevMl });
+    config.patch({ ml: prevMl, backup: prevBackup });
     for (const p of createdThumbPaths) fs.rmSync(p, { force: true });
     await db.file.deleteMany({ where: { id: { startsWith: PREFIX } } });
     stub.close();
@@ -128,9 +157,9 @@ describe("nightly visual groups scheduler refresh", () => {
     });
     state.thumbRunning = true;
 
-    await refreshVisualGroupsAfterScan();
+    const refreshPromise = refreshVisualGroupsAfterScan();
+    await expect.poll(() => state.drainHooks.has("scheduler:autoCluster")).toBe(true);
     expect(state.rebuildCalls).toBe(0);
-    expect(state.drainHooks.has("scheduler:autoCluster")).toBe(true);
 
     holdImages = true;
     let embeddedAtRebuild = false;
@@ -154,7 +183,8 @@ describe("nightly visual groups scheduler refresh", () => {
     releaseImages = undefined;
     finish();
 
-    await expect.poll(() => state.rebuildCalls).toBe(1);
+    await refreshPromise;
+    expect(state.rebuildCalls).toBe(1);
     expect(embeddedAtRebuild).toBe(true);
     expect(await db.fileEmbedding.findUnique({ where: { fileId } })).not.toBeNull();
 
@@ -207,13 +237,55 @@ describe("nightly visual groups scheduler refresh", () => {
     releaseImages = undefined;
     finish();
 
-    await Promise.all([embedPromise, refreshPromise]);
+    await embedPromise;
+    await expect.poll(() => state.drainHooks.has("scheduler:autoCluster")).toBe(true);
     // Must have re-deferred instead of rebuilding while thumbs were active.
     expect(state.rebuildCalls).toBe(0);
-    expect(state.drainHooks.has("scheduler:autoCluster")).toBe(true);
 
     // Once thumbs drain, embeddings complete and visual groups rebuild.
     fireThumbDrain();
-    await expect.poll(() => state.rebuildCalls).toBe(1);
+    await refreshPromise;
+    expect(state.rebuildCalls).toBe(1);
+  });
+
+  it("sequences runNightlyTasks strictly so DB backup waits until thumbs, embeddings, and visual groups finish", async () => {
+    const fileId = `${PREFIX}nightly_order`;
+    await seedUnembeddedFile(fileId);
+
+    state.scanStartsThumbs = true;
+    state.drainHooks.set("embeddings", () => {
+      void ml.enqueueEmbeddings();
+    });
+    holdImages = true;
+
+    const nightlyPromise = runNightlyTasks();
+    await expect.poll(() => state.drainHooks.has("scheduler:autoCluster")).toBe(true);
+    // Backup must NOT start while thumbnails are still running.
+    expect(state.events).toEqual(["scan"]);
+
+    fireThumbDrain();
+    await expect.poll(() => !!releaseImages).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    // Backup must NOT start while embeddings are still in flight.
+    expect(state.events).toEqual(["scan"]);
+
+    holdImages = false;
+    const finish = releaseImages!;
+    releaseImages = undefined;
+    finish();
+
+    await nightlyPromise;
+    expect(state.events).toEqual(["scan", "rebuild", "backup"]);
+    expect(await db.fileEmbedding.findUnique({ where: { fileId } })).not.toBeNull();
+  });
+
+  it("retries a transient embedding batch failure once instead of silently skipping visual groups", async () => {
+    const fileId = `${PREFIX}retry_once`;
+    await seedUnembeddedFile(fileId);
+    failImagesOnce = true;
+
+    await refreshVisualGroupsAfterScan();
+    expect(await db.fileEmbedding.findUnique({ where: { fileId } })).not.toBeNull();
+    expect(state.rebuildCalls).toBe(1);
   });
 });

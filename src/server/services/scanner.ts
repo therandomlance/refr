@@ -338,7 +338,7 @@ function enqueueMissingThumbs() {
   // New files get thumbs asynchronously; once the FIFO drains, retry embeddings
   // for any that were skipped for lack of a thumbnail (without clobbering boot's dHash hook).
   registerOnThumbDrain("embeddings", () => { void enqueueEmbeddings(); });
-  void catchUpMissingThumbs().catch((e) => console.error("[thumbs] catch-up failed:", e));
+  void catchUpMissingThumbs({ rerun: true }).catch((e) => console.error("[thumbs] catch-up failed:", e));
   void repairRotatedThumbs().catch((e) => console.error("[thumbs] orientation repair failed:", e));
 }
 

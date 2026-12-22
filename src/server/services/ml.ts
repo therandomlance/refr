@@ -532,13 +532,23 @@ export function enqueueEmbeddings(): Promise<void> {
     try {
       do {
         embedJob.rerun = false;
-        if (!config.get().ml.enabled || thumbStatus().running || !(await isReady())) return;
+        if (!config.get().ml.enabled || thumbStatus().running) return;
+        if (!(await isReady())) {
+          if (runtime.starting) {
+            await runtime.starting;
+          }
+          if (!config.get().ml.enabled || thumbStatus().running || !(await isReady())) {
+            console.warn("[ml] embedding pass skipped: sidecar not ready");
+            return;
+          }
+        }
         const modelId = currentModelId();
         // ponytail: keyset-page by f.id so a run of thumbless files can't stall the
         // queue — they're skipped (continue), not aborted. Next boot retries them
         // once their thumbnails exist. Batch is small (8) so search requests
         // interleave with embedding batches at the sidecar.
         let cursor = "";
+        let retries = 0;
         for (;;) {
           if (!config.get().ml.enabled || !(await isReady()) || thumbStatus().running) return;
           const batch = await db.$queryRawUnsafe<{ fileId: string }[]>(
@@ -550,9 +560,12 @@ export function enqueueEmbeddings(): Promise<void> {
             cursor,
           );
           if (batch.length === 0) break;
-          cursor = batch[batch.length - 1]!.fileId;
+          const batchEnd = batch[batch.length - 1]!.fileId;
           const withThumbs = batch.filter((b) => hasThumb(b.fileId));
-          if (withThumbs.length === 0) continue;
+          if (withThumbs.length === 0) {
+            cursor = batchEnd;
+            continue;
+          }
           try {
             const { vectors, kept } = await embedImages(withThumbs.map((b) => thumbPath(b.fileId)));
             for (let i = 0; i < kept.length; i++) {
@@ -563,8 +576,18 @@ export function enqueueEmbeddings(): Promise<void> {
                 update: { vector: vecToBytes(vectors[i]!), model: modelId },
               });
             }
-          } catch {
-            return; // sidecar hiccup — next scan/boot retries
+            cursor = batchEnd;
+            retries = 0;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (retries < 1 && config.get().ml.enabled && !thumbStatus().running) {
+              retries++;
+              console.warn(`[ml] embedding batch failed (${msg}); retrying once…`);
+              await new Promise((r) => setTimeout(r, 1000));
+              continue;
+            }
+            console.error("[ml] embedding pass aborted:", msg);
+            return; // sidecar/DB hiccup — next scan/boot retries
           }
         }
       } while (embedJob.rerun);
