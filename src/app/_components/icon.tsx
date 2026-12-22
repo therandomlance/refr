@@ -61,13 +61,14 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   return <svg className="ui-icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{shapes[name]}</svg>;
 }
 
-/** refr mark: two stacked reference frames. */
-export function BrandMark({ size = 20 }: { size?: number }) {
+/** refr mark: monogram "r" with minimalist camera lens and flash dot. */
+export function BrandMark({ size = 26 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-      <rect x="7.5" y="3" width="13.5" height="13.5" rx="3" stroke="currentColor" strokeWidth="1.9" opacity=".55" />
-      <rect x="3" y="7.5" width="13.5" height="13.5" rx="3" fill="currentColor" />
-      <path d="m5.5 18.5 3.6-3.6 2.2 2.2 1.6-1.6 1.6 1.6" stroke="var(--accent, #000)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    <svg width={size} height={size} viewBox="10 10 44 44" fill="none" aria-hidden="true" focusable="false">
+      <path d="M18.5 47.5 V26.5 C18.5 20 23 16.5 29.5 16.5 H32.5" stroke="var(--accent, currentColor)" strokeWidth="8.2" strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx="44.5" cy="18.5" r="4.6" fill="currentColor" />
+      <circle cx="38.5" cy="39" r="8.2" stroke="currentColor" strokeWidth="4" opacity=".52" />
+      <circle cx="38.5" cy="39" r="2.8" fill="currentColor" opacity=".42" />
     </svg>
   );
 }

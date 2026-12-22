@@ -284,8 +284,10 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 }
 .rail .logo, .brand-mark {
   width: 36px; height: 36px; border-radius: var(--r-md); flex: none;
-  background: var(--accent);
-  color: var(--fg-on-accent); display: grid; place-items: center;
+  background: linear-gradient(135deg, var(--surface-3), var(--surface-2));
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-1);
+  color: var(--fg); display: grid; place-items: center;
 }
 .rail .logo { margin-bottom: 16px; }
 .rail-btn {

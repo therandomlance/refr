@@ -189,9 +189,22 @@ export default function SettingsPage() {
 function AppearanceControls({ theme, accent, density }: { theme: Theme; accent: Accent; density: Density }) {
   const utils = api.useUtils();
   const patch = api.settings.patch.useMutation({ onSuccess: () => void utils.settings.get.invalidate() });
+  const setFaviconAccent = (value: string) => {
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"][type="image/svg+xml"]');
+    if (link) link.href = `/api/icon?accent=${encodeURIComponent(value)}`;
+  };
   const apply = (key: "theme" | "accent" | "density", value: string, previous: string) => {
     document.documentElement.dataset[key] = value;
-    patch.mutate({ [key]: value }, { onError: () => { document.documentElement.dataset[key] = previous; } });
+    if (key === "accent") setFaviconAccent(value);
+    patch.mutate(
+      { [key]: value },
+      {
+        onError: () => {
+          document.documentElement.dataset[key] = previous;
+          if (key === "accent") setFaviconAccent(previous);
+        },
+      },
+    );
   };
   return (
     <div className="flex flex-col gap-5">

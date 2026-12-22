@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { expect, it } from "vitest";
 import { THEMES, ACCENTS, DENSITIES, LIGHT_THEMES, LEGACY_THEME_MAP } from "refr/lib/themes";
+import { ACCENT_DARK_HEX, renderFaviconSvg } from "refr/lib/brand-icon";
 import * as config from "refr/server/services/config";
 
 const css = fs.readFileSync("src/styles/globals.css", "utf8");
@@ -71,5 +72,13 @@ it("themes have readable text; accents have readable labels and visible fills", 
       expect(contrast(fill, label), `${accent} label`).toBeGreaterThanOrEqual(4.5);
       expect(contrast(fill, t["surface-1"]!), `${theme}/${accent} accent on surface`).toBeGreaterThanOrEqual(3);
     }
+  }
+});
+
+it("favicon accent tokens stay in sync with globals.css", () => {
+  for (const accent of ACCENTS) {
+    const a = tokens(accent === "blue" ? `:root, [data-accent="blue"]` : `[data-accent="${accent}"]`);
+    expect(ACCENT_DARK_HEX[accent], `${accent} favicon hex`).toBe(a["accent-dark"]);
+    expect(renderFaviconSvg(accent)).toContain(a["accent-dark"]!);
   }
 });

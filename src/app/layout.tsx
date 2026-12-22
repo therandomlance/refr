@@ -6,11 +6,20 @@ import { Geist, Geist_Mono } from "next/font/google";
 import { TRPCReactProvider } from "refr/trpc/react";
 import { get as getConfig } from "refr/server/services/config";
 
-export const metadata: Metadata = {
-  title: "refr",
-  description: "Reference image manager",
-  icons: [{ rel: "icon", url: "/favicon.ico" }],
-};
+export function generateMetadata(): Metadata {
+  const { accent } = getConfig();
+  return {
+    title: "refr",
+    description: "Reference image manager",
+    icons: {
+      icon: [
+        { url: `/api/icon?accent=${accent}`, type: "image/svg+xml" },
+        { url: "/favicon.ico", sizes: "any" },
+      ],
+      apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+    },
+  };
+}
 
 const geist = Geist({
   subsets: ["latin"],
