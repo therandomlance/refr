@@ -12,9 +12,9 @@ import {
 } from "refr/lib/color";
 import { buildAse, buildGpl, buildProcreateSwatches } from "refr/lib/palette-exports";
 import { parseColorKeyword, parseValueKeyword } from "refr/lib/keywords";
-import { dominantColorsForFiles, quantizeColors, storeColors } from "refr/server/services/colors";
-import { colorRankFromTokens, makeToken, tokensToWhere } from "refr/server/services/search";
-import { executeList } from "refr/server/services/fileQuery";
+import { dominantColorsForFiles, matchColorsInMemory, quantizeColors, rankColorsInMemory, removeColorsFromIndex, storeColors } from "refr/server/services/colors";
+import { colorRankFromTokens, extractColorFilter, makeToken, tokensToWhere } from "refr/server/services/search";
+import { executeList, timelineBuckets, timelineMonth } from "refr/server/services/fileQuery";
 import { setTags } from "refr/server/services/tags";
 
 describe("perceptual color math & harmonies", () => {
@@ -206,5 +206,122 @@ describe("color keyword parsing & SQL color search", () => {
     expect(multi).toHaveLength(2);
     expect(multi.some((c) => oklabDistSq(hexToOklab(c)!, hexToOklab("#e03131")!) < 0.01)).toBe(true);
     expect(multi.some((c) => oklabDistSq(hexToOklab(c)!, hexToOklab("#1c7ed6")!) < 0.01)).toBe(true);
+  });
+
+  it("handles in-memory color filters for date/size sorts, timelines, OR/NOT colors, delta sync, and eviction", async () => {
+    const baseIds = ["clr2-red", "clr2-blue", "clr2-green", "clr2-uncolored"];
+    const jan = new Date(2025, 0, 15, 12, 0, 0);
+    const feb = new Date(2025, 1, 15, 12, 0, 0);
+    const mtimes = [jan, feb, feb, jan];
+    for (let i = 0; i < baseIds.length; i++) {
+      await db.file.create({
+        data: { id: baseIds[i]!, size: (i + 1) * 1000, mtime: mtimes[i]!, mediaType: "image", width: 800, height: 600 },
+      });
+    }
+    const swatch = (rank: number, hex: string, weight: number) => {
+      const lab = hexToOklab(hex)!;
+      return { rank, hex, l: lab.l, a: lab.a, b: lab.b, weight };
+    };
+    await storeColors("clr2-red", [swatch(0, "#e03131", 1)]);
+    await storeColors("clr2-blue", [swatch(0, "#1c7ed6", 1)]);
+    await storeColors("clr2-green", [swatch(0, "#2f9e44", 1)]);
+    await setTags(["clr2-red", "clr2-blue"], ["clr2/scope"], []);
+    await setTags(baseIds, ["clr2/all"], []);
+
+    const runFast = async (tokens: ReturnType<typeof makeToken>[], sort: "date" | "size" | "similarity" = "similarity") => {
+      const extracted = extractColorFilter(tokens);
+      const nonColorWhere = extracted
+        ? (extracted.rest.length === 0 ? null : tokensToWhere(extracted.rest))
+        : undefined;
+      const colorRank = colorRankFromTokens(tokens);
+      const res = await executeList({
+        where: extracted ? undefined : tokensToWhere(tokens),
+        nonColorWhere,
+        colorFilter: extracted?.filter,
+        sort,
+        colorRank,
+        limit: 50,
+      });
+      return res.items.map((f) => f.id).filter((id) => baseIds.includes(id));
+    };
+
+    // Pure OR color tokens evaluated fully in memory (rest is empty)
+    const orTokens = [makeToken({ tag: "color:#e03131", or: true }), makeToken({ tag: "color:#2f9e44", or: true })];
+    const orExtracted = extractColorFilter(orTokens)!;
+    expect(orExtracted.rest).toEqual([]);
+    const orRes = await runFast(orTokens, "similarity");
+    expect(orRes).toContain("clr2-red");
+    expect(orRes).toContain("clr2-green");
+    expect(orRes).not.toContain("clr2-blue");
+
+    // Date and size sorts routed through in-memory color filter
+    const dateRes = await runFast(orTokens, "date");
+    expect(dateRes).toEqual(["clr2-green", "clr2-red"]); // feb before jan
+    const sizeRes = await runFast(orTokens, "size");
+    expect(sizeRes).toEqual(["clr2-green", "clr2-red"]); // 3000 > 1000
+
+    // Timeline buckets & month routed through in-memory color filter
+    const scopedTokens = [...orTokens, makeToken({ tag: "clr2/scope" })];
+    const scopedExt = extractColorFilter(scopedTokens)!;
+    const scopedNonColor = tokensToWhere(scopedExt.rest);
+    const buckets = await timelineBuckets(undefined, undefined, { colorFilter: scopedExt.filter, nonColorWhere: scopedNonColor });
+    expect(buckets).toHaveLength(1);
+    expect(buckets[0]).toMatchObject({ year: 2025, month: 1, count: 1 });
+    const monthRes = await timelineMonth(undefined, { year: 2025, month: 1 }, { colorFilter: scopedExt.filter, nonColorWhere: scopedNonColor });
+    expect(monthRes.items.map((f) => f.id)).toEqual(["clr2-red"]);
+
+    // Negated-only color filter preserves files without FileColor rows (matches SQL NOT EXISTS)
+    const negOnlyTokens = [makeToken({ tag: "color:#1c7ed6", negate: true })];
+    const negMatch = await matchColorsInMemory(extractColorFilter(negOnlyTokens)!.filter);
+    expect(negMatch.mode).toBe("exclude");
+    expect(negMatch.ids).toContain("clr2-blue");
+    const negDate = await runFast([...negOnlyTokens, makeToken({ tag: "clr2/all" })], "date");
+    expect(negDate).toContain("clr2-uncolored");
+    expect(negDate).toContain("clr2-red");
+    expect(negDate).toContain("clr2-green");
+    expect(negDate).not.toContain("clr2-blue");
+
+    // Incremental delta sync: adding a new file + updating an existing file's swatches without full reload
+    const addedId = "clr2-delta";
+    await db.file.create({
+      data: { id: addedId, size: 500, mtime: feb, mediaType: "image", width: 800, height: 600 },
+    });
+    await storeColors(addedId, [swatch(0, "#e03131", 0.95)]);
+    const afterAdd = await rankColorsInMemory({
+      rankColors: ["#e03131"],
+      rankRadius: 0.16,
+      includeIds: new Set([...baseIds, addedId]),
+      topK: 10,
+    });
+    expect(afterAdd).toContain(addedId);
+    expect(afterAdd).toContain("clr2-red");
+
+    // Updating clr2-green to red replaces old swatches cleanly via delta sync
+    await storeColors("clr2-green", [swatch(0, "#e03131", 1)]);
+    const afterUpdate = await rankColorsInMemory({
+      rankColors: ["#e03131"],
+      rankRadius: 0.16,
+      includeIds: new Set(["clr2-green"]),
+      topK: 10,
+    });
+    expect(afterUpdate).toEqual(["clr2-green"]);
+    const noLongerGreen = await rankColorsInMemory({
+      rankColors: ["#2f9e44"],
+      rankRadius: 0.16,
+      includeIds: new Set(["clr2-green"]),
+      topK: 10,
+    });
+    expect(noLongerGreen).toEqual([]);
+
+    // In-place eviction removes deleted file from index immediately
+    await db.fileColor.deleteMany({ where: { fileId: addedId } });
+    removeColorsFromIndex([addedId]);
+    const afterEvict = await rankColorsInMemory({
+      rankColors: ["#e03131"],
+      rankRadius: 0.16,
+      includeIds: new Set([addedId]),
+      topK: 10,
+    });
+    expect(afterEvict).toEqual([]);
   });
 });

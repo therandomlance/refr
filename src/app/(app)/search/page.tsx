@@ -22,6 +22,23 @@ function isPositiveClusterToken(t: Token): boolean {
   return t.kind === "cluster" && !t.negate && !t.or && /^\d+$/.test(t.tag) && Number(t.tag) > 0;
 }
 
+function hasRankedNonVectorTokens(tokens: Token[]): boolean {
+  return tokens.some(isPositiveClusterToken) || tokens.some(isPositiveColorToken);
+}
+
+/** Similarity ("Most typical" for groups / "Color match" for colors) is the natural
+ *  ordering when entering a semantic, visual-group, or color search; revert to date otherwise.
+ *  Computed synchronously alongside `setTokens` so the grid never fires a throwaway `sort="date"`
+ *  request before switching to `"similarity"`. */
+function nextSortForTokens(prevTokens: Token[], nextTokens: Token[], currentSort: Sort): Sort {
+  if (nextTokens.some(isVectorToken)) return "similarity";
+  const prevRanked = hasRankedNonVectorTokens(prevTokens);
+  const nextRanked = hasRankedNonVectorTokens(nextTokens);
+  if (nextRanked && !prevRanked) return "similarity";
+  if (currentSort === "similarity" && !nextRanked) return "date";
+  return currentSort;
+}
+
 export default function SearchPage() {
   const router = useRouter();
   const pathname = usePathname();
@@ -30,11 +47,26 @@ export default function SearchPage() {
   const [tokens, setTokens] = useState<Token[]>(() => tokensFromUrl(params));
   const [sort, setSort] = useState<Sort>(() => {
     const initial = tokensFromUrl(params);
-    return initial.some(isVectorToken) || initial.some(isPositiveClusterToken) || initial.some(isPositiveColorToken)
+    return initial.some(isVectorToken) || hasRankedNonVectorTokens(initial)
       ? "similarity"
       : "date";
   });
-  const skipAutoSortRef = useRef(false);
+  const tokensRef = useRef(tokens);
+  tokensRef.current = tokens;
+  const applyTokens = useCallback(
+    (nextOrFn: Token[] | ((prev: Token[]) => Token[]), explicitSort?: Sort) => {
+      const prev = tokensRef.current;
+      const next = typeof nextOrFn === "function" ? nextOrFn(prev) : nextOrFn;
+      tokensRef.current = next;
+      setTokens(next);
+      if (explicitSort !== undefined) {
+        setSort(explicitSort);
+      } else {
+        setSort((cur) => nextSortForTokens(prev, next, cur));
+      }
+    },
+    [],
+  );
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [savePrompt, setSavePrompt] = useState(false);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -111,22 +143,19 @@ export default function SearchPage() {
   }, [tokens]);
 
   // reverse sync: external URL changes (e.g. file-menu "Find similar" / "Show visual group" push,
-  // back/forward) → tokens.
+  // back/forward) → tokens + sort in one render.
   useEffect(() => {
     const urlTokens = tokensFromUrl(params);
     if (JSON.stringify(urlTokens) !== JSON.stringify(tokens)) {
       setEditingIndex(null);
       setColorPickerOpen(false);
-      setTokens(urlTokens);
+      applyTokens(urlTokens);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params]);
 
   const hasVectorChip = tokens.some(isVectorToken);
   const hasClusterChip = tokens.some((t) => t.kind === "cluster");
-  const hasPositiveClusterChip = tokens.some(isPositiveClusterToken);
-  const hasPositiveColorChip = tokens.some(isPositiveColorToken);
-  const hasRankedNonVector = hasPositiveClusterChip || hasPositiveColorChip;
   const mlStatus = api.ml.ready.useQuery();
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
     enabled: hasClusterChip,
@@ -136,26 +165,6 @@ export default function SearchPage() {
     () => new Map((visualTreeQ.data?.nodes ?? []).map((n) => [n.id, n])),
     [visualTreeQ.data?.nodes],
   );
-
-  // similarity ("Most typical" for groups / "Color match" for colors) is the natural
-  // ordering for semantic/similar, visual-group, and color searches; revert to date otherwise.
-  const prevRanked = useRef(hasRankedNonVector);
-  useEffect(() => {
-    if (skipAutoSortRef.current) {
-      skipAutoSortRef.current = false;
-      prevRanked.current = hasRankedNonVector;
-      return;
-    }
-    if (hasVectorChip) {
-      if (sort !== "similarity") setSort("similarity");
-    } else if (hasRankedNonVector && !prevRanked.current) {
-      if (sort !== "similarity") setSort("similarity");
-    } else if (sort === "similarity" && !hasRankedNonVector) {
-      setSort("date");
-    }
-    prevRanked.current = hasRankedNonVector;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasVectorChip, hasRankedNonVector]);
 
   const addChip = useCallback(
     (raw: string, suggestion?: string) => {
@@ -173,7 +182,7 @@ export default function SearchPage() {
         if (!value) return;
         setEditingIndex(null);
         setColorPickerOpen(false);
-        setTokens((ts) => apply(ts, { kind: "text", tag: value, negate: false, exact: false, or: false, wildcard: false }));
+        applyTokens((ts) => apply(ts, { kind: "text", tag: value, negate: false, exact: false, or: false, wildcard: false }));
         return;
       }
       if (/^[-~=]*color:$/i.test(raw.trim())) {
@@ -187,9 +196,9 @@ export default function SearchPage() {
       if (!token) return;
       setEditingIndex(null);
       setColorPickerOpen(false);
-      setTokens((ts) => apply(ts, token));
+      applyTokens((ts) => apply(ts, token));
     },
-    [],
+    [applyTokens],
   );
 
   const commitColorChip = useCallback(
@@ -238,7 +247,7 @@ export default function SearchPage() {
     } else if (editingIndex !== null && editingIndex > i) {
       setEditingIndex(editingIndex - 1);
     }
-    setTokens((ts) => ts.filter((_, j) => j !== i));
+    applyTokens((ts) => ts.filter((_, j) => j !== i));
   };
   const editChip = (i: number) => {
     const t = tokens[i];
@@ -297,17 +306,13 @@ export default function SearchPage() {
             setEditingIndex(null);
             setColorPickerOpen(false);
             setEditingSaved(null);
-            if (s.sort) skipAutoSortRef.current = true;
-            setTokens(s.tokens);
-            if (s.sort) setSort(s.sort);
+            applyTokens(s.tokens, s.sort);
           }}
           onEdit={(s) => {
             setEditingIndex(null);
             setColorPickerOpen(false);
             setEditingSaved(s.name);
-            if (s.sort) skipAutoSortRef.current = true;
-            setTokens(s.tokens);
-            if (s.sort) setSort(s.sort);
+            applyTokens(s.tokens, s.sort);
           }}
           editing={editingSaved}
           onRenamed={(oldName, newName) => setEditingSaved((cur) => (cur === oldName ? newName : cur))}

@@ -1,7 +1,18 @@
 import { z } from "zod";
 import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import * as config from "refr/server/services/config";
-import { colorRankFromTokens, isPositiveAndColorToken, isVectorToken, tokenSchema, tokensToWhere, resolvePathAliases, resolveTagAliases, withVisible, type Token } from "refr/server/services/search";
+import {
+  colorRankFromTokens,
+  extractColorFilter,
+  isVectorToken,
+  tokenSchema,
+  tokensToWhere,
+  resolvePathAliases,
+  resolveTagAliases,
+  VISIBLE_SQL,
+  withVisible,
+  type Token,
+} from "refr/server/services/search";
 import { getRules } from "refr/server/services/tagRules";
 import { executeList, mainTimelineWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
 import { searchTags } from "refr/server/services/tags";
@@ -63,29 +74,55 @@ export const searchRouter = createTRPCRouter({
           ? Number(clusterChip.tag)
           : undefined;
       const colorRank = clusterId ? undefined : colorRankFromTokens(tokens);
+      const colorExtracted = extractColorFilter(tokens);
       const model = currentModelId();
+      const nonColorWhere = colorExtracted
+        ? (colorExtracted.rest.length === 0 ? null : tokensToWhere(colorExtracted.rest, { model }))
+        : undefined;
       const where = tokens.length === 0
         ? withVisible(mainTimelineWhere())
-        : tokensToWhere(tokens, { model });
-      if (input.month) return timelineMonth(where, input.month);
-      let nonColorWhere: ReturnType<typeof tokensToWhere> | null | undefined;
-      if (colorRank && input.sort === "similarity") {
-        const rest = tokens.filter((t) => !isPositiveAndColorToken(t));
-        nonColorWhere = rest.length === 0 ? null : tokensToWhere(rest, { model });
+        : colorExtracted
+          ? undefined
+          : tokensToWhere(tokens, { model });
+      if (input.month) {
+        return timelineMonth(
+          where,
+          input.month,
+          colorExtracted ? { colorFilter: colorExtracted.filter, nonColorWhere } : undefined,
+        );
       }
-      return executeList({ where, nonColorWhere, sort: input.sort, cursor, limit: input.limit, clusterId, colorRank });
+      return executeList({
+        where,
+        nonColorWhere,
+        colorFilter: colorExtracted?.filter,
+        sort: input.sort,
+        cursor,
+        limit: input.limit,
+        clusterId,
+        colorRank,
+      });
     }),
 
   /** Month buckets for the timeline scrubber, scoped to the same tokens as `query`. */
   timeline: protectedProcedure
     .input(z.object({ tokens: z.array(tokenSchema) }))
-    .query(({ input }) =>
-      timelineBuckets(
-        input.tokens.length === 0
-          ? withVisible(mainTimelineWhere())
-          : tokensToWhere(resolveTokens(input.tokens), { model: currentModelId() }),
-      ),
-    ),
+    .query(({ input }) => {
+      if (input.tokens.length === 0) {
+        return timelineBuckets(withVisible(mainTimelineWhere()));
+      }
+      const resolved = resolveTokens(input.tokens);
+      const model = currentModelId();
+      const colorExtracted = extractColorFilter(resolved);
+      if (colorExtracted) {
+        const nonColorWhere = colorExtracted.rest.length === 0 ? null : tokensToWhere(colorExtracted.rest, { model });
+        return timelineBuckets(
+          nonColorWhere ?? VISIBLE_SQL,
+          undefined,
+          { colorFilter: colorExtracted.filter, nonColorWhere },
+        );
+      }
+      return timelineBuckets(tokensToWhere(resolved, { model }));
+    }),
 
   autocomplete: protectedProcedure
     .input(z.object({ term: z.string() }))

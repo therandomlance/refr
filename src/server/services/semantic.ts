@@ -1,6 +1,7 @@
 import "server-only";
 import { db } from "refr/server/db";
-import { tokensToWhere, type Token } from "./search";
+import { extractColorFilter, tokensToWhere, type Token } from "./search";
+import { matchColorsInMemory } from "./colors";
 import { executeList, listByOrderedIds } from "./fileQuery";
 import * as ml from "./ml";
 
@@ -20,7 +21,15 @@ export async function vectorSearch(
   excludeId: string | null,
   fetchPage: FetchPage = ml.knn,
 ) {
-  const where = tokensToWhere(tagChips, { model: ml.currentModelId() });
+  const model = ml.currentModelId();
+  const colorExtracted = extractColorFilter(tagChips);
+  const colorMatch = colorExtracted ? await matchColorsInMemory(colorExtracted.filter) : null;
+  if (colorMatch?.mode === "include" && colorMatch.ids.length === 0) {
+    return { items: [], nextCursor: null, prevCursor: null };
+  }
+  const colorSet = colorMatch ? new Set(colorMatch.ids) : null;
+  const sqlTokens = colorExtracted ? colorExtracted.rest : tagChips;
+  const where = tokensToWhere(sqlTokens, { model });
 
   const rawSkip = cursor ? Number(cursor) : 0;
   const skip = Number.isFinite(rawSkip) && rawSkip > 0 ? Math.floor(rawSkip) : 0;
@@ -31,12 +40,19 @@ export async function vectorSearch(
   while (items.length < pageSize) {
     const batch = await fetchPage(q, batchSize, consumed);
     if (batch.length === 0) break;
-    const ids = batch.map((hit) => hit.fileId);
-    const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-      `SELECT f.id FROM File f JOIN json_each(?) j ON j.value = f.id WHERE ${where.text}`,
-      JSON.stringify(ids), ...where.params,
-    );
-    const allowed = new Set(rows.map((r) => r.id));
+    const prefilteredIds = colorSet
+      ? batch
+          .filter((hit) => (colorMatch!.mode === "include" ? colorSet.has(hit.fileId) : !colorSet.has(hit.fileId)))
+          .map((hit) => hit.fileId)
+      : batch.map((hit) => hit.fileId);
+    const allowed = new Set<string>();
+    if (prefilteredIds.length > 0) {
+      const rows = await db.$queryRawUnsafe<{ id: string }[]>(
+        `SELECT f.id FROM File f JOIN json_each(?) j ON j.value = f.id WHERE ${where.text}`,
+        JSON.stringify(prefilteredIds), ...where.params,
+      );
+      for (const r of rows) allowed.add(r.id);
+    }
     let examined = 0;
     for (const hit of batch) {
       examined++;
@@ -60,9 +76,18 @@ async function fallback(tagChips: Token[], cursor: string | null | undefined, pa
     // A ranking change cannot be appended to the old list; the grid restarts it.
     return { items: [], nextCursor: null, prevCursor: null, notice: fallbackNotice, restart: true };
   }
+  const model = ml.currentModelId();
+  const colorExtracted = extractColorFilter(tagChips);
+  const nonColorWhere = colorExtracted
+    ? (colorExtracted.rest.length === 0 ? null : tokensToWhere(colorExtracted.rest, { model }))
+    : undefined;
   const page = await executeList({
-    where: tokensToWhere(tagChips, { model: ml.currentModelId() }), sort: "date",
-    cursor: cursor?.startsWith("tag:") ? cursor.slice(4) : null, limit: pageSize,
+    where: tokensToWhere(tagChips, { model }),
+    nonColorWhere,
+    colorFilter: colorExtracted?.filter,
+    sort: "date",
+    cursor: cursor?.startsWith("tag:") ? cursor.slice(4) : null,
+    limit: pageSize,
   });
   return { ...page, nextCursor: page.nextCursor ? `tag:${page.nextCursor}` : null, notice: fallbackNotice };
 }

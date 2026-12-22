@@ -348,6 +348,8 @@ async function deleteFilesAndThumbs(ids: string[]): Promise<number> {
   for (let i = 0; i < ids.length; i += DELETE_CHUNK) {
     const chunk = ids.slice(i, i + DELETE_CHUNK);
     await db.file.deleteMany({ where: { id: { in: chunk } } });
+    const { removeColorsFromIndex } = await import("./colors");
+    removeColorsFromIndex(chunk);
     for (const id of chunk) deleteThumb(id);
   }
   return ids.length;

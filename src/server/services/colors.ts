@@ -210,15 +210,69 @@ export function catchUpColors(): Promise<void> {
 
 // ---------------------------------------------------------------- in-memory color index
 
+// 4x4x4 = 64-cell coarse OKLab occupancy grid stored as two uint32s per file.
+// Outer bin bounds extend to ±Infinity so every Float32 swatch falls in a cell
+// and any query sphere's cell mask is guaranteed to have zero false negatives.
+const L_BOUNDS = [-Infinity, 0.25, 0.5, 0.75, Infinity] as const;
+const AB_BOUNDS = [-Infinity, -0.12, 0, 0.12, Infinity] as const;
+
+function swatchCellBit(l: number, a: number, b: number): number {
+  const li = l < 0.25 ? 0 : l < 0.5 ? 1 : l < 0.75 ? 2 : 3;
+  const ai = a < -0.12 ? 0 : a < 0 ? 1 : a < 0.12 ? 2 : 3;
+  const bi = b < -0.12 ? 0 : b < 0 ? 1 : b < 0.12 ? 2 : 3;
+  return (li << 4) | (ai << 2) | bi;
+}
+
+function queryColorMask(tl: number, ta: number, tb: number, radius: number): [number, number] {
+  // Generous epsilon absorbs Float32 quantization at bin boundaries so no valid match is ever skipped.
+  const r2 = radius * radius + 1e-5;
+  let lo = 0;
+  let hi = 0;
+  for (let li = 0; li < 4; li++) {
+    const lMin = L_BOUNDS[li]!;
+    const lMax = L_BOUNDS[li + 1]!;
+    const dl = tl < lMin ? lMin - tl : tl > lMax ? tl - lMax : 0;
+    const dl2 = dl * dl;
+    if (dl2 > r2) continue;
+    for (let ai = 0; ai < 4; ai++) {
+      const aMin = AB_BOUNDS[ai]!;
+      const aMax = AB_BOUNDS[ai + 1]!;
+      const da = ta < aMin ? aMin - ta : ta > aMax ? ta - aMax : 0;
+      const d2la = dl2 + da * da;
+      if (d2la > r2) continue;
+      for (let bi = 0; bi < 4; bi++) {
+        const bMin = AB_BOUNDS[bi]!;
+        const bMax = AB_BOUNDS[bi + 1]!;
+        const db = tb < bMin ? bMin - tb : tb > bMax ? tb - bMax : 0;
+        if (d2la + db * db <= r2) {
+          const bit = (li << 4) | (ai << 2) | bi;
+          if (bit < 32) lo |= 1 << bit;
+          else hi |= 1 << (bit - 32);
+        }
+      }
+    }
+  }
+  return [lo >>> 0, hi >>> 0];
+}
+
 type ColorIndexData = {
-  stamp: string;
+  maxRowid: number;
   fileIds: string[];
-  /** Start offset in l/a/b/weight for each file; length = fileIds.length + 1. */
-  offsets: Int32Array;
+  idToIndex: Map<string, number>;
+  /** Live swatch range [starts[i], ends[i]) in l/a/b/weight; starts[i] === ends[i] = empty/removed. */
+  starts: Int32Array;
+  ends: Int32Array;
+  maskLo: Uint32Array;
+  maskHi: Uint32Array;
+  fileCount: number;
+  fileCap: number;
   l: Float32Array;
   a: Float32Array;
   b: Float32Array;
   weight: Float32Array;
+  swatchCount: number;
+  swatchCap: number;
+  deadSwatches: number;
 };
 
 type ColorIndexCache = {
@@ -229,123 +283,325 @@ type ColorIndexCache = {
 const globalForColorIndex = globalThis as typeof globalThis & { refrColorIndex?: ColorIndexCache };
 const colorIndexCache = (globalForColorIndex.refrColorIndex ??= { data: null, loading: null });
 
-async function readColorStamp(): Promise<string> {
-  const rows = await db.$queryRawUnsafe<{ n: bigint | number; mx: bigint | number }[]>(
-    `SELECT COUNT(*) AS n, COALESCE(MAX(rowid), 0) AS mx FROM FileColor`,
-  );
-  const row = rows[0];
-  return `${Number(row?.n ?? 0)}:${Number(row?.mx ?? 0)}`;
+function createEmptyIndex(maxRowid: number, fileCap = 64, swatchCap = 256): ColorIndexData {
+  const fCap = Math.max(fileCap, 64);
+  const sCap = Math.max(swatchCap, 256);
+  return {
+    maxRowid,
+    fileIds: [],
+    idToIndex: new Map(),
+    starts: new Int32Array(fCap),
+    ends: new Int32Array(fCap),
+    maskLo: new Uint32Array(fCap),
+    maskHi: new Uint32Array(fCap),
+    fileCount: 0,
+    fileCap: fCap,
+    l: new Float32Array(sCap),
+    a: new Float32Array(sCap),
+    b: new Float32Array(sCap),
+    weight: new Float32Array(sCap),
+    swatchCount: 0,
+    swatchCap: sCap,
+    deadSwatches: 0,
+  };
 }
 
-async function loadColorIndex(stamp: string): Promise<ColorIndexData> {
-  const count = Number(stamp.split(":")[0] ?? 0);
-  if (count === 0) {
-    return {
-      stamp,
-      fileIds: [],
-      offsets: new Int32Array([0]),
-      l: new Float32Array(0),
-      a: new Float32Array(0),
-      b: new Float32Array(0),
-      weight: new Float32Array(0),
-    };
-  }
-  const fileIds: string[] = [];
-  const offsetList: number[] = [];
-  let cap = Math.max(count, 64);
-  let lArr = new Float32Array(cap);
-  let aArr = new Float32Array(cap);
-  let bArr = new Float32Array(cap);
-  let wArr = new Float32Array(cap);
-  let total = 0;
+function ensureFileCap(data: ColorIndexData, need: number) {
+  if (need <= data.fileCap) return;
+  let cap = data.fileCap;
+  while (cap < need) cap *= 2;
+  const nStarts = new Int32Array(cap);
+  const nEnds = new Int32Array(cap);
+  const nLo = new Uint32Array(cap);
+  const nHi = new Uint32Array(cap);
+  nStarts.set(data.starts.subarray(0, data.fileCount));
+  nEnds.set(data.ends.subarray(0, data.fileCount));
+  nLo.set(data.maskLo.subarray(0, data.fileCount));
+  nHi.set(data.maskHi.subarray(0, data.fileCount));
+  data.starts = nStarts;
+  data.ends = nEnds;
+  data.maskLo = nLo;
+  data.maskHi = nHi;
+  data.fileCap = cap;
+}
 
-  const ensureCap = (need: number) => {
-    if (need <= cap) return;
-    while (cap < need) cap *= 2;
-    const nl = new Float32Array(cap);
-    const na = new Float32Array(cap);
-    const nb = new Float32Array(cap);
-    const nw = new Float32Array(cap);
-    nl.set(lArr.subarray(0, total));
-    na.set(aArr.subarray(0, total));
-    nb.set(bArr.subarray(0, total));
-    nw.set(wArr.subarray(0, total));
-    lArr = nl;
-    aArr = na;
-    bArr = nb;
-    wArr = nw;
-  };
+function ensureSwatchCap(data: ColorIndexData, need: number) {
+  if (need <= data.swatchCap) return;
+  let cap = data.swatchCap;
+  while (cap < need) cap *= 2;
+  const nl = new Float32Array(cap);
+  const na = new Float32Array(cap);
+  const nb = new Float32Array(cap);
+  const nw = new Float32Array(cap);
+  nl.set(data.l.subarray(0, data.swatchCount));
+  na.set(data.a.subarray(0, data.swatchCount));
+  nb.set(data.b.subarray(0, data.swatchCount));
+  nw.set(data.weight.subarray(0, data.swatchCount));
+  data.l = nl;
+  data.a = na;
+  data.b = nb;
+  data.weight = nw;
+  data.swatchCap = cap;
+}
+
+function upsertFileSwatches(
+  data: ColorIndexData,
+  fileId: string,
+  swatches: { l: number; a: number; b: number; weight: number }[],
+) {
+  const existing = data.idToIndex.get(fileId);
+  const n = swatches.length;
+  if (n === 0) {
+    if (existing !== undefined) {
+      const oldLen = data.ends[existing]! - data.starts[existing]!;
+      data.deadSwatches += oldLen;
+      data.starts[existing] = 0;
+      data.ends[existing] = 0;
+      data.maskLo[existing] = 0;
+      data.maskHi[existing] = 0;
+    }
+    return;
+  }
+
+  let fileIdx: number;
+  let writeAt: number;
+  if (existing !== undefined) {
+    fileIdx = existing;
+    const oldStart = data.starts[existing]!;
+    const oldLen = data.ends[existing]! - oldStart;
+    if (oldLen >= n) {
+      // Reuse existing swatch slice in-place.
+      writeAt = oldStart;
+      data.deadSwatches += oldLen - n;
+    } else {
+      data.deadSwatches += oldLen;
+      writeAt = data.swatchCount;
+      ensureSwatchCap(data, writeAt + n);
+      data.swatchCount = writeAt + n;
+    }
+  } else {
+    fileIdx = data.fileCount;
+    ensureFileCap(data, fileIdx + 1);
+    data.fileIds.push(fileId);
+    data.idToIndex.set(fileId, fileIdx);
+    data.fileCount = fileIdx + 1;
+    writeAt = data.swatchCount;
+    ensureSwatchCap(data, writeAt + n);
+    data.swatchCount = writeAt + n;
+  }
+
+  let lo = 0;
+  let hi = 0;
+  for (let k = 0; k < n; k++) {
+    const sw = swatches[k]!;
+    const pos = writeAt + k;
+    data.l[pos] = sw.l;
+    data.a[pos] = sw.a;
+    data.b[pos] = sw.b;
+    data.weight[pos] = sw.weight;
+    const bit = swatchCellBit(data.l[pos], data.a[pos], data.b[pos]);
+    if (bit < 32) lo |= 1 << bit;
+    else hi |= 1 << (bit - 32);
+  }
+  data.starts[fileIdx] = writeAt;
+  data.ends[fileIdx] = writeAt + n;
+  data.maskLo[fileIdx] = lo >>> 0;
+  data.maskHi[fileIdx] = hi >>> 0;
+}
+
+/** Synchronously evict deleted/invalidated files from the in-memory color index (O(1) per file). */
+export function removeColorsFromIndex(fileIds: readonly string[]) {
+  const data = colorIndexCache.data;
+  if (!data || fileIds.length === 0) return;
+  for (const id of fileIds) {
+    const idx = data.idToIndex.get(id);
+    if (idx === undefined) continue;
+    const oldLen = data.ends[idx]! - data.starts[idx]!;
+    if (oldLen > 0) {
+      data.deadSwatches += oldLen;
+      data.starts[idx] = 0;
+      data.ends[idx] = 0;
+      data.maskLo[idx] = 0;
+      data.maskHi[idx] = 0;
+    }
+  }
+}
+
+/** O(log N) freshness check on SQLite's integer primary key B-tree (~0.3ms at 1.25M rows). */
+async function readMaxRowid(): Promise<number> {
+  const rows = await db.$queryRawUnsafe<{ mx: bigint | number }[]>(
+    `SELECT COALESCE(MAX(rowid), 0) AS mx FROM FileColor`,
+  );
+  return Number(rows[0]?.mx ?? 0);
+}
+
+async function loadColorIndex(): Promise<ColorIndexData> {
+  const maxBefore = await readMaxRowid();
+  if (maxBefore === 0) {
+    return createEmptyIndex(0);
+  }
+  // Rough capacity estimate from maxRowid (capped to avoid over-allocating on sparse rowids).
+  const estSwatches = Math.min(maxBefore, 2_000_000);
+  const estFiles = Math.max(64, Math.ceil(estSwatches / SWATCHES_PER_FILE));
+  const data = createEmptyIndex(maxBefore, estFiles, estSwatches);
 
   let after = "";
-  let currentFileId = "";
-  const CHUNK_ROWS = 40_000;
+  const CHUNK_FILES = 20_000;
   for (;;) {
-    // Keyset by fileId using the FileColor(fileId, l, a, b, weight) covering index.
-    // Because we slice strictly by `fileId > ?`, every file's swatches arrive together.
-    const rows = await db.$queryRawUnsafe<{ fileId: string; l: number; a: number; b: number; weight: number }[]>(
-      `SELECT fc.fileId, fc.l, fc.a, fc.b, fc.weight
+    // Covering index FileColor(fileId, l, a, b, weight) streams in fileId order with
+    // zero temp B-tree; GROUP_CONCAT cuts Prisma IPC rows & fileId allocations by ~5x.
+    const rows = await db.$queryRawUnsafe<{ fileId: string; s: string }[]>(
+      `SELECT fc.fileId,
+              group_concat(fc.l || ',' || fc.a || ',' || fc.b || ',' || fc.weight, ';') AS s
        FROM FileColor fc
        WHERE fc.fileId > ?
+       GROUP BY fc.fileId
        ORDER BY fc.fileId ASC
        LIMIT ?`,
       after,
-      CHUNK_ROWS,
+      CHUNK_FILES,
     );
     if (rows.length === 0) break;
 
-    // If this chunk hit the row limit, drop the trailing partial fileId so the next
-    // keyset page (`fileId > lastComplete`) fetches all swatches of that file together.
-    let end = rows.length;
-    if (rows.length === CHUNK_ROWS) {
-      const lastId = rows[rows.length - 1]!.fileId;
-      while (end > 0 && rows[end - 1]!.fileId === lastId) end--;
-      if (end === 0) {
-        // Pathological single file with >= CHUNK_ROWS swatches: keep all of them.
-        end = rows.length;
+    ensureFileCap(data, data.fileCount + rows.length);
+    for (const r of rows) {
+      const s = r.s;
+      const fileIdx = data.fileCount;
+      const start = data.swatchCount;
+      let lo = 0;
+      let hi = 0;
+      let pos = 0;
+      while (pos < s.length) {
+        const c1 = s.indexOf(",", pos);
+        const c2 = s.indexOf(",", c1 + 1);
+        const c3 = s.indexOf(",", c2 + 1);
+        let semi = s.indexOf(";", c3 + 1);
+        if (semi < 0) semi = s.length;
+        const dst = data.swatchCount;
+        if (dst >= data.swatchCap) ensureSwatchCap(data, dst + 8);
+        data.l[dst] = Number(s.slice(pos, c1));
+        data.a[dst] = Number(s.slice(c1 + 1, c2));
+        data.b[dst] = Number(s.slice(c2 + 1, c3));
+        data.weight[dst] = Number(s.slice(c3 + 1, semi));
+        const bit = swatchCellBit(data.l[dst], data.a[dst], data.b[dst]);
+        if (bit < 32) lo |= 1 << bit;
+        else hi |= 1 << (bit - 32);
+        data.swatchCount = dst + 1;
+        pos = semi + 1;
       }
+      data.fileIds.push(r.fileId);
+      data.idToIndex.set(r.fileId, fileIdx);
+      data.starts[fileIdx] = start;
+      data.ends[fileIdx] = data.swatchCount;
+      data.maskLo[fileIdx] = lo >>> 0;
+      data.maskHi[fileIdx] = hi >>> 0;
+      data.fileCount = fileIdx + 1;
     }
+    after = rows[rows.length - 1]!.fileId;
+    if (rows.length < CHUNK_FILES) break;
+  }
 
-    ensureCap(total + end);
-    for (let i = 0; i < end; i++) {
-      const r = rows[i]!;
-      if (r.fileId !== currentFileId) {
-        currentFileId = r.fileId;
-        fileIds.push(currentFileId);
-        offsetList.push(total);
+  return data;
+}
+
+/** Incrementally load only rows with `rowid > data.maxRowid` (O(log N + delta)),
+ *  avoiding full-table reloads during background color catch-up or scans. */
+async function syncColorIndexDelta(data: ColorIndexData): Promise<ColorIndexData> {
+  const deltaByFile = new Map<string, { l: number; a: number; b: number; weight: number }[]>();
+  const touchedExisting = new Set<string>();
+  let afterRowid = data.maxRowid;
+  const CHUNK_ROWS = 40_000;
+
+  for (;;) {
+    const rows = await db.$queryRawUnsafe<
+      { rid: bigint | number; fileId: string; l: number; a: number; b: number; weight: number }[]
+    >(
+      `SELECT fc.rowid AS rid, fc.fileId, fc.l, fc.a, fc.b, fc.weight
+       FROM FileColor fc
+       WHERE fc.rowid > ?
+       ORDER BY fc.rowid ASC
+       LIMIT ?`,
+      afterRowid,
+      CHUNK_ROWS,
+    );
+    if (rows.length === 0) break;
+    for (const r of rows) {
+      const existing = data.idToIndex.get(r.fileId);
+      if (existing !== undefined && data.ends[existing]! > data.starts[existing]!) {
+        touchedExisting.add(r.fileId);
+      } else {
+        let list = deltaByFile.get(r.fileId);
+        if (!list) {
+          list = [];
+          deltaByFile.set(r.fileId, list);
+        }
+        list.push({ l: r.l, a: r.a, b: r.b, weight: r.weight });
       }
-      lArr[total] = r.l;
-      aArr[total] = r.a;
-      bArr[total] = r.b;
-      wArr[total] = r.weight;
-      total++;
     }
-    after = currentFileId;
+    afterRowid = Number(rows[rows.length - 1]!.rid);
     if (rows.length < CHUNK_ROWS) break;
   }
 
-  offsetList.push(total);
-  return {
-    stamp,
-    fileIds,
-    offsets: Int32Array.from(offsetList),
-    l: lArr.subarray(0, total),
-    a: aArr.subarray(0, total),
-    b: bArr.subarray(0, total),
-    weight: wArr.subarray(0, total),
-  };
+  // Brand-new (or previously evicted) files: all their rows arrived in the delta.
+  for (const [fileId, swatches] of deltaByFile) {
+    if (touchedExisting.has(fileId)) continue;
+    upsertFileSwatches(data, fileId, swatches);
+  }
+
+  // Already-indexed files that got new rows (e.g. re-extracted via storeColors):
+  // fetch their complete current swatch set so partial updates stay 100% consistent.
+  if (touchedExisting.size > 0) {
+    const ids = [...touchedExisting];
+    const CHUNK = 500;
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const slice = ids.slice(i, i + CHUNK);
+      const rows = await db.$queryRawUnsafe<{ fileId: string; l: number; a: number; b: number; weight: number }[]>(
+        `SELECT fc.fileId, fc.l, fc.a, fc.b, fc.weight
+         FROM FileColor fc
+         WHERE fc.fileId IN (${slice.map(() => "?").join(",")})`,
+        ...slice,
+      );
+      const byFile = new Map<string, { l: number; a: number; b: number; weight: number }[]>();
+      for (const id of slice) byFile.set(id, []);
+      for (const r of rows) {
+        byFile.get(r.fileId)?.push({ l: r.l, a: r.a, b: r.b, weight: r.weight });
+      }
+      for (const [fileId, swatches] of byFile) {
+        upsertFileSwatches(data, fileId, swatches);
+      }
+    }
+  }
+
+  data.maxRowid = Math.max(data.maxRowid, afterRowid);
+
+  // Compact if heavy churn (e.g. full thumb rebuild) left >50% dead swatch slots.
+  if (data.swatchCount > 100_000 && data.deadSwatches * 2 > data.swatchCount) {
+    return loadColorIndex();
+  }
+  return data;
 }
 
-/** Return the up-to-date in-memory OKLab swatch index, reloading only when FileColor changed. */
+/** Return the up-to-date in-memory OKLab swatch index.
+ *  Checks MAX(rowid) in O(log N) (~0.3ms) and delta-syncs only newly added rows. */
 export async function ensureColorIndex(): Promise<ColorIndexData> {
-  const stamp = await readColorStamp();
-  if (colorIndexCache.data?.stamp === stamp) {
-    return colorIndexCache.data;
+  if (colorIndexCache.loading) {
+    await colorIndexCache.loading;
+  }
+  const dbMax = await readMaxRowid();
+  const cur = colorIndexCache.data;
+  const hasCurrentShape = Boolean(cur && typeof cur.maxRowid === "number" && cur.idToIndex instanceof Map);
+  if (hasCurrentShape && cur!.maxRowid === dbMax) {
+    return cur!;
   }
   if (colorIndexCache.loading) {
-    const loaded = await colorIndexCache.loading;
-    if (loaded.stamp === stamp) return loaded;
+    await colorIndexCache.loading;
+    const updated = colorIndexCache.data;
+    if (updated && typeof updated.maxRowid === "number" && updated.maxRowid >= dbMax) {
+      return updated;
+    }
   }
-  const p = loadColorIndex(stamp).then((data) => {
+  const needsFullLoad = !hasCurrentShape || dbMax < cur!.maxRowid;
+  const p = (needsFullLoad ? loadColorIndex() : syncColorIndexDelta(cur!)).then((data) => {
     colorIndexCache.data = data;
     return data;
   });
@@ -416,14 +672,30 @@ export type ColorGroupSpec = {
   minMatches: number;
 };
 
+export type ColorFilterSpec = {
+  andGroups: ColorGroupSpec[];
+  orGroups: ColorGroupSpec[];
+  notGroups: ColorGroupSpec[];
+};
+
 type CompiledGroup = {
   l: Float32Array;
   a: Float32Array;
   b: Float32Array;
+  qLo: Uint32Array;
+  qHi: Uint32Array;
+  unionLo: number;
+  unionHi: number;
   radius: number;
   r2: number;
   minMatches: number;
   count: number;
+};
+
+type CompiledFilter = {
+  andGroups: CompiledGroup[];
+  orGroups: CompiledGroup[];
+  notGroups: CompiledGroup[];
 };
 
 function compileGroup(colors: string[], radius: number, minMatches: number): CompiledGroup | null {
@@ -438,26 +710,133 @@ function compileGroup(colors: string[], radius: number, minMatches: number): Com
   const l = new Float32Array(n);
   const a = new Float32Array(n);
   const b = new Float32Array(n);
+  const qLo = new Uint32Array(n);
+  const qHi = new Uint32Array(n);
+  let unionLo = 0;
+  let unionHi = 0;
   for (let i = 0; i < n; i++) {
-    l[i] = labs[i]!.l;
-    a[i] = labs[i]!.a;
-    b[i] = labs[i]!.b;
+    const lab = labs[i]!;
+    l[i] = lab.l;
+    a[i] = lab.a;
+    b[i] = lab.b;
+    const [lo, hi] = queryColorMask(lab.l, lab.a, lab.b, radius);
+    qLo[i] = lo;
+    qHi[i] = hi;
+    unionLo |= lo;
+    unionHi |= hi;
   }
-  return { l, a, b, radius, r2: radius * radius, minMatches, count: n };
+  return {
+    l,
+    a,
+    b,
+    qLo,
+    qHi,
+    unionLo: unionLo >>> 0,
+    unionHi: unionHi >>> 0,
+    radius,
+    r2: radius * radius,
+    minMatches,
+    count: n,
+  };
 }
 
-function evalGroup(
+function compileFilter(spec: ColorFilterSpec): CompiledFilter | null {
+  const andGroups: CompiledGroup[] = [];
+  for (const gs of spec.andGroups) {
+    const c = compileGroup(gs.colors, gs.radius, gs.minMatches);
+    if (!c) return null;
+    andGroups.push(c);
+  }
+  const orGroups: CompiledGroup[] = [];
+  for (const gs of spec.orGroups) {
+    const c = compileGroup(gs.colors, gs.radius, gs.minMatches);
+    if (c) orGroups.push(c);
+  }
+  if (spec.orGroups.length > 0 && orGroups.length === 0) return null;
+  const notGroups: CompiledGroup[] = [];
+  for (const gs of spec.notGroups) {
+    const c = compileGroup(gs.colors, gs.radius, gs.minMatches);
+    if (c) notGroups.push(c);
+  }
+  return { andGroups, orGroups, notGroups };
+}
+
+/** Fast boolean check: does file `fileIdx` match `g.minMatches` colors in `g`?
+ *  Uses the 64-bit OKLab cell mask to skip non-matching files/colors without reading floats,
+ *  and exits early as soon as `minMatches` is reached or becomes unreachable. */
+function matchesGroup(
   idx: ColorIndexData,
   start: number,
   end: number,
+  mLo: number,
+  mHi: number,
   g: CompiledGroup,
-): { matched: number; sumDist: number; sumW: number } {
+): boolean {
+  if (((mLo & g.unionLo) | (mHi & g.unionHi)) === 0) return false;
+  const { l, a, b } = idx;
+  const { l: gl, a: ga, b: gb, qLo, qHi, radius, r2, count, minMatches } = g;
+  if (count > 1) {
+    let possible = 0;
+    for (let j = 0; j < count; j++) {
+      if (((mLo & qLo[j]!) | (mHi & qHi[j]!)) !== 0) possible++;
+    }
+    if (possible < minMatches) return false;
+  }
+  let matched = 0;
+  for (let j = 0; j < count; j++) {
+    if (matched + (count - j) < minMatches) return false;
+    if (((mLo & qLo[j]!) | (mHi & qHi[j]!)) === 0) continue;
+    const tl = gl[j]!;
+    const ta = ga[j]!;
+    const tb = gb[j]!;
+    let hit = false;
+    for (let s = start; s < end; s++) {
+      const dl = l[s]! - tl;
+      if (dl > radius || dl < -radius) continue;
+      const da = a[s]! - ta;
+      if (da > radius || da < -radius) continue;
+      const db = b[s]! - tb;
+      if (db > radius || db < -radius) continue;
+      if (dl * dl + da * da + db * db <= r2) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) {
+      matched++;
+      if (matched >= minMatches) return true;
+    }
+  }
+  return matched >= minMatches;
+}
+
+/** Zero-allocation scoring pass: returns perceptual rank score or `NaN` if `< minMatches`.
+ *  Matches `buildColorRankJoin`: score = -matched + AVG(minDist) - AVG(maxWeight) * 0.02. */
+function scoreGroup(
+  idx: ColorIndexData,
+  start: number,
+  end: number,
+  mLo: number,
+  mHi: number,
+  g: CompiledGroup,
+  minMatches: number,
+): number {
+  if (((mLo & g.unionLo) | (mHi & g.unionHi)) === 0) return NaN;
   const { l, a, b, weight } = idx;
-  const { l: gl, a: ga, b: gb, radius, r2, count } = g;
+  const { l: gl, a: ga, b: gb, qLo, qHi, radius, r2, count } = g;
+  if (count > 1 && minMatches > 1) {
+    let possible = 0;
+    for (let j = 0; j < count; j++) {
+      if (((mLo & qLo[j]!) | (mHi & qHi[j]!)) !== 0) possible++;
+    }
+    if (possible < minMatches) return NaN;
+  }
   let matched = 0;
   let sumDist = 0;
   let sumW = 0;
   for (let j = 0; j < count; j++) {
+    if (matched + (count - j) < minMatches) return NaN;
+    if (((mLo & qLo[j]!) | (mHi & qHi[j]!)) === 0) continue;
     const tl = gl[j]!;
     const ta = ga[j]!;
     const tb = gb[j]!;
@@ -483,61 +862,205 @@ function evalGroup(
       sumW += bestW;
     }
   }
-  return { matched, sumDist, sumW };
+  if (matched < minMatches) return NaN;
+  return -matched + sumDist / matched - (sumW / matched) * 0.02;
+}
+
+function matchesCompiledFilter(
+  idx: ColorIndexData,
+  start: number,
+  end: number,
+  mLo: number,
+  mHi: number,
+  andGroups: CompiledGroup[],
+  orGroups: CompiledGroup[],
+  notGroups: CompiledGroup[],
+): boolean {
+  for (const g of andGroups) {
+    if (!matchesGroup(idx, start, end, mLo, mHi, g)) return false;
+  }
+  if (orGroups.length > 0) {
+    let any = false;
+    for (const g of orGroups) {
+      if (matchesGroup(idx, start, end, mLo, mHi, g)) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) return false;
+  }
+  for (const g of notGroups) {
+    if (matchesGroup(idx, start, end, mLo, mHi, g)) return false;
+  }
+  return true;
 }
 
 /**
- * Rank files by perceptual OKLab similarity in RAM using flat Float32Arrays.
+ * Evaluate a color filter (AND, OR, NOT groups) in RAM without ranking.
+ * Used by non-similarity sorts (date/name/size/random), timeline buckets/months,
+ * and semantic/similar search combined with color chips.
+ *
+ * Negated-only queries (`andGroups` and `orGroups` both empty) return
+ * `{ mode: "exclude", ids }` so files without indexed swatches are preserved
+ * (exact SQL `NOT EXISTS` semantics).
+ */
+export async function matchColorsInMemory(
+  filter: ColorFilterSpec,
+  opts?: { includeIds?: ReadonlySet<string>; excludeIds?: ReadonlySet<string> },
+): Promise<{ mode: "include" | "exclude"; ids: string[] }> {
+  const idx = await ensureColorIndex();
+  const hasPositive = filter.andGroups.length > 0 || filter.orGroups.length > 0;
+  if (idx.fileCount === 0) {
+    return { mode: hasPositive ? "include" : "exclude", ids: [] };
+  }
+  const compiled = compileFilter(filter);
+  if (!compiled) {
+    return { mode: hasPositive ? "include" : "exclude", ids: [] };
+  }
+
+  const { starts, ends, maskLo, maskHi, fileIds, fileCount } = idx;
+  const exclude = opts?.excludeIds;
+  const ids: string[] = [];
+
+  if (!hasPositive) {
+    // Negated-only: collect files that match ANY notGroup to exclude them in SQL.
+    const { notGroups } = compiled;
+    if (notGroups.length === 0) return { mode: "exclude", ids: [] };
+    if (opts?.includeIds) {
+      for (const id of opts.includeIds) {
+        const i = idx.idToIndex.get(id);
+        if (i === undefined) continue;
+        const start = starts[i]!;
+        const end = ends[i]!;
+        if (start === end) continue;
+        const mLo = maskLo[i]!;
+        const mHi = maskHi[i]!;
+        for (const g of notGroups) {
+          if (matchesGroup(idx, start, end, mLo, mHi, g)) {
+            ids.push(id);
+            break;
+          }
+        }
+      }
+      return { mode: "exclude", ids };
+    }
+    for (let i = 0; i < fileCount; i++) {
+      const start = starts[i]!;
+      const end = ends[i]!;
+      if (start === end) continue;
+      const mLo = maskLo[i]!;
+      const mHi = maskHi[i]!;
+      for (const g of notGroups) {
+        if (matchesGroup(idx, start, end, mLo, mHi, g)) {
+          ids.push(fileIds[i]!);
+          break;
+        }
+      }
+    }
+    return { mode: "exclude", ids };
+  }
+
+  const { andGroups, orGroups, notGroups } = compiled;
+  if (opts?.includeIds) {
+    for (const id of opts.includeIds) {
+      if (exclude?.size && exclude.has(id)) continue;
+      const i = idx.idToIndex.get(id);
+      if (i === undefined) continue;
+      const start = starts[i]!;
+      const end = ends[i]!;
+      if (start === end) continue;
+      if (matchesCompiledFilter(idx, start, end, maskLo[i]!, maskHi[i]!, andGroups, orGroups, notGroups)) {
+        ids.push(id);
+      }
+    }
+    return { mode: "include", ids };
+  }
+
+  for (let i = 0; i < fileCount; i++) {
+    const start = starts[i]!;
+    const end = ends[i]!;
+    if (start === end) continue;
+    if (!matchesCompiledFilter(idx, start, end, maskLo[i]!, maskHi[i]!, andGroups, orGroups, notGroups)) continue;
+    const id = fileIds[i]!;
+    if (exclude?.size && exclude.has(id)) continue;
+    ids.push(id);
+  }
+  return { mode: "include", ids };
+}
+
+/**
+ * Rank files by perceptual OKLab similarity in RAM using flat Float32Arrays + 64-bit cell masks.
  * Matches the exact filter + scoring semantics of `colorTokenClause` + `buildColorRankJoin`:
  *   score = matched * -1.0 + AVG(minDist) - AVG(maxWeight) * 0.02, ties broken by fileId ASC.
  *
- * When `topK` is set (and no external SQL post-filter is needed), maintains a fixed-size
- * max-heap of size `topK` so we avoid sorting tens of thousands of matches.
+ * When `includeIds` is provided (e.g. selective tag/folder pre-filter), only evaluates those files.
+ * When `topK` is set, maintains a fixed-size max-heap of size `topK` to avoid sorting all matches.
  */
 export async function rankColorsInMemory(opts: {
   rankColors: string[];
   rankRadius: number;
   groups?: ColorGroupSpec[];
+  filter?: ColorFilterSpec;
+  includeIds?: ReadonlySet<string>;
   excludeIds?: ReadonlySet<string>;
   topK?: number;
 }): Promise<string[]> {
   const idx = await ensureColorIndex();
-  const nFiles = idx.fileIds.length;
+  const nFiles = idx.fileCount;
   if (nFiles === 0) return [];
 
   const rankCompiled = compileGroup(opts.rankColors, opts.rankRadius, 1);
   if (!rankCompiled) return [];
 
-  const groupSpecs = opts.groups ?? [];
-  const singleIdenticalGroup =
-    groupSpecs.length === 1 &&
-    groupSpecs[0]!.radius === opts.rankRadius &&
-    groupSpecs[0]!.colors.length === opts.rankColors.length &&
-    groupSpecs[0]!.colors.every((c, i) => c === opts.rankColors[i]);
-  const singleMinMatches = singleIdenticalGroup ? groupSpecs[0]!.minMatches : 1;
+  const filterSpec: ColorFilterSpec = opts.filter ?? {
+    andGroups: opts.groups ?? [],
+    orGroups: [],
+    notGroups: [],
+  };
+  const compiledFilter = compileFilter(filterSpec);
+  if (!compiledFilter) return [];
 
-  const extraGroups: CompiledGroup[] = [];
-  if (!singleIdenticalGroup) {
-    for (const gs of groupSpecs) {
-      const compiled = compileGroup(gs.colors, gs.radius, gs.minMatches);
-      if (!compiled) return [];
-      extraGroups.push(compiled);
+  // Fast path: single positive AND group identical to rankColors/rankRadius avoids evaluating twice.
+  const singleIdenticalGroup =
+    filterSpec.andGroups.length === 1 &&
+    filterSpec.andGroups[0]!.radius === opts.rankRadius &&
+    filterSpec.andGroups[0]!.colors.length === opts.rankColors.length &&
+    filterSpec.andGroups[0]!.colors.every((c, i) => c === opts.rankColors[i]);
+  const singleMinMatches = singleIdenticalGroup ? filterSpec.andGroups[0]!.minMatches : 1;
+  const extraAndGroups = singleIdenticalGroup ? [] : compiledFilter.andGroups;
+  const extraOrGroups = compiledFilter.orGroups;
+  const extraNotGroups = compiledFilter.notGroups;
+  const hasExtraFilter = extraAndGroups.length > 0 || extraOrGroups.length > 0 || extraNotGroups.length > 0;
+
+  const { starts, ends, maskLo, maskHi, fileIds, idToIndex } = idx;
+  const exclude = opts.excludeIds;
+  const hasExclude = Boolean(exclude && exclude.size > 0);
+  const useHeap = opts.topK !== undefined && opts.topK > 0 && opts.topK <= 16_384;
+
+  // Build index list when restricted to a pre-filtered ID set so we never scan the whole library.
+  let subsetIndices: Int32Array | null = null;
+  let subsetLen = 0;
+  if (opts.includeIds) {
+    subsetIndices = new Int32Array(opts.includeIds.size);
+    for (const id of opts.includeIds) {
+      if (hasExclude && exclude!.has(id)) continue;
+      const fi = idToIndex.get(id);
+      if (fi !== undefined) subsetIndices[subsetLen++] = fi;
     }
+    if (subsetLen === 0) return [];
   }
 
-  const { offsets, fileIds } = idx;
-  const exclude = opts.excludeIds;
-  const useHeap = opts.topK !== undefined && opts.topK > 0 && opts.topK <= 4096;
+  const totalIter = subsetIndices ? subsetLen : nFiles;
 
   if (useHeap) {
     const cap = opts.topK!;
-    // Max-heap by (score, fileIdx): root (index 0) is the WORST kept item.
+    // Max-heap by (score, fileId): root (index 0) is the WORST kept item.
     const hScore = new Float64Array(cap);
     const hIdx = new Int32Array(cap);
     let hSize = 0;
 
     const worseThan = (s1: number, i1: number, s2: number, i2: number) =>
-      s1 > s2 || (s1 === s2 && i1 > i2);
+      s1 > s2 || (s1 === s2 && fileIds[i1]! > fileIds[i2]!);
 
     const siftUp = (pos: number) => {
       while (pos > 0) {
@@ -563,26 +1086,21 @@ export async function rankColorsInMemory(opts: {
       }
     };
 
-    for (let i = 0; i < nFiles; i++) {
-      if (exclude?.size && exclude.has(fileIds[i]!)) continue;
-      const start = offsets[i]!;
-      const end = offsets[i + 1]!;
+    for (let k = 0; k < totalIter; k++) {
+      const i = subsetIndices ? subsetIndices[k]! : k;
+      const start = starts[i]!;
+      const end = ends[i]!;
       if (start === end) continue;
+      const mLo = maskLo[i]!;
+      const mHi = maskHi[i]!;
 
-      const r = evalGroup(idx, start, end, rankCompiled);
-      if (r.matched < singleMinMatches) continue;
-      if (extraGroups.length > 0) {
-        let ok = true;
-        for (const eg of extraGroups) {
-          if (evalGroup(idx, start, end, eg).matched < eg.minMatches) {
-            ok = false;
-            break;
-          }
-        }
-        if (!ok) continue;
+      const score = scoreGroup(idx, start, end, mLo, mHi, rankCompiled, singleMinMatches);
+      if (Number.isNaN(score)) continue;
+      if (hasExtraFilter && !matchesCompiledFilter(idx, start, end, mLo, mHi, extraAndGroups, extraOrGroups, extraNotGroups)) {
+        continue;
       }
+      if (!subsetIndices && hasExclude && exclude!.has(fileIds[i]!)) continue;
 
-      const score = -r.matched + r.sumDist / r.matched - (r.sumW / r.matched) * 0.02;
       if (hSize < cap) {
         hScore[hSize] = score;
         hIdx[hSize] = i;
@@ -596,34 +1114,36 @@ export async function rankColorsInMemory(opts: {
     }
 
     const order = Array.from({ length: hSize }, (_, k) => k);
-    order.sort((a, b) => hScore[a]! - hScore[b]! || hIdx[a]! - hIdx[b]!);
+    order.sort((a, b) => {
+      const diff = hScore[a]! - hScore[b]!;
+      if (diff !== 0) return diff;
+      const fa = fileIds[hIdx[a]!]!;
+      const fb = fileIds[hIdx[b]!]!;
+      return fa < fb ? -1 : fa > fb ? 1 : 0;
+    });
     return order.map((k) => fileIds[hIdx[k]!]!);
   }
 
-  // Full ranked candidate list (used when streaming into an extra SQL WHERE filter).
+  // Full ranked candidate list (used for deep pagination or fallback after broad filters).
   let cap = 1024;
   let scores = new Float64Array(cap);
   let indices = new Int32Array(cap);
   let count = 0;
 
-  for (let i = 0; i < nFiles; i++) {
-    if (exclude?.size && exclude.has(fileIds[i]!)) continue;
-    const start = offsets[i]!;
-    const end = offsets[i + 1]!;
+  for (let k = 0; k < totalIter; k++) {
+    const i = subsetIndices ? subsetIndices[k]! : k;
+    const start = starts[i]!;
+    const end = ends[i]!;
     if (start === end) continue;
+    const mLo = maskLo[i]!;
+    const mHi = maskHi[i]!;
 
-    const r = evalGroup(idx, start, end, rankCompiled);
-    if (r.matched < singleMinMatches) continue;
-    if (extraGroups.length > 0) {
-      let ok = true;
-      for (const eg of extraGroups) {
-        if (evalGroup(idx, start, end, eg).matched < eg.minMatches) {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) continue;
+    const score = scoreGroup(idx, start, end, mLo, mHi, rankCompiled, singleMinMatches);
+    if (Number.isNaN(score)) continue;
+    if (hasExtraFilter && !matchesCompiledFilter(idx, start, end, mLo, mHi, extraAndGroups, extraOrGroups, extraNotGroups)) {
+      continue;
     }
+    if (!subsetIndices && hasExclude && exclude!.has(fileIds[i]!)) continue;
 
     if (count === cap) {
       cap *= 2;
@@ -634,12 +1154,18 @@ export async function rankColorsInMemory(opts: {
       scores = ns;
       indices = ni;
     }
-    scores[count] = -r.matched + r.sumDist / r.matched - (r.sumW / r.matched) * 0.02;
+    scores[count] = score;
     indices[count] = i;
     count++;
   }
 
   const order = Array.from({ length: count }, (_, k) => k);
-  order.sort((a, b) => scores[a]! - scores[b]! || indices[a]! - indices[b]!);
+  order.sort((a, b) => {
+    const diff = scores[a]! - scores[b]!;
+    if (diff !== 0) return diff;
+    const fa = fileIds[indices[a]!]!;
+    const fb = fileIds[indices[b]!]!;
+    return fa < fb ? -1 : fa > fb ? 1 : 0;
+  });
   return order.map((k) => fileIds[indices[k]!]!);
 }

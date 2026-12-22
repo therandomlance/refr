@@ -317,16 +317,67 @@ function colorTokenClause(colors: string[], exact: boolean): Sql {
 }
 
 export type ColorGroup = { colors: string[]; radius: number; minMatches: number };
-export type ColorRank = { colors: string[]; radius: number; groups?: ColorGroup[] };
+export type ColorFilter = {
+  /** Every group must match (AND). */
+  andGroups: ColorGroup[];
+  /** If non-empty, at least one group must match (OR). */
+  orGroups: ColorGroup[];
+  /** None of these groups may match (NOT). */
+  notGroups: ColorGroup[];
+};
+export type ColorRank = { colors: string[]; radius: number; groups?: ColorGroup[]; filter?: ColorFilter };
+
+function tokenToColorGroup(t: Token): ColorGroup | null {
+  if (t.kind !== "tag" || t.wildcard) return null;
+  const parsed = parseColorKeyword(t.tag);
+  if (!parsed || parsed.length === 0) return null;
+  const radius = t.exact ? COLOR_RADIUS_EXACT : parsed.length > 1 ? COLOR_RADIUS_PALETTE : COLOR_RADIUS_NORMAL;
+  return { colors: parsed, radius, minMatches: minPaletteMatches(parsed.length) };
+}
 
 /** True when a token is a positive (non-negated) `color:` filter. */
 export function isPositiveColorToken(t: Token): boolean {
-  return t.kind === "tag" && !t.negate && parseColorKeyword(t.tag) !== null;
+  return t.kind === "tag" && !t.negate && !t.wildcard && parseColorKeyword(t.tag) !== null;
 }
 
 /** True when a token is a positive, non-OR (AND-conjunctive) `color:` filter. */
 export function isPositiveAndColorToken(t: Token): boolean {
   return isPositiveColorToken(t) && !t.or;
+}
+
+/** Split tokens into an in-memory `ColorFilter` (AND, pure-color OR, and NOT color groups)
+ *  plus the remaining non-color tokens. Mixed color+non-color OR groups stay in `rest`
+ *  so SQL preserves exact OR semantics. Returns null when no color tokens can be extracted. */
+export function extractColorFilter(tokens: Token[]): { filter: ColorFilter; rest: Token[] } | null {
+  const filterTokens = tokens.filter((t) => t.kind === "tag" || t.kind === "cluster");
+  const ors = filterTokens.filter((t) => !t.negate && t.or);
+  const allOrsAreColor = ors.length > 0 && ors.every((t) => tokenToColorGroup(t) !== null);
+
+  const andGroups: ColorGroup[] = [];
+  const orGroups: ColorGroup[] = [];
+  const notGroups: ColorGroup[] = [];
+  const rest: Token[] = [];
+
+  for (const t of tokens) {
+    const g = tokenToColorGroup(t);
+    if (!g) {
+      rest.push(t);
+      continue;
+    }
+    if (t.negate) {
+      notGroups.push(g);
+    } else if (t.or) {
+      if (allOrsAreColor) orGroups.push(g);
+      else rest.push(t);
+    } else {
+      andGroups.push(g);
+    }
+  }
+
+  if (andGroups.length === 0 && orGroups.length === 0 && notGroups.length === 0) {
+    return null;
+  }
+  return { filter: { andGroups, orGroups, notGroups }, rest };
 }
 
 /** Collect all positive `color:` chips into one color-ranking spec for `sort === "similarity"`. */
@@ -353,7 +404,13 @@ export function colorRankFromTokens(tokens: Token[]): ColorRank | undefined {
   }
   if (colors.length === 0) return undefined;
   const radius = allExact ? COLOR_RADIUS_EXACT : colors.length > 1 ? COLOR_RADIUS_PALETTE : COLOR_RADIUS_NORMAL;
-  return { colors, radius, ...(groups.length > 0 ? { groups } : {}) };
+  const extracted = extractColorFilter(tokens);
+  return {
+    colors,
+    radius,
+    ...(groups.length > 0 ? { groups } : {}),
+    ...(extracted ? { filter: extracted.filter } : {}),
+  };
 }
 
 function buildColorRankJoin(rank: ColorRank): Sql {

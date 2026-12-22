@@ -594,6 +594,8 @@ async function makeThumb(job: ThumbJob): Promise<boolean> {
       await db.fileMeta.updateMany({ where: { fileId: job.fileId }, data: { dhash: null } }).catch(() => undefined);
       await db.fileEmbedding.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
       await db.fileColor.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
+      const { removeColorsFromIndex } = await import("./colors");
+      removeColorsFromIndex([job.fileId]);
     }
     return true;
   } catch {

@@ -4,17 +4,19 @@ import { db } from "refr/server/db";
 import type { TimelineBucket } from "refr/lib/timeline";
 import * as config from "./config";
 import { currentModelId } from "./ml";
-import { rankColorsInMemory } from "./colors";
+import { matchColorsInMemory, rankColorsInMemory } from "./colors";
 import { getRules } from "./tagRules";
 import { resolveAlias } from "refr/lib/tag-rules";
 import {
   escapeLike,
   fpUnderSql,
   SUMMARY_COLS,
+  VISIBLE_SQL,
   buildListQuery,
   nextCursorFor,
   PAGE_SIZE,
   pathUnderSql,
+  type ColorFilter,
   type ColorRank,
   type FileSummary,
   type ListResult,
@@ -115,9 +117,24 @@ async function attachTags(items: FileSummary[]): Promise<FileSummary[]> {
   return items.map((f) => ({ ...f, tags: byFile.get(f.id) ?? [] }));
 }
 
+const COLOR_PREFILTER_LIMIT = 20_000;
+const COLOR_JSON_IN_LIMIT = 20_000;
+
+function toMs(v: number | bigint | Date | undefined): number {
+  return v === undefined ? 0 : typeof v === "object" ? v.getTime() : Number(v);
+}
+
+function combineColorJsonWhere(base: Sql, mode: "include" | "exclude", ids: string[]): Sql {
+  const op = mode === "include" ? "IN" : "NOT IN";
+  return {
+    text: `(${base.text}) AND f.id ${op} (SELECT value FROM json_each(?))`,
+    params: [...base.params, JSON.stringify(ids)],
+  };
+}
+
 /** Fast path for color-similarity sort: scores all indexed swatches in RAM
- *  (Float32Array) and only hits SQLite for hidden duplicates / optional extra filters
- *  plus the final page's FileSummary rows. */
+ *  (Float32Array + 64-bit OKLab cell mask) and only hits SQLite for hidden duplicates /
+ *  optional extra non-color filters plus the final page's FileSummary rows. */
 async function executeColorRankedList(input: {
   where?: Sql;
   /** `null` = caller verified no non-color filters exist beyond VISIBLE_SQL;
@@ -131,7 +148,7 @@ async function executeColorRankedList(input: {
   const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
   const need = offset + input.limit + 1;
 
-  // Case 1: Pure positive color/palette search (no extra tag/path/negation filters).
+  // Case 1: Pure color/palette search (including -color: / ~color:; no extra tag/path filters).
   if (input.nonColorWhere === null) {
     const hiddenRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
       `SELECT m.fileId FROM FileMeta m WHERE m.duplicateOf IS NOT NULL`,
@@ -141,6 +158,7 @@ async function executeColorRankedList(input: {
       rankColors: input.colorRank.colors,
       rankRadius: input.colorRank.radius,
       groups: input.colorRank.groups,
+      filter: input.colorRank.filter,
       excludeIds,
       topK: need,
     });
@@ -155,23 +173,72 @@ async function executeColorRankedList(input: {
     };
   }
 
-  // Case 2: Combined with tags, paths, negations, ORs, or direct caller passing `where`.
+  // Case 2: Combined with tags, paths, metadata filters, or direct caller passing `where`.
   const filterWhere = input.nonColorWhere ?? input.where;
-  const candidates = await rankColorsInMemory({
-    rankColors: input.colorRank.colors,
-    rankRadius: input.colorRank.radius,
-    groups: input.colorRank.groups,
-  });
-  if (candidates.length === 0) {
-    return { items: [], nextCursor: null, prevCursor: null };
+  if (!filterWhere) {
+    const ranked = await rankColorsInMemory({
+      rankColors: input.colorRank.colors,
+      rankRadius: input.colorRank.radius,
+      groups: input.colorRank.groups,
+      filter: input.colorRank.filter,
+      topK: need,
+    });
+    const slice = ranked.slice(offset, offset + input.limit + 1);
+    const hasMore = slice.length > input.limit;
+    const items = await listByOrderedIds(slice.slice(0, input.limit));
+    return {
+      items,
+      nextCursor: hasMore ? String(offset + items.length) : null,
+      prevCursor: null,
+    };
   }
 
+  // Probe the non-color SQL filter first: for selective filters (tags, folders, favs, dates)
+  // this returns all matching IDs in ONE query, and color ranking only inspects those files.
+  const probeRows = await db.$queryRawUnsafe<{ id: string }[]>(
+    `SELECT f.id FROM File f WHERE ${filterWhere.text} LIMIT ?`,
+    ...filterWhere.params,
+    COLOR_PREFILTER_LIMIT + 1,
+  );
+  if (probeRows.length === 0) {
+    return { items: [], nextCursor: null, prevCursor: null };
+  }
+  if (probeRows.length <= COLOR_PREFILTER_LIMIT) {
+    const includeIds = new Set(probeRows.map((r) => r.id));
+    const ranked = await rankColorsInMemory({
+      rankColors: input.colorRank.colors,
+      rankRadius: input.colorRank.radius,
+      groups: input.colorRank.groups,
+      filter: input.colorRank.filter,
+      includeIds,
+      topK: need,
+    });
+    const slice = ranked.slice(offset, offset + input.limit + 1);
+    const hasMore = slice.length > input.limit;
+    const items = await listByOrderedIds(slice.slice(0, input.limit));
+    return {
+      items,
+      nextCursor: hasMore ? String(offset + items.length) : null,
+      prevCursor: null,
+    };
+  }
+
+  // Broad non-color filter (>20k files, e.g. filetype:image): progressively widen topK
+  // so common matches finish in a single fast heap + 1-2 json_each batches.
   const passed: string[] = [];
-  if (!filterWhere) {
-    passed.push(...candidates.slice(0, need));
-  } else {
-    const BATCH = 1000;
-    for (let i = 0; i < candidates.length && passed.length < need; i += BATCH) {
+  let checked = 0;
+  let k: number | undefined = Math.max(need * 4, 2000);
+  const BATCH = 1000;
+
+  for (;;) {
+    const candidates = await rankColorsInMemory({
+      rankColors: input.colorRank.colors,
+      rankRadius: input.colorRank.radius,
+      groups: input.colorRank.groups,
+      filter: input.colorRank.filter,
+      topK: k,
+    });
+    for (let i = checked; i < candidates.length && passed.length < need; i += BATCH) {
       const chunk = candidates.slice(i, i + BATCH);
       const rows = await db.$queryRawUnsafe<{ id: string }[]>(
         `SELECT f.id FROM File f JOIN json_each(?) j ON j.value = f.id WHERE ${filterWhere.text}`,
@@ -186,6 +253,9 @@ async function executeColorRankedList(input: {
         if (passed.length >= need) break;
       }
     }
+    checked = candidates.length;
+    if (passed.length >= need || k === undefined || candidates.length < k) break;
+    k = k < 16_000 ? k * 4 : undefined;
   }
 
   const slice = passed.slice(offset, offset + input.limit + 1);
@@ -199,26 +269,153 @@ async function executeColorRankedList(input: {
   };
 }
 
-/** Execute the shared list query (§9.4) against the DB. */
-export async function executeList(input: {
-  where?: Sql;
+/** Stream `File` in keyset `(mtime, id)` order and filter by a large in-memory color set. */
+async function executeDateStreamedColorList(input: {
+  baseWhere: Sql;
+  mode: "include" | "exclude";
+  idSet: ReadonlySet<string>;
+  cursor?: string | null;
+  limit: number;
+}): Promise<ListResult> {
+  const cursor = input.cursor ?? null;
+  const backward = cursor?.startsWith("^") ?? false;
+  const seek = cursor?.startsWith("!") ?? false;
+  const raw = cursor ? cursor.replace(/^[!^]/, "") : null;
+
+  let curMtime: number | null = null;
+  let curId: string | null = null;
+  if (raw) {
+    const [m, id] = raw.split("|");
+    curMtime = Number(m);
+    curId = id ?? "";
+  }
+
+  const matches = (id: string) => (input.mode === "include" ? input.idSet.has(id) : !input.idSet.has(id));
+  const collected: { id: string; mtime: number }[] = [];
+  const need = input.limit + 1;
+  const CHUNK = 2000;
+
+  for (;;) {
+    let text = `SELECT f.id, f.mtime FROM File f WHERE (${input.baseWhere.text})`;
+    const params: unknown[] = [...input.baseWhere.params];
+    if (curMtime !== null && curId !== null) {
+      text += backward ? ` AND (f.mtime, f.id) > (?, ?)` : ` AND (f.mtime, f.id) < (?, ?)`;
+      params.push(curMtime, curId);
+    }
+    text += backward
+      ? ` ORDER BY f.mtime ASC, f.id ASC LIMIT ?`
+      : ` ORDER BY f.mtime DESC, f.id DESC LIMIT ?`;
+    params.push(CHUNK);
+
+    const rows = await db.$queryRawUnsafe<{ id: string; mtime: number | bigint | Date }[]>(text, ...params);
+    if (rows.length === 0) break;
+    for (const r of rows) {
+      if (!matches(r.id)) continue;
+      collected.push({ id: r.id, mtime: toMs(r.mtime) });
+      if (collected.length >= need) break;
+    }
+    if (collected.length >= need || rows.length < CHUNK) break;
+    const last = rows[rows.length - 1]!;
+    curMtime = toMs(last.mtime);
+    curId = last.id;
+  }
+
+  const hasMore = collected.length > input.limit;
+  const page = collected.slice(0, input.limit);
+  if (backward) page.reverse();
+
+  const items = await listByOrderedIds(page.map((r) => r.id));
+
+  let nextCursor: string | null = null;
+  if (!backward && hasMore && page.length > 0) {
+    const last = page[page.length - 1]!;
+    nextCursor = `${last.mtime}|${last.id}`;
+  }
+
+  let prevCursor: string | null = null;
+  if ((backward || seek) && page.length > 0) {
+    const first = page[0]!;
+    let checkM = first.mtime;
+    let checkId = first.id;
+    let hasNewer = false;
+    for (;;) {
+      const rows = await db.$queryRawUnsafe<{ id: string; mtime: number | bigint | Date }[]>(
+        `SELECT f.id, f.mtime FROM File f WHERE (${input.baseWhere.text}) AND (f.mtime, f.id) > (?, ?)
+         ORDER BY f.mtime ASC, f.id ASC LIMIT ?`,
+        ...input.baseWhere.params,
+        checkM,
+        checkId,
+        CHUNK,
+      );
+      if (rows.length === 0) break;
+      if (rows.some((r) => matches(r.id))) {
+        hasNewer = true;
+        break;
+      }
+      if (rows.length < CHUNK) break;
+      const last = rows[rows.length - 1]!;
+      checkM = toMs(last.mtime);
+      checkId = last.id;
+    }
+    if (hasNewer) prevCursor = `^${first.mtime}|${first.id}`;
+  }
+
+  return { items, nextCursor, prevCursor };
+}
+
+/** Fast path for non-similarity sorts (date/name/size/random) when color filters are present. */
+async function executeColorFilteredList(input: {
   nonColorWhere?: Sql | null;
+  colorFilter: ColorFilter;
   sort: Sort;
   cursor?: string | null;
-  limit?: number;
+  limit: number;
+  clusterId?: number;
+}): Promise<ListResult> {
+  const colorMatch = await matchColorsInMemory(input.colorFilter);
+  if (colorMatch.mode === "include" && colorMatch.ids.length === 0) {
+    return { items: [], nextCursor: null, prevCursor: null };
+  }
+  const baseWhere = input.nonColorWhere ?? VISIBLE_SQL;
+  if (colorMatch.mode === "exclude" && colorMatch.ids.length === 0) {
+    return executeSqlList({
+      where: baseWhere,
+      sort: input.sort,
+      cursor: input.cursor,
+      limit: input.limit,
+      clusterId: input.clusterId,
+    });
+  }
+  if (
+    colorMatch.ids.length > COLOR_JSON_IN_LIMIT &&
+    (input.sort === "date" || (input.sort === "similarity" && !(input.clusterId && input.clusterId > 0)))
+  ) {
+    return executeDateStreamedColorList({
+      baseWhere,
+      mode: colorMatch.mode,
+      idSet: new Set(colorMatch.ids),
+      cursor: input.cursor,
+      limit: input.limit,
+    });
+  }
+  return executeSqlList({
+    where: combineColorJsonWhere(baseWhere, colorMatch.mode, colorMatch.ids),
+    sort: input.sort,
+    cursor: input.cursor,
+    limit: input.limit,
+    clusterId: input.clusterId,
+  });
+}
+
+async function executeSqlList(input: {
+  where?: Sql;
+  sort: Sort;
+  cursor?: string | null;
+  limit: number;
   clusterId?: number;
   colorRank?: ColorRank;
 }): Promise<ListResult> {
-  const limit = input.limit ?? PAGE_SIZE;
-  if (input.sort === "similarity" && input.colorRank && input.colorRank.colors.length > 0) {
-    return executeColorRankedList({
-      where: input.where,
-      nonColorWhere: input.nonColorWhere,
-      cursor: input.cursor,
-      limit,
-      colorRank: input.colorRank,
-    });
-  }
+  const limit = input.limit;
   const cursor = input.cursor ?? null;
   const backward = cursor?.startsWith("^") ?? false;
   const seek = cursor?.startsWith("!") ?? false;
@@ -232,8 +429,6 @@ export async function executeList(input: {
   // Drop the lookahead BEFORE reversing; otherwise every backward page skips a file.
   const page = rawRows.slice(0, limit);
   if (backward) page.reverse();
-  const toMs = (v: number | bigint | Date | undefined): number =>
-    v === undefined ? 0 : typeof v === "object" ? v.getTime() : Number(v);
   const items: FileSummary[] = await attachTags(
     page.map((r) => ({
       id: r.id,
@@ -272,13 +467,87 @@ export async function executeList(input: {
   return { items, nextCursor, prevCursor };
 }
 
+/** Execute the shared list query (§9.4) against the DB. */
+export async function executeList(input: {
+  where?: Sql;
+  nonColorWhere?: Sql | null;
+  colorFilter?: ColorFilter;
+  sort: Sort;
+  cursor?: string | null;
+  limit?: number;
+  clusterId?: number;
+  colorRank?: ColorRank;
+}): Promise<ListResult> {
+  const limit = input.limit ?? PAGE_SIZE;
+  if (input.sort === "similarity" && input.colorRank && input.colorRank.colors.length > 0) {
+    return executeColorRankedList({
+      where: input.where,
+      nonColorWhere: input.nonColorWhere,
+      cursor: input.cursor,
+      limit,
+      colorRank: input.colorRank,
+    });
+  }
+  if (input.colorFilter) {
+    return executeColorFilteredList({
+      nonColorWhere: input.nonColorWhere,
+      colorFilter: input.colorFilter,
+      sort: input.sort,
+      cursor: input.cursor,
+      limit,
+      clusterId: input.clusterId,
+    });
+  }
+  return executeSqlList({
+    where: input.where,
+    sort: input.sort,
+    cursor: input.cursor,
+    limit,
+    clusterId: input.clusterId,
+    colorRank: input.colorRank,
+  });
+}
+
 /** Load a complete visible month; the client virtualizes its rows, not its data. */
-export async function timelineMonth(where: Sql | undefined, month: z.infer<typeof timelineMonthSchema>): Promise<ListResult> {
+export async function timelineMonth(
+  where: Sql | undefined,
+  month: z.infer<typeof timelineMonthSchema>,
+  colorOpts?: { colorFilter?: ColorFilter; nonColorWhere?: Sql | null },
+): Promise<ListResult> {
   const start = new Date(0);
   start.setFullYear(month.year, month.month - 1, 1);
   start.setHours(0, 0, 0, 0);
   const end = new Date(start);
   end.setMonth(end.getMonth() + 1);
+
+  if (colorOpts?.colorFilter) {
+    const colorMatch = await matchColorsInMemory(colorOpts.colorFilter);
+    if (colorMatch.mode === "include" && colorMatch.ids.length === 0) {
+      return { items: [], nextCursor: null, prevCursor: null };
+    }
+    const baseWhere = colorOpts.nonColorWhere ?? VISIBLE_SQL;
+    const rows = await db.$queryRawUnsafe<
+      (Omit<FileSummary, "mtime" | "favorite"> & { mtime: number | bigint | Date; favorite: number | bigint })[]
+    >(
+      `SELECT ${SUMMARY_COLS} FROM File f
+       WHERE (${baseWhere.text}) AND f.mtime >= ? AND f.mtime < ?
+       ORDER BY f.mtime DESC, f.id DESC`,
+      ...baseWhere.params, start.getTime(), end.getTime(),
+    );
+    const idSet = colorMatch.ids.length > 0 ? new Set(colorMatch.ids) : null;
+    const filtered = idSet
+      ? rows.filter((r) => (colorMatch.mode === "include" ? idSet.has(r.id) : !idSet.has(r.id)))
+      : rows;
+    const items = await attachTags(
+      filtered.map((r) => ({
+        ...r,
+        mtime: toMs(r.mtime),
+        favorite: Boolean(r.favorite),
+      })),
+    );
+    return { items, nextCursor: null, prevCursor: null };
+  }
+
   const rows = await db.$queryRawUnsafe<(Omit<FileSummary, "mtime" | "favorite"> & { mtime: number | bigint | Date; favorite: number | bigint })[]>(
     `SELECT ${SUMMARY_COLS} FROM File f
      WHERE (${where?.text ?? "1=1"}) AND f.mtime >= ? AND f.mtime < ?
@@ -305,7 +574,57 @@ export async function timelineMonth(where: Sql | undefined, month: z.infer<typeo
  * to files under those library roots (timeline-enabled libraries). mtime is
  * stored by Prisma as integer ms; `unixepoch` wants seconds.
  */
-export async function timelineBuckets(where?: Sql, roots?: string[]): Promise<TimelineBucket[]> {
+export async function timelineBuckets(
+  where?: Sql,
+  roots?: string[],
+  colorOpts?: { colorFilter?: ColorFilter; nonColorWhere?: Sql | null },
+): Promise<TimelineBucket[]> {
+  if (colorOpts?.colorFilter) {
+    const colorMatch = await matchColorsInMemory(colorOpts.colorFilter);
+    if (colorMatch.mode === "include" && colorMatch.ids.length === 0) return [];
+    const baseWhere = colorOpts.nonColorWhere ?? VISIBLE_SQL;
+    if (colorMatch.mode === "exclude" && colorMatch.ids.length === 0) {
+      return timelineBuckets(baseWhere, roots);
+    }
+    if (colorMatch.ids.length > COLOR_JSON_IN_LIMIT && colorOpts.nonColorWhere) {
+      // Selective non-color filter + broad color match: probe non-color rows and bucket in RAM.
+      const clauses = [baseWhere.text];
+      const params: unknown[] = [...baseWhere.params];
+      const libraries = libraryRootsWhere(roots);
+      if (libraries) {
+        clauses.push(libraries.text);
+        params.push(...libraries.params);
+      }
+      const probe = await db.$queryRawUnsafe<{ id: string; mtime: number | bigint | Date }[]>(
+        `SELECT f.id, f.mtime FROM File f WHERE ${clauses.join(" AND ")} LIMIT ?`,
+        ...params,
+        COLOR_PREFILTER_LIMIT + 1,
+      );
+      if (probe.length <= COLOR_PREFILTER_LIMIT) {
+        const idSet = new Set(colorMatch.ids);
+        const byMonth = new Map<string, TimelineBucket>();
+        for (const r of probe) {
+          if (colorMatch.mode === "include" ? !idSet.has(r.id) : idSet.has(r.id)) continue;
+          const ms = toMs(r.mtime);
+          const d = new Date(ms);
+          const year = d.getFullYear();
+          const month = d.getMonth() + 1;
+          const key = `${year}-${month}`;
+          const existing = byMonth.get(key);
+          if (existing) {
+            existing.count++;
+            if (ms < existing.minMtime) existing.minMtime = ms;
+            if (ms > existing.maxMtime) existing.maxMtime = ms;
+          } else {
+            byMonth.set(key, { year, month, count: 1, minMtime: ms, maxMtime: ms });
+          }
+        }
+        return [...byMonth.values()].sort((a, b) => b.maxMtime - a.maxMtime);
+      }
+    }
+    return timelineBuckets(combineColorJsonWhere(baseWhere, colorMatch.mode, colorMatch.ids), roots);
+  }
+
   const clauses = [where?.text ?? "1=1"];
   const params: unknown[] = [...(where?.params ?? [])];
   const libraries = libraryRootsWhere(roots);
