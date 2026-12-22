@@ -63,36 +63,69 @@ export function StudyImage({
   tools,
   zoom,
   setZoom,
+  initialSize,
+  interactive = true,
 }: {
   id: string;
   tools: StudyTools;
   zoom: ZoomState;
-  setZoom: (z: ZoomState | ((prev: ZoomState) => ZoomState)) => void;
+  setZoom?: (z: ZoomState | ((prev: ZoomState) => ZoomState)) => void;
+  /** known natural dimensions so the box sizes before the original finishes loading */
+  initialSize?: { w: number; h: number } | null;
+  /** false for off-screen swipe-track neighbours (no wheel/zoom/backdrop handlers, low fetch priority) */
+  interactive?: boolean;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
-  const [nat, setNat] = useState<{ w: number; h: number } | null>(null);
+  const thumbRef = useRef<HTMLImageElement>(null);
+  const [fullNat, setFullNat] = useState<{ w: number; h: number } | null>(null);
+  const [thumbNat, setThumbNat] = useState<{ w: number; h: number } | null>(null);
+  const [fullLoaded, setFullLoaded] = useState(false);
+  const [fullError, setFullError] = useState(false);
+  const [thumbError, setThumbError] = useState(false);
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
   const panDrag = useRef<{ x: number; y: number; sx: number; sy: number } | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // cached images can finish before React attaches onLoad
   useLayoutEffect(() => {
     const img = imgRef.current;
-    if (img?.complete && img.naturalWidth) setNat({ w: img.naturalWidth, h: img.naturalHeight });
+    if (img?.complete && img.naturalWidth > 0) {
+      setFullNat({ w: img.naturalWidth, h: img.naturalHeight });
+      setFullLoaded(true);
+    }
+    const thumb = thumbRef.current;
+    if (thumb?.complete && thumb.naturalWidth > 0) {
+      setThumbNat({ w: thumb.naturalWidth, h: thumb.naturalHeight });
+    }
   }, [id]);
 
   useLayoutEffect(() => {
     const el = frameRef.current;
     if (!el) return;
+    const measure = () => {
+      const width = el.clientWidth;
+      const height = el.clientHeight;
+      if (width > 0 && height > 0) {
+        setBox((prev) => (prev?.width === width && prev.height === height ? prev : { width, height }));
+      }
+    };
+    measure();
     // the element's own window: inside the pop-out reference window it's another document
     const RO = el.ownerDocument.defaultView?.ResizeObserver ?? ResizeObserver;
-    const ro = new RO(() => setBox({ width: el.clientWidth, height: el.clientHeight }));
+    const ro = new RO(measure);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
   // native listener: React's onWheel is passive and can't preventDefault
   useEffect(() => {
+    if (!interactive || !setZoom) return;
     const el = frameRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
@@ -104,60 +137,100 @@ export function StudyImage({
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [setZoom]);
+  }, [interactive, setZoom]);
 
-  const fitted = nat && box ? fitContain(nat.w, nat.h, box) : null;
-  const zoomed = zoom.zoom > 1;
+  const fallbackNat = initialSize && initialSize.w > 0 && initialSize.h > 0 ? initialSize : null;
+  const displayNat = fullNat ?? fallbackNat ?? (fullError ? thumbNat : null);
+  const fitted = displayNat && box ? fitContain(displayNat.w, displayNat.h, box) : null;
+  const zoomed = interactive && zoom.zoom > 1;
 
   const onDoubleClick = (e: React.MouseEvent) => {
+    if (!interactive || !setZoom) return;
     if (zoomed) return setZoom(ZOOM_RESET);
     const r = frameRef.current!.getBoundingClientRect();
     const p = { x: e.clientX - (r.left + r.width / 2), y: e.clientY - (r.top + r.height / 2) };
     // 1:1 pixels; images already shown at native size get a plain 2×
-    const oneToOne = nat && fitted ? nat.w / fitted.width : 2;
+    const oneToOne = fullNat && fitted ? fullNat.w / fitted.width : 2;
     setZoom((s) => zoomTo(s, p, oneToOne > 1.05 ? oneToOne : 2));
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
-    if (!zoomed || e.button !== 0) return;
+    if (!zoomed || !setZoom || e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     panDrag.current = { x: e.clientX, y: e.clientY, sx: zoom.x, sy: zoom.y };
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const d = panDrag.current;
-    if (!d) return;
+    if (!d || !setZoom) return;
     setZoom((s) => ({ ...s, x: d.sx + e.clientX - d.x, y: d.sy + e.clientY - d.y }));
   };
   const endPan = () => { panDrag.current = null; };
 
-  const transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.zoom})${tools.flip ? " scaleX(-1)" : ""}`;
+  const onFullLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    const img = e.currentTarget;
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setFullNat({ w: img.naturalWidth, h: img.naturalHeight });
+    }
+    if (typeof img.decode === "function") {
+      // keep the thumbnail visible until the full-res bitmap is decoded so mobile
+      // browsers don't flash blank while decoding large originals off-thread
+      void img.decode().catch(() => undefined).finally(() => {
+        if (mountedRef.current) setFullLoaded(true);
+      });
+    } else {
+      setFullLoaded(true);
+    }
+  };
+
+  const filter = studyFilter(tools);
+  const activeZoom = interactive ? zoom : ZOOM_RESET;
+  const transform = `translate(${activeZoom.x}px, ${activeZoom.y}px) scale(${activeZoom.zoom})${tools.flip ? " scaleX(-1)" : ""}`;
+  const showThumb = (!fullLoaded || fullError) && !thumbError;
 
   return (
-    <div className="vstudy-frame" ref={frameRef} data-backdrop="">
+    <div className="vstudy-frame" ref={frameRef} data-backdrop={interactive ? "" : undefined}>
       <div
         className={`vstudy${fitted ? "" : " pending"}${zoomed ? " zoomed" : ""}`}
-        style={{ width: fitted?.width, height: fitted?.height, transform, "--zoom": zoom.zoom } as React.CSSProperties}
-        onDoubleClick={onDoubleClick}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={endPan}
-        onPointerCancel={endPan}
+        style={{ width: fitted?.width, height: fitted?.height, transform, "--zoom": activeZoom.zoom } as React.CSSProperties}
+        onDoubleClick={interactive ? onDoubleClick : undefined}
+        onPointerDown={interactive ? onPointerDown : undefined}
+        onPointerMove={interactive ? onPointerMove : undefined}
+        onPointerUp={interactive ? endPan : undefined}
+        onPointerCancel={interactive ? endPan : undefined}
       >
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          ref={imgRef}
-          src={`/api/file/${id}`}
-          alt=""
-          draggable={false}
-          style={{ filter: studyFilter(tools) }}
-          onLoad={(e) => setNat({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-          onError={(e) => {
-            const img = e.currentTarget;
-            if (img.dataset.fallback) return;
-            img.dataset.fallback = "1";
-            img.src = thumbUrl(id);
-          }}
-        />
+        {showThumb && (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            ref={thumbRef}
+            className="vstudy-thumb"
+            src={thumbUrl(id)}
+            alt=""
+            draggable={false}
+            style={{ filter }}
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setThumbNat({ w: img.naturalWidth, h: img.naturalHeight });
+              }
+            }}
+            onError={() => setThumbError(true)}
+          />
+        )}
+        {!fullError && (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            ref={imgRef}
+            className={`vstudy-full${fullLoaded ? "" : " loading"}`}
+            src={`/api/file/${id}`}
+            alt=""
+            draggable={false}
+            decoding="async"
+            fetchPriority={interactive ? "high" : "low"}
+            style={{ filter }}
+            onLoad={onFullLoad}
+            onError={() => setFullError(true)}
+          />
+        )}
         {fitted && <GridOverlay grid={tools.grid} />}
       </div>
     </div>

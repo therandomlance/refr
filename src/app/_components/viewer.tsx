@@ -1,7 +1,7 @@
 "use client";
 import { Icon } from "./icon";
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "refr/trpc/react";
 import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
@@ -21,10 +21,7 @@ import { StudyFilterDefs, StudyImage } from "./study-image";
 import { Markdown } from "./markdown";
 import { thumbUrl } from "refr/lib/thumbs";
 import { NARROW_MAX_WIDTH, NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
-
-/** gap between adjacent panes in the swipe track, px */
-const PANE_GAP = 16;
-const SNAP_MS = 220;
+import { createSwipeController, type SwipeController, type SwipeDir } from "refr/lib/viewer-swipe";
 
 /**
  * Fullscreen viewer (§10.2). Left panel: metadata + options. Right: tag manager
@@ -70,9 +67,29 @@ export function Viewer({
   // Swipe track: prev / current / next panes slide with the finger. Transforms are
   // written straight to the DOM during a drag so moves don't re-render React.
   const trackRef = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ x: number; y: number; axis: "x" | "y" | null; dx: number; lastX: number; lastT: number; v: number } | null>(null);
-  const pendingNav = useRef<number | null>(null);
-  const settling = useRef(false);
+  const swipeHooksRef = useRef<{
+    hasNeighbor: (dir: SwipeDir) => boolean;
+    onCommit: (dir: SwipeDir) => boolean;
+    reduceMotion: () => boolean;
+  }>({
+    hasNeighbor: () => false,
+    onCommit: () => false,
+    reduceMotion: () => false,
+  });
+  const swipeRef = useRef<SwipeController | null>(null);
+  swipeRef.current ??= createSwipeController({
+    setTrack: (px, ms = 0) => {
+      const el = trackRef.current;
+      if (!el) return;
+      el.style.transition = ms ? `transform ${ms}ms cubic-bezier(.2,.75,.3,1)` : "none";
+      el.style.transform = px ? `translate3d(${px}px,0,0)` : "";
+    },
+    getWidth: () => trackRef.current?.clientWidth ?? window.innerWidth,
+    hasNeighbor: (dir) => swipeHooksRef.current.hasNeighbor(dir),
+    onCommit: (dir) => swipeHooksRef.current.onCommit(dir),
+    reduceMotion: () => swipeHooksRef.current.reduceMotion(),
+  });
+  useEffect(() => () => swipeRef.current?.destroy(), []);
 
   // local id state lets us swap images without re-mounting the viewer
   const [localId, setLocalId] = useState(fileId);
@@ -92,8 +109,19 @@ export function Viewer({
   const currentId = onNavigate ? fileId : localId;
 
   const study = useStudyTools();
-  const [zoom, setZoom] = useState<ZoomState>(ZOOM_RESET);
-  useEffect(() => setZoom(ZOOM_RESET), [currentId, controlledIndex]);
+  const zoomKey = `${currentId}:${controlledIndex ?? ""}`;
+  const zoomKeyRef = useRef(zoomKey);
+  zoomKeyRef.current = zoomKey;
+  const [zoomState, setZoomState] = useState<{ key: string; value: ZoomState }>({ key: zoomKey, value: ZOOM_RESET });
+  const zoom = zoomState.key === zoomKey ? zoomState.value : ZOOM_RESET;
+  const setZoom = useCallback((next: ZoomState | ((prev: ZoomState) => ZoomState)) => {
+    setZoomState((cur) => {
+      const key = zoomKeyRef.current;
+      const prev = cur.key === key ? cur.value : ZOOM_RESET;
+      const value = typeof next === "function" ? next(prev) : next;
+      return { key, value };
+    });
+  }, []);
   const zoomed = zoom.zoom > 1;
 
   // keep the previous file while the next one loads so the info panel stays mounted
@@ -140,32 +168,17 @@ export function Viewer({
   const baseIndex = onNavigate && controlledIndex !== undefined ? controlledIndex : listIndex;
   const prevItem = baseIndex > 0 ? items[baseIndex - 1] : undefined;
   const nextItem = baseIndex >= 0 ? items[baseIndex + 1] : undefined;
-  const nav = (delta: number) => {
+  const nav = (delta: number): boolean => {
     if (onNavigate && controlledIndex !== undefined) {
       onNavigate(controlledIndex + delta);
-      return;
+      return true;
     }
     const next = items[listIndex + delta];
-    if (next) {
-      setId(next.id);
-      if (listIndex + delta > items.length - 10) loadMore?.();
-    }
+    if (!next || next.id === currentId) return false;
+    setId(next.id);
+    if (listIndex + delta > items.length - 10) loadMore?.();
+    return true;
   };
-
-  // Warm the browser cache with the neighbouring originals so arrow navigation
-  // doesn't wait on a full download (videos are skipped — too heavy to prefetch).
-  // ponytail: no cancellation — fast scrubbing may leave a few stale fetches running.
-  const prevId = items[listIndex - 1]?.mediaType === "image" ? items[listIndex - 1]!.id : null;
-  const nextId = items[listIndex + 1]?.mediaType === "image" ? items[listIndex + 1]!.id : null;
-  useEffect(() => {
-    if (listIndex < 0) return;
-    for (const id of [nextId, prevId]) {
-      if (!id) continue;
-      const img = new Image();
-      img.decoding = "async";
-      img.src = `/api/file/${id}`;
-    }
-  }, [listIndex, prevId, nextId]);
 
   const copyPath = (path: string) => {
     void copyText(path).then((ok) =>
@@ -219,93 +232,41 @@ export function Viewer({
   const mediaType = currentFile?.mediaType ?? items[baseIndex]?.mediaType;
   const isVideo = mediaType === "video";
 
-  const setTrack = (px: number, ms = 0) => {
-    const el = trackRef.current;
-    if (!el) return;
-    el.style.transition = ms ? `transform ${ms}ms cubic-bezier(.2,.75,.3,1)` : "none";
-    el.style.transform = px ? `translate3d(${px}px,0,0)` : "";
+  swipeHooksRef.current = {
+    hasNeighbor: (dir) => Boolean(dir > 0 ? nextItem : prevItem),
+    onCommit: (dir) => nav(dir),
+    reduceMotion: () => reduceMotion,
   };
-  const finishSwipe = () => {
-    const dir = pendingNav.current;
-    if (dir == null) return;
-    pendingNav.current = null;
-    nav(dir); // the layout effect below re-centres the track once the new id renders
-    // safety net if navigation didn't actually change the item
-    window.setTimeout(() => {
-      if (!settling.current) return;
-      settling.current = false;
-      setTrack(0);
-    }, 300);
-  };
+
   // after navigation commits, the pane that slid into the middle is now the "cur" pane
   // at 0 — reset the track in the same frame so nothing visibly jumps
   useLayoutEffect(() => {
-    if (!settling.current) return;
-    settling.current = false;
-    setTrack(0);
+    swipeRef.current?.onNavigated();
   }, [currentId, controlledIndex]);
 
   const onTouchStart = (e: React.TouchEvent) => {
     const t = e.target as HTMLElement;
     if (
-      pendingNav.current != null || e.touches.length > 1 || zoomed ||
+      e.touches.length > 1 || zoomed ||
       (window.visualViewport?.scale ?? 1) > 1.01 || // pinch-zoomed: let the browser pan
       t.closest("button, input, a, .carousel")
     ) {
-      drag.current = null;
+      swipeRef.current?.cancel();
       return;
     }
     const p = e.touches[0]!;
-    drag.current = { x: p.clientX, y: p.clientY, axis: null, dx: 0, lastX: p.clientX, lastT: e.timeStamp, v: 0 };
+    swipeRef.current?.start(p.clientX, p.clientY, e.timeStamp);
   };
   const onTouchMove = (e: React.TouchEvent) => {
-    const d = drag.current;
-    if (!d) return;
     if (e.touches.length > 1) {
-      drag.current = null;
-      setTrack(0, SNAP_MS);
+      swipeRef.current?.cancel();
       return;
     }
     const p = e.touches[0]!;
-    const dx = p.clientX - d.x;
-    const dy = p.clientY - d.y;
-    if (!d.axis) {
-      if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
-      d.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
-    }
-    if (d.axis !== "x") return;
-    const dt = e.timeStamp - d.lastT;
-    if (dt > 0) d.v = 0.8 * ((p.clientX - d.lastX) / dt) + 0.2 * d.v;
-    d.lastX = p.clientX;
-    d.lastT = e.timeStamp;
-    // rubber-band past either end of the list
-    d.dx = (dx < 0 ? nextItem : prevItem) ? dx : dx * 0.25;
-    setTrack(d.dx);
+    swipeRef.current?.move(p.clientX, p.clientY, e.timeStamp);
   };
-  const onTouchEnd = () => {
-    const d = drag.current;
-    drag.current = null;
-    if (d?.axis !== "x") return;
-    const width = trackRef.current?.clientWidth ?? window.innerWidth;
-    const dir = d.dx < 0 ? 1 : -1;
-    const target = dir > 0 ? nextItem : prevItem;
-    const flung = Math.abs(d.v) > 0.45 && Math.sign(d.v) === Math.sign(d.dx) && Math.abs(d.dx) > 24;
-    if (!target || !(Math.abs(d.dx) > width * 0.22 || flung)) {
-      setTrack(0, SNAP_MS);
-      return;
-    }
-    pendingNav.current = dir;
-    settling.current = true;
-    if (reduceMotion) {
-      finishSwipe();
-      return;
-    }
-    // finish the slide at the finger's speed (clamped) so a fast fling doesn't decelerate
-    const remaining = width + PANE_GAP - Math.abs(d.dx);
-    const ms = Math.round(Math.min(SNAP_MS, Math.max(120, remaining / Math.max(Math.abs(d.v), 0.1))));
-    setTrack(-dir * (width + PANE_GAP), ms);
-    // transitionend can be skipped (hidden tab, interrupted transition)
-    window.setTimeout(finishSwipe, ms + 80);
+  const onTouchEnd = (e: React.TouchEvent) => {
+    swipeRef.current?.end(e.timeStamp);
   };
 
   const removeTag = (tag: string) => {
@@ -393,24 +354,43 @@ export function Viewer({
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
-        onTouchCancel={() => { if (drag.current) { drag.current = null; setTrack(0, SNAP_MS); } }}
+        onTouchCancel={() => swipeRef.current?.cancel()}
       >
         <div
           className="vtrack"
           ref={trackRef}
           data-backdrop=""
-          onTransitionEnd={(e) => { if (e.target === e.currentTarget) finishSwipe(); }}
+          onTransitionEnd={(e) => { if (e.target === e.currentTarget) swipeRef.current?.onTransitionEnd(e.propertyName); }}
         >
-          {/* keyed by list position so the pane sliding in keeps its <img> element when it
-              becomes current — no reload/flash at the end of a swipe */}
+          {/* keyed by list position and using StudyImage for image neighbours too so the
+              pane sliding in keeps its exact <img> element when it becomes current */}
           {prevItem && (
             <div key={baseIndex - 1} className="vpane prev" aria-hidden="true">
-              <PaneImage key={prevItem.id} id={prevItem.id} mediaType={prevItem.mediaType} />
+              {prevItem.mediaType === "image" ? (
+                <StudyImage
+                  key={prevItem.id}
+                  id={prevItem.id}
+                  tools={study.tools}
+                  zoom={ZOOM_RESET}
+                  initialSize={sizeOf(prevItem)}
+                  interactive={false}
+                />
+              ) : (
+                <PaneImage key={prevItem.id} id={prevItem.id} mediaType={prevItem.mediaType} />
+              )}
             </div>
           )}
           <div key={baseIndex} className="vpane cur" data-backdrop="">
             {mediaType === "image" ? (
-              <StudyImage key={currentId} id={currentId} tools={study.tools} zoom={zoom} setZoom={setZoom} />
+              <StudyImage
+                key={currentId}
+                id={currentId}
+                tools={study.tools}
+                zoom={zoom}
+                setZoom={setZoom}
+                initialSize={sizeOf(currentFile ?? items[baseIndex])}
+                interactive
+              />
             ) : !currentFile && !file.isError ? <p role="status" className="state-message">Loading image…</p> : file.isError ? (
               <div role="alert" className="state-message">Could not load this file. <button className="btn" onClick={() => void file.refetch()}>Try again</button></div>
             ) : isVideo ? (
@@ -425,7 +405,18 @@ export function Viewer({
           </div>
           {nextItem && (
             <div key={baseIndex + 1} className="vpane next" aria-hidden="true">
-              <PaneImage key={nextItem.id} id={nextItem.id} mediaType={nextItem.mediaType} />
+              {nextItem.mediaType === "image" ? (
+                <StudyImage
+                  key={nextItem.id}
+                  id={nextItem.id}
+                  tools={study.tools}
+                  zoom={ZOOM_RESET}
+                  initialSize={sizeOf(nextItem)}
+                  interactive={false}
+                />
+              ) : (
+                <PaneImage key={nextItem.id} id={nextItem.id} mediaType={nextItem.mediaType} />
+              )}
             </div>
           )}
         </div>
@@ -666,9 +657,11 @@ function StudyBar({
   );
 }
 
-/** Image in a swipe-track pane: the original for images (neighbours are already
- *  prefetched), the thumbnail for anything else or if the original can't render.
- *  Used for the current AND neighbour panes so the element survives becoming current. */
+function sizeOf(it: { width: number | null; height: number | null } | undefined): { w: number; h: number } | null {
+  return it?.width && it.height ? { w: it.width, h: it.height } : null;
+}
+
+/** Thumbnail preview for non-image (e.g. video) neighbour panes in the swipe track. */
 function PaneImage({ id, mediaType }: { id: string; mediaType: FileSummary["mediaType"] }) {
   return (
     // eslint-disable-next-line @next/next/no-img-element

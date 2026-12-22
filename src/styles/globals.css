@@ -612,13 +612,13 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .practice-cell { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 .session-break { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center; }
 .session-break .timer { font: 600 64px/1 var(--font-mono); font-variant-numeric: tabular-nums; }
-.viewer .stage { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; overflow: hidden; }
+.viewer .stage { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; min-width: 0; overflow: hidden; overscroll-behavior: contain; }
 /* swipe track: current pane fills the stage, neighbours wait just off either edge */
 .vtrack { position: absolute; inset: 0; will-change: transform; touch-action: pan-y pinch-zoom; }
 .vpane { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .vpane.prev { transform: translateX(calc(-100% - 16px)); }
 .vpane.next { transform: translateX(calc(100% + 16px)); }
-.vpane img, .vpane video { max-width: 100%; max-height: 100%; object-fit: contain; -webkit-user-drag: none; user-select: none; }
+.vpane img, .vpane video, .vstudy-frame img { max-width: 100%; max-height: 100%; object-fit: contain; -webkit-user-drag: none; user-select: none; }
 
 /* study tools: the current image's box, sized to the fitted image so the grid and
    zoom transform track it exactly. `pending` (natural size unknown) falls back to
@@ -627,6 +627,8 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .vstudy { position: relative; flex: none; transform-origin: center; will-change: transform; }
 .vstudy.pending { display: contents; }
 .vstudy:not(.pending) img { width: 100%; height: 100%; max-width: none; max-height: none; display: block; }
+.vstudy-thumb { position: absolute; inset: 0; margin: auto; }
+.vstudy-full.loading { opacity: 0; pointer-events: none; }
 .vstudy.zoomed { cursor: grab; touch-action: none; }
 .vstudy.zoomed:active { cursor: grabbing; }
 .vgrid { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
