@@ -64,6 +64,14 @@ function PageSidePanel({ page, head, children }: { page: string; head: React.Rea
       if (Number.isFinite(stored) && stored >= 180 && stored <= 600) setWidth(stored);
     } catch { /* storage unavailable */ }
   }, [widthKey]);
+  useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && window.innerWidth <= NARROW_MAX_WIDTH) setOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, setOpen]);
   if (!open) {
     return (
       <div
@@ -87,6 +95,14 @@ function PageSidePanel({ page, head, children }: { page: string; head: React.Rea
       <aside
         className="sidepanel sidepanel-surface flex min-h-0 flex-none"
         style={{ "--sidebar-width": `${width}px` } as CSSProperties}
+        onClick={(e) => {
+          if (typeof window !== "undefined" && window.innerWidth <= NARROW_MAX_WIDTH) {
+            const target = e.target as HTMLElement;
+            if (target.closest("[data-close-drawer='true']") && !target.closest(".caret, .tree-actions")) {
+              setOpen(false);
+            }
+          }
+        }}
       >
         <div className="scroll-thin flex min-w-0 flex-1 flex-col overflow-y-auto">
           <div className="flex items-center justify-between gap-2 px-4 pt-5 pb-3">

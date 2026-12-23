@@ -33,6 +33,7 @@ export function TreeRow({
   onDragLeave,
   onDrop,
   scrollSelectedIntoView = true,
+  closeMobileDrawer = false,
 }: {
   /** Plain-text label used for tooltips and ARIA labels. */
   name: string;
@@ -57,6 +58,8 @@ export function TreeRow({
   onDragLeave?: (e: React.DragEvent) => void;
   onDrop?: (e: React.DragEvent) => void;
   scrollSelectedIntoView?: boolean;
+  /** When true, tapping this row inside a mobile SidePanel drawer auto-closes the drawer. */
+  closeMobileDrawer?: boolean;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
 
@@ -105,6 +108,7 @@ export function TreeRow({
       <button
         type="button"
         className="tree-select"
+        data-close-drawer={closeMobileDrawer ? "true" : undefined}
         title={tooltip ?? name}
         aria-current={selected ? "true" : undefined}
         onClick={onSelect}

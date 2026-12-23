@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildRows, squareMetrics, tileWidth, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
+import { buildRows, squareEdgePad, squareMetrics, tileWidth, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
 import type { FileSummary } from "refr/server/services/search";
 
 const DAY = 24 * 3600 * 1000;
@@ -141,20 +141,23 @@ describe("buildRows", () => {
       img("extra", d0, 1600, 900),
     ];
     const m = squareMetrics(OPTS.width, OPTS.rowH, OPTS.gap, false);
+    const avail = OPTS.width - squareEdgePad(false);
     const rows = tiles(buildRows({ ...OPTS, items, doGrouping: false, square: true }));
     expect(m.cols).toBeGreaterThanOrEqual(4);
     expect(m.slotWidth).toBe(m.side + 2 * PAD);
-    expect(m.cols * m.slotWidth + (m.cols - 1) * OPTS.gap).toBeLessThanOrEqual(OPTS.width - 36);
+    const rowWidth = m.cols * m.slotWidth + (m.cols - 1) * OPTS.gap;
+    expect(rowWidth).toBeLessThanOrEqual(avail);
+    expect(avail - rowWidth).toBeLessThan(m.cols * 0.25 + 0.01);
     expect(rows.map((r) => r.files.length)).toEqual([m.cols, items.length - m.cols]);
     for (const row of rows) {
       expect(row.height).toBe(m.side);
       for (const file of row.files) {
-        expect(tileWidth(file, row.height, OPTS.width - 36, true)).toBe(m.slotWidth);
+        expect(tileWidth(file, row.height, avail, true)).toBe(m.slotWidth);
       }
     }
   });
 
-  it("narrow square mode scales into multi-column grids and keeps full-width date headers", () => {
+  it("narrow square mode scales to fill the full window width based on thumb size and keeps full-width date headers", () => {
     const items = [
       img("a1", d0, 2000, 1000),
       img("b1", d0 + DAY, 500, 1000),
@@ -162,24 +165,36 @@ describe("buildRows", () => {
       img("b3", d0 + DAY, 4000, 1000),
       img("b4", d0 + DAY, 1000, 1000),
     ];
-    // 375px phone with 30px timeline scrubber -> width 345, desktop medium rowH = 300
-    const m = squareMetrics(345, 300, 6, true);
-    expect(m.cols).toBe(3);
-    expect(m.cols * m.slotWidth + (m.cols - 1) * 6).toBeLessThanOrEqual(345 - 36);
+    // 375px phone with overlaid timeline scrubber and tight mobile edge padding
+    const avail375 = 375 - squareEdgePad(true);
+    const small = squareMetrics(375, 200, 6, true);
+    const medium = squareMetrics(375, 300, 6, true);
+    const large = squareMetrics(375, 450, 6, true);
+    expect(small.cols).toBeGreaterThan(medium.cols);
+    expect(medium.cols).toBeGreaterThan(large.cols);
+    expect(medium.cols).toBe(3);
+    for (const m of [small, medium, large]) {
+      const rowWidth = m.cols * m.slotWidth + (m.cols - 1) * 6;
+      expect(rowWidth).toBeLessThanOrEqual(avail375);
+      expect(avail375 - rowWidth).toBeLessThan(m.cols * 0.25 + 0.01);
+    }
 
-    // wider narrow viewport (e.g. 960px with 30px scrubber -> width 930) scales up smoothly
-    const wideNarrow = squareMetrics(930, 300, 6, true);
+    // wider narrow viewport (e.g. 960px) scales up smoothly
+    const avail960 = 960 - squareEdgePad(true);
+    const wideNarrow = squareMetrics(960, 300, 6, true);
     expect(wideNarrow.cols).toBeGreaterThanOrEqual(4);
-    expect(wideNarrow.side).toBeGreaterThan(m.side);
-    expect(wideNarrow.cols * wideNarrow.slotWidth + (wideNarrow.cols - 1) * 6).toBeLessThanOrEqual(930 - 36);
+    expect(wideNarrow.side).toBeGreaterThan(medium.side);
+    const wideRowWidth = wideNarrow.cols * wideNarrow.slotWidth + (wideNarrow.cols - 1) * 6;
+    expect(wideRowWidth).toBeLessThanOrEqual(avail960);
+    expect(avail960 - wideRowWidth).toBeLessThan(wideNarrow.cols * 0.25 + 0.01);
 
-    const rows = buildRows({ width: 345, rowH: 300, gap: 6, grouping: "day", items, doGrouping: true, square: true, narrow: true });
+    const rows = buildRows({ width: 375, rowH: 300, gap: 6, grouping: "day", items, doGrouping: true, square: true, narrow: true });
     const hs = headers(rows);
     const ts = tiles(rows);
     // narrow never packs distinct days onto one row so date headers stay full width
     expect(hs).toHaveLength(2);
     expect(hs.every((h) => h.segs.length === 1 && h.segs[0]!.width === undefined)).toBe(true);
     expect(ts.map((r) => r.files.map((f) => f.id))).toEqual([["a1"], ["b1", "b2", "b3"], ["b4"]]);
-    expect(ts.every((r) => r.height === m.side && r.groupSizes === undefined)).toBe(true);
+    expect(ts.every((r) => r.height === medium.side && r.groupSizes === undefined)).toBe(true);
   });
 });

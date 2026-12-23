@@ -152,10 +152,22 @@ export function TagRulesEditor() {
         {implications.length > 0 ? (
           <ul className="card divide-y divide-line">
             {implications.map(([tag, implied]) => (
-              <li key={tag} className="flex items-start gap-2 px-3 py-2 text-sm">
-                <div className="flex min-w-0 items-center gap-2 pt-1 sm:w-56 sm:shrink-0">
-                  <span className="min-w-0 truncate font-medium" title={tag}>{tag}</span>
+              <li key={tag} className="flex flex-col gap-2 px-3 py-2 text-sm sm:flex-row sm:items-start">
+                <div className="flex min-w-0 items-center gap-2 sm:w-56 sm:shrink-0 sm:pt-1">
+                  <span className="min-w-0 flex-1 truncate font-medium" title={tag}>{tag}</span>
                   <span className="text-fg-subtle">⇒</span>
+                  <button
+                    className="btn ghost sm sm:hidden"
+                    aria-label={`Remove rules for ${tag}`}
+                    title="Remove rule"
+                    onClick={() => {
+                      const next = { ...rules.implications };
+                      delete next[tag];
+                      remove({ ...rules, implications: next }, "implications", `Removed rule for ${tag}.`);
+                    }}
+                  >
+                    <Icon name="close" />
+                  </button>
                 </div>
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
                   {implied.map((t) => (
@@ -175,8 +187,8 @@ export function TagRulesEditor() {
                     </span>
                   ))}
                   {extending === tag ? (
-                    <div className="flex min-w-48 flex-1 items-center gap-1">
-                      <div className="flex-1">
+                    <div className="flex min-w-0 w-full flex-1 items-center gap-1 sm:w-auto sm:min-w-48">
+                      <div className="min-w-0 flex-1">
                         <TagInput
                           autoFocus
                           placeholder="Also add…"
@@ -200,7 +212,7 @@ export function TagRulesEditor() {
                   )}
                 </div>
                 <button
-                  className="btn ghost sm"
+                  className="btn ghost sm hidden sm:inline-flex"
                   aria-label={`Remove rules for ${tag}`}
                   title="Remove rule"
                   onClick={() => {
@@ -297,13 +309,13 @@ function PairForm({
   return (
     <div className="flex flex-col gap-2">
       <form
-        className="flex flex-wrap items-center gap-2"
+        className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center"
         onSubmit={(e) => {
           e.preventDefault();
           submit();
         }}
       >
-        <div ref={leftRef} className="w-52">
+        <div ref={leftRef} className="w-full sm:w-52">
           {leftIsTag ? (
             <TagInput
               key={`l${generation}`}
@@ -327,8 +339,8 @@ function PairForm({
             />
           )}
         </div>
-        <span className="text-fg-subtle">{arrow}</span>
-        <div ref={rightRef} className="min-w-52 flex-1">
+        <span className="hidden text-fg-subtle sm:inline">{arrow}</span>
+        <div ref={rightRef} className="min-w-0 w-full flex-1 sm:min-w-52">
           <TagInput
             key={`r${generation}`}
             keepOnCommit

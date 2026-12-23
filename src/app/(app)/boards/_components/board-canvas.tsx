@@ -17,6 +17,7 @@ import { thumbUrl } from "refr/lib/thumbs";
 import { copyText } from "refr/lib/clipboard";
 import { contrast } from "refr/lib/palette-colors";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
+import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
 import { useTagEdit } from "refr/app/_components/tag-actions";
 import { SessionRunner } from "refr/app/_components/session-runner";
@@ -117,12 +118,14 @@ function shuffleIds(ids: string[]): string[] {
 
 export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHiddenSignal: number }) {
   const reference = useReferenceWindow();
+  const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
   const notify = useActionFeedback();
   const utils = api.useUtils();
   const doc = useBoardDoc(name);
   const { board, apply, begin, end, cancel, undo, redo } = doc;
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [multiSelect, setMultiSelect] = useState(false);
   const [tool, setTool] = useState<Tool>("select");
   const [snapOn, setSnapOn] = usePersistentBoolean("refr:board-snap", () => true);
   const [guides, setGuides] = useState<SnapGuide[]>([]);
@@ -746,7 +749,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     pressedItem.current = itemEl?.dataset.item ?? null;
     if (!id) {
       if (e.pointerType === "touch") {
-        if (!e.shiftKey) setSelected(new Set());
+        if (!e.shiftKey && !multiSelect) setSelected(new Set());
         gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current };
         return;
       }
@@ -772,8 +775,9 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       gesture.current = { kind: "resize", id, corner: handle as Corner, box, aspect: lockedAspect, inEdit };
       return;
     }
+    const additive = e.shiftKey || (e.pointerType === "touch" && multiSelect);
     let next = selected;
-    if (e.shiftKey) {
+    if (additive) {
       next = new Set(selected);
       if (next.has(id)) next.delete(id); else next.add(id);
     } else if (!selected.has(id)) {
@@ -788,7 +792,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       moved: false,
       link: target.closest("a")?.getAttribute("href") ?? undefined,
       copyHex: target.closest<HTMLElement>("[data-swatch]")?.dataset.swatch,
-      collapseTo: !e.shiftKey && next.size > 1 ? id : undefined,
+      collapseTo: !additive && next.size > 1 ? id : undefined,
       items: new Map(board.items.filter((i) => next.has(i.id)).map((i) => [i.id, { x: i.x, y: i.y }])),
       arrows: new Map(board.arrows.filter((a) => next.has(a.id)).map((a) => [a.id, { from: a.from, to: a.to }])),
     };
@@ -1042,7 +1046,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
           <h1>{name}</h1>
           <p>{imageCount} image{imageCount === 1 ? "" : "s"} · {doc.saving ? "Saving…" : "Saved"}</p>
         </div>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           {uniqueImageIds.length > 0 && (
             <button className="btn" title="Start a timed drawing session from this board's images" onClick={() => setSessionDialog(true)}>
               <Icon name="play" size={15} /> Study
@@ -1058,9 +1062,11 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
           >
             <Icon name="more" size={16} /> Actions
           </button>
-          <button className="btn" title="Show this board in a separate reference window" onClick={() => reference.openBoard(name)}>
-            <Icon name="popout" size={16} /> Pop out
-          </button>
+          {!isNarrow && (
+            <button className="btn" title="Show this board in a separate reference window" onClick={() => reference.openBoard(name)}>
+              <Icon name="popout" size={16} /> Pop out
+            </button>
+          )}
         </div>
       </header>
       <div className="flex min-h-0 flex-1">
@@ -1197,6 +1203,18 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
               <button type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={!doc.canRedo} onClick={redo}><Icon name="redo" /></button>
               <span className="sep" />
               <button type="button" className={tool === "select" ? "on" : ""} aria-pressed={tool === "select"} title="Select (Esc)" aria-label="Select tool" onClick={() => setTool("select")}><Icon name="cursor" /></button>
+              {isNarrow && (
+                <button
+                  type="button"
+                  className={multiSelect ? "on" : ""}
+                  aria-pressed={multiSelect}
+                  title="Multi-select items by tapping"
+                  aria-label="Multi-select mode"
+                  onClick={() => { setTool("select"); setMultiSelect((v) => !v); }}
+                >
+                  <Icon name="check" size={16} />
+                </button>
+              )}
               <button type="button" className={tool === "text" ? "on" : ""} aria-pressed={tool === "text"} title="Text box (or double-click the board)" aria-label="Text tool" onClick={() => setTool(tool === "text" ? "select" : "text")}><Icon name="text" /></button>
               <button type="button" className={tool === "arrow" ? "on" : ""} aria-pressed={tool === "arrow"} title="Arrow (A) — start or end on an item to attach" aria-label="Arrow tool" onClick={() => setTool(tool === "arrow" ? "select" : "arrow")}><Icon name="arrow" /></button>
               <button type="button" title="Pin a saved or extracted color palette" aria-label="Pin palette" onClick={() => setPaletteDialog(true)}><Icon name="palette" /></button>
@@ -1223,6 +1241,17 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
               {selected.size > 0 && (
                 <>
                   <span className="sep" />
+                  <button
+                    type="button"
+                    title="Selected item actions"
+                    aria-label="Selected item actions"
+                    onClick={(e) => {
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setMenu({ x: r.left, y: r.bottom + 6 });
+                    }}
+                  >
+                    <Icon name="more" size={16} />
+                  </button>
                   {anyItemsSel && <button type="button" title="Bring to front (])" onClick={toFront}>Front</button>}
                   {anyItemsSel && <button type="button" title="Send to back ([)" onClick={toBack}>Back</button>}
                   <button type="button" className="danger" title="Remove from board (Del)" aria-label="Remove from board" onClick={requestRemove}><Icon name="close" /></button>

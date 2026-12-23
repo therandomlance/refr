@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import Link from "next/link";
 import { api, type RouterOutputs } from "refr/trpc/react";
+import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { thumbUrl } from "refr/lib/thumbs";
 
 type Pair = RouterOutputs["duplicates"]["list"]["pairs"][number];
@@ -22,6 +23,7 @@ const formatBytes = (n: number) =>
  */
 export function DuplicateReview({ fileId }: { fileId: string | null }) {
   const utils = api.useUtils();
+  const mobileChrome = useMobileChrome();
   const [offset, setOffset] = useState(0);
   // Cards disappear as soon as they're clicked; the list refetches once the
   // last in-flight action settles so a mid-stream refetch can't resurrect one.
@@ -60,7 +62,14 @@ export function DuplicateReview({ fileId }: { fileId: string | null }) {
   const hashing = data?.hashing;
 
   return (
-    <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4">
+    <div
+      className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-5 sm:py-4"
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+      }}
+    >
+      <div className="mobile-chrome-spacer" />
       {/* capped width keeps a pair's two images close together on wide screens */}
       <div className="mx-auto max-w-5xl">
         <div className="mb-4 flex flex-wrap items-center gap-3 text-xs text-fg-subtle">
@@ -104,16 +113,25 @@ export function DuplicateReview({ fileId }: { fileId: string | null }) {
                         <img src={thumbUrl(f.id)} alt="" className="mx-auto block max-h-72 w-auto object-contain" loading="lazy" />
                       </a>
                       <div className="text-xs text-fg-muted">
-                        <div className="flex flex-wrap gap-x-3">
+                        <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 sm:gap-x-3">
                           <b className="text-fg">{f.width && f.height ? `${f.width} × ${f.height}` : "Unknown size"}</b>
                           <span>{formatBytes(f.size)}</span>
                           <span>{f.tags} tag{f.tags === 1 ? "" : "s"}</span>
                           {f.id === bigger && pixels(left) !== pixels(right) && <span className="text-accent">Larger</span>}
                         </div>
-                        <div className="truncate text-fg-subtle" title={f.path ?? undefined}>{f.path ?? "Missing from disk"}</div>
+                        {f.path ? (
+                          <div className="truncate text-fg-subtle" title={f.path}>
+                            <span className="font-medium text-fg-muted">{f.path.split("/").pop()}</span>
+                            {f.path.includes("/") && (
+                              <span className="hidden sm:inline"> · {f.path.slice(0, f.path.lastIndexOf("/"))}</span>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="truncate text-fg-subtle">Missing from disk</div>
+                        )}
                       </div>
                       <button
-                        className={`btn ${f.id === bigger ? "primary" : ""}`}
+                        className={`btn mt-auto ${f.id === bigger ? "primary" : ""}`}
                         onClick={() => resolve.mutate({ keeper: f.id, copy: (i === 0 ? right : left).id })}
                       >
                         Keep {i === 0 ? "left" : "right"}

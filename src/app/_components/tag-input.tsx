@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
 import { isTypingTarget, overlayOpen } from "refr/lib/keyboard";
 import { applyModifiers, defaultHighlight, isFillRow, keywordRowsFor, resolveEnter, stripModifiers } from "refr/lib/tag-input-pick";
@@ -67,6 +67,7 @@ export function TagInput({
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const listId = useId();
+  const [dropStyle, setDropStyle] = useState<React.CSSProperties | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(stripModifiers(raw)), 150);
@@ -180,11 +181,12 @@ export function TagInput({
   }, [seed]);
 
   useEffect(() => {
-    const onClick = (e: MouseEvent) => {
-      if (!boxRef.current?.contains(e.target as Node)) setOpen(false);
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (!boxRef.current?.contains(target) && !listRef.current?.contains(target)) setOpen(false);
     };
-    window.addEventListener("mousedown", onClick);
-    return () => window.removeEventListener("mousedown", onClick);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
   }, []);
 
   const commit = (value: string, suggestion?: string) => {
@@ -222,6 +224,42 @@ export function TagInput({
   };
 
   const dropdownVisible = open && rowCount > 0 && !suppressDropdown;
+
+  // Position the listbox with fixed coordinates clamped to the viewport so it
+  // never clips inside scrollable dialogs (TagPromptDialog) or overflows right.
+  useLayoutEffect(() => {
+    if (!dropdownVisible || !boxRef.current) {
+      setDropStyle(null);
+      return;
+    }
+    const update = () => {
+      const el = boxRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const width = Math.min(vw - 16, Math.max(r.width, 220));
+      const left = Math.max(8, Math.min(r.left, vw - width - 8));
+      const spaceBelow = vh - r.bottom - 12;
+      const spaceAbove = r.top - 12;
+      const openUp = spaceBelow < 160 && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(120, Math.min(280, openUp ? spaceAbove : spaceBelow));
+      setDropStyle(
+        openUp
+          ? { position: "fixed", left, width, bottom: window.innerHeight - r.top + 4, maxHeight, overflowY: "auto", zIndex: 110 }
+          : { position: "fixed", left, width, top: r.bottom + 4, maxHeight, overflowY: "auto", zIndex: 110 },
+      );
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    window.visualViewport?.addEventListener("resize", update);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      window.visualViewport?.removeEventListener("resize", update);
+    };
+  }, [dropdownVisible, rowCount]);
 
   return (
     <div ref={boxRef} className="relative">
@@ -283,7 +321,13 @@ export function TagInput({
         }}
       />
       {dropdownVisible && (
-        <div ref={listRef} id={listId} role="listbox" className="ctxmenu" style={{ position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, maxHeight: 280, overflowY: "auto" }}>
+        <div
+          ref={listRef}
+          id={listId}
+          role="listbox"
+          className="ctxmenu"
+          style={dropStyle ?? { position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, maxHeight: 280, overflowY: "auto" }}
+        >
           {rows.map((r, i) => (
             <button
               key={r.name}

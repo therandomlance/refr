@@ -12,6 +12,7 @@ import { moveQueueItems } from "refr/lib/queue-order";
 import { Icon } from "refr/app/_components/icon";
 import { hasDocumentPip } from "refr/app/_components/popout";
 import { useReferenceWindow } from "refr/app/_components/reference-window";
+import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 
 export default function QueuePage() {
   const [selection, setSelection] = useState<Set<string>>(new Set());
@@ -60,6 +61,7 @@ export default function QueuePage() {
   // pop-out reference window: steps through the queue in order, starting at the
   // first selected image
   const reference = useReferenceWindow();
+  const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
   const openPopout = () => reference.openImages(ids, ids.find((id) => selection.has(id)));
 
   const fileMenu = useFileContextMenu(selection, setSelection, {
@@ -127,22 +129,19 @@ export default function QueuePage() {
             >
               Clear
             </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={ids.length === 0}
-              title={hasDocumentPip() ? "Open the queue in a window that stays on top of other apps" : "Open the queue in a separate window"}
-              onClick={openPopout}
-            >
-              <Icon name="popout" size={16} /> Pop out
-            </button>
+            {!isNarrow && (
+              <button
+                type="button"
+                className="btn"
+                disabled={ids.length === 0}
+                title={hasDocumentPip() ? "Open the queue in a window that stays on top of other apps" : "Open the queue in a separate window"}
+                onClick={openPopout}
+              >
+                <Icon name="popout" size={16} /> Pop out
+              </button>
+            )}
           </div>
         </header>
-        <div className="flex flex-wrap items-center gap-2 px-4 py-2 text-xs text-fg-muted">
-          <span>Select images to reorder. Drag or use:</span>
-          <button className="btn" disabled={setQueue.isPending || up.every((id, i) => id === ids[i])} onClick={() => setQueue.mutate({ fileIds: up })}>↑ Move up</button>
-          <button className="btn" disabled={setQueue.isPending || down.every((id, i) => id === ids[i])} onClick={() => setQueue.mutate({ fileIds: down })}>↓ Move down</button>
-        </div>
         <MediaGrid
           source={{ kind: "ids", ids }}
           selection={selection}
@@ -150,6 +149,30 @@ export default function QueuePage() {
           onContextMenu={fileMenu.open}
           onFileKey={fileMenu.handleKey}
           onReorder={(next) => setQueue.mutate({ fileIds: next })}
+          toolbarActions={
+            ids.length > 1 ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="btn sm"
+                  title="Move selected images up"
+                  disabled={setQueue.isPending || up.every((id, i) => id === ids[i])}
+                  onClick={() => setQueue.mutate({ fileIds: up })}
+                >
+                  ↑ Move up
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  title="Move selected images down"
+                  disabled={setQueue.isPending || down.every((id, i) => id === ids[i])}
+                  onClick={() => setQueue.mutate({ fileIds: down })}
+                >
+                  ↓ Move down
+                </button>
+              </div>
+            ) : undefined
+          }
           emptyState="Queue is empty. Open an image’s actions menu elsewhere to add it."
         />
       </main>

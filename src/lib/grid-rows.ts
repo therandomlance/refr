@@ -16,10 +16,16 @@ export const PACK_GAP = 16;
 /** Padding around every thumb (per side). Tiles are laid out footprint = h*aspect + 2*PAD. */
 export const PAD = 3;
 
+/** Total horizontal padding (left + right) inside the scroll container in square mode. */
+export function squareEdgePad(narrow = false): number {
+  return narrow ? 8 : 32;
+}
+
 /**
  * Column count and uniform square tile geometry for `width`.
- * `slotWidth` is the tile footprint (inner square `side` + `2 * PAD`), floored to
- * integer pixels so `cols` tiles + `(cols - 1)` gaps never exceed `avail`.
+ * `slotWidth` is the tile footprint (inner square `side` + `2 * PAD`), quantized
+ * to 0.25 px (exact in binary float) so `cols` tiles + `(cols - 1)` gaps fill
+ * the full available width cleanly without horizontal overflow.
  */
 export function squareMetrics(
   width: number,
@@ -27,7 +33,7 @@ export function squareMetrics(
   gap: number,
   narrow = false,
 ): { cols: number; side: number; slotWidth: number } {
-  const avail = Math.max(2 * PAD + 1, width - 36);
+  const avail = Math.max(2 * PAD + 1, width - squareEdgePad(narrow));
   const narrowScale = Math.min(
     NARROW_SQUARE_SCALE_MAX,
     Math.max(NARROW_SQUARE_SCALE_MIN, NARROW_SQUARE_SCALE_MIN + ((avail - 360) / 540) * (NARROW_SQUARE_SCALE_MAX - NARROW_SQUARE_SCALE_MIN)),
@@ -35,8 +41,9 @@ export function squareMetrics(
   const target = narrow ? rowH * narrowScale : rowH;
   const minCols = narrow && avail >= 160 ? 2 : 1;
   const cols = Math.max(minCols, Math.round((avail + gap) / (target + 2 * PAD + gap)));
-  const slotWidth = Math.max(2 * PAD + 1, Math.floor((avail - gap * (cols - 1)) / cols));
-  const side = Math.max(1, slotWidth - 2 * PAD);
+  const rawSide = (avail - gap * (cols - 1)) / cols - 2 * PAD;
+  const side = Math.max(1, Math.floor(rawSide * 4) / 4);
+  const slotWidth = side + 2 * PAD;
   return { cols, side, slotWidth };
 }
 
@@ -91,7 +98,7 @@ export function buildRows({
   square?: boolean;
   narrow?: boolean;
 }): GridRow[] {
-  const avail = width - 36; // page padding
+  const avail = square ? Math.max(2 * PAD + 1, width - squareEdgePad(narrow)) : width - 36; // page padding
   const sq = square ? squareMetrics(width, rowH, gap, narrow) : null;
   const tileH = sq ? sq.side : rowH;
   const out: GridRow[] = [];

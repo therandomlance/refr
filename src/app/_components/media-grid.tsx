@@ -8,8 +8,9 @@ import type { FileSummary, Sort, Token } from "refr/server/services/search";
 import { isPositiveColorToken, isVectorToken } from "refr/server/services/search";
 import type { TimelineBucket } from "refr/lib/timeline";
 import { buildTimelineLayout, timelineOffset, timelinePosition, timelineRowHeight, type TimelineLayout, type TimelineRow } from "refr/lib/timeline-layout";
-import { buildRows, squareMetrics, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
+import { buildRows, squareEdgePad, squareMetrics, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
+import { useMobileChrome } from "./mobile-chrome";
 import { publishViewerList } from "./viewer-store";
 import { Viewer } from "./viewer";
 import { ContextMenu } from "./context-menu";
@@ -114,6 +115,11 @@ export function MediaGrid({
   const setIncludeKids = onRecursiveChange ?? setInternalIncludeKids;
   const utils = api.useUtils();
   const notify = useActionFeedback();
+  const mobileChrome = useMobileChrome();
+  useEffect(() => {
+    mobileChrome.setPinned("grid-selection", selection.size > 0);
+    return () => mobileChrome.setPinned("grid-selection", false);
+  }, [mobileChrome, selection.size]);
   const patchSettings = api.settings.patch.useMutation({
     onSuccess: () => void utils.settings.get.invalidate(),
   });
@@ -1156,9 +1162,9 @@ export function MediaGrid({
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="media-grid-root flex min-h-0 flex-1 flex-col" data-has-selection={selection.size > 0 ? "true" : undefined}>
       {toolbar && (
-        <div className="gallery-toolbar">
+        <div className="gallery-toolbar" data-has-selection={selection.size > 0 ? "true" : undefined}>
           {toolbarSearch && <div className="gallery-search">{toolbarSearch}</div>}
           {/* ponytail: display:contents on desktop; one horizontally scrolling row on phones */}
           <div className="gallery-controls">
@@ -1166,9 +1172,19 @@ export function MediaGrid({
           </div>
         </div>
       )}
-      <div className="flex min-h-0 flex-1">
-        <div id={scrollId} ref={scrollRef} onScroll={(e) => updateScrollTop(e.currentTarget.scrollTop)} className="scroll-thin min-w-0 flex-1 select-none overflow-y-auto px-4 pb-10" style={{ touchAction: "pan-y", overflowAnchor: "none" }}>
-        <div ref={headerRef}>
+      <div className="relative flex min-h-0 flex-1">
+        <div
+          id={scrollId}
+          ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            updateScrollTop(el.scrollTop);
+            mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+          }}
+          className="media-grid-scroll scroll-thin min-w-0 flex-1 select-none overflow-y-auto px-4 pb-10"
+          style={{ touchAction: "pan-y", overflowAnchor: "none" }}
+        >
+        <div ref={headerRef} className="mobile-chrome-spacer">
           {header}
           {searchNotice && <p role="status" className="state-message">{searchNotice}</p>}
         </div>
@@ -1235,7 +1251,7 @@ export function MediaGrid({
                       {chunkGroups(row.files, row.groupSizes).map((gf, gi) => (
                         <div key={gi} className="flex" style={{ gap }}>
                           {gf.map((f) => (
-                            <div key={f.id} style={{ width: tileWidth(f, row.height, width - 36, isSquare), height: row.height, padding: `0 ${PAD}px`, flex: "none" }}>
+                            <div key={f.id} style={{ width: tileWidth(f, row.height, isSquare ? width - squareEdgePad(isNarrow) : width - 36, isSquare), height: row.height, padding: `0 ${PAD}px`, flex: "none" }}>
                               {renderTileSized(f)}
                             </div>
                           ))}

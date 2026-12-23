@@ -110,7 +110,7 @@ export default function BoardsPage() {
         />
       </SidePanel>
 
-      <main className="flex min-w-0 flex-1 flex-col">
+      <main className="board-page-main flex min-w-0 flex-1 flex-col" data-chrome-static="">
         {current ? (
           <BoardCanvas key={current} name={current} resetHiddenSignal={resetSignal} />
         ) : (

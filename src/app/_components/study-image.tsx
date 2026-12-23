@@ -85,6 +85,8 @@ export function StudyImage({
   const [thumbError, setThumbError] = useState(false);
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
   const panDrag = useRef<{ x: number; y: number; sx: number; sy: number } | null>(null);
+  const pinchPointers = useRef(new Map<number, { x: number; y: number }>());
+  const pinchStart = useRef<{ dist: number; mid: { x: number; y: number }; zoom: ZoomState } | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -144,6 +146,18 @@ export function StudyImage({
   const fitted = displayNat && box ? fitContain(displayNat.w, displayNat.h, box) : null;
   const zoomed = interactive && zoom.zoom > 1;
 
+  const clampPan = (z: ZoomState): ZoomState => {
+    if (z.zoom <= 1.01) return ZOOM_RESET;
+    if (!fitted || !box) return z;
+    const maxX = Math.max(0, (fitted.width * z.zoom - box.width) / 2);
+    const maxY = Math.max(0, (fitted.height * z.zoom - box.height) / 2);
+    return {
+      zoom: z.zoom,
+      x: Math.max(-maxX, Math.min(maxX, z.x)),
+      y: Math.max(-maxY, Math.min(maxY, z.y)),
+    };
+  };
+
   const onDoubleClick = (e: React.MouseEvent) => {
     if (!interactive || !setZoom) return;
     if (zoomed) return setZoom(ZOOM_RESET);
@@ -151,18 +165,51 @@ export function StudyImage({
     const p = { x: e.clientX - (r.left + r.width / 2), y: e.clientY - (r.top + r.height / 2) };
     // 1:1 pixels; images already shown at native size get a plain 2×
     const oneToOne = fullNat && fitted ? fullNat.w / fitted.width : 2;
-    setZoom((s) => zoomTo(s, p, oneToOne > 1.05 ? oneToOne : 2));
+    setZoom((s) => clampPan(zoomTo(s, p, oneToOne > 1.05 ? oneToOne : 2)));
+  };
+
+  const relFrame = (clientX: number, clientY: number) => {
+    const r = frameRef.current!.getBoundingClientRect();
+    return { x: clientX - (r.left + r.width / 2), y: clientY - (r.top + r.height / 2) };
+  };
+
+  const onFramePointerDown = (e: React.PointerEvent) => {
+    if (!interactive || !setZoom || e.pointerType !== "touch") return;
+    pinchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinchPointers.current.size === 2) {
+      panDrag.current = null;
+      const [a, b] = [...pinchPointers.current.values()] as [{ x: number; y: number }, { x: number; y: number }];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mid = relFrame((a.x + b.x) / 2, (a.y + b.y) / 2);
+      pinchStart.current = { dist, mid, zoom };
+    }
+  };
+  const onFramePointerMove = (e: React.PointerEvent) => {
+    if (!interactive || !setZoom || !pinchPointers.current.has(e.pointerId)) return;
+    pinchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const p = pinchStart.current;
+    if (p && pinchPointers.current.size === 2) {
+      const [a, b] = [...pinchPointers.current.values()] as [{ x: number; y: number }, { x: number; y: number }];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const mid = relFrame((a.x + b.x) / 2, (a.y + b.y) / 2);
+      const next = zoomAt(p.zoom, p.mid, dist / p.dist);
+      setZoom(clampPan({ zoom: next.zoom, x: next.x + mid.x - p.mid.x, y: next.y + mid.y - p.mid.y }));
+    }
+  };
+  const onFramePointerEnd = (e: React.PointerEvent) => {
+    pinchPointers.current.delete(e.pointerId);
+    if (pinchPointers.current.size < 2) pinchStart.current = null;
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
-    if (!zoomed || !setZoom || e.button !== 0) return;
+    if (!zoomed || !setZoom || e.button !== 0 || pinchPointers.current.size >= 2) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     panDrag.current = { x: e.clientX, y: e.clientY, sx: zoom.x, sy: zoom.y };
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const d = panDrag.current;
-    if (!d || !setZoom) return;
-    setZoom((s) => ({ ...s, x: d.sx + e.clientX - d.x, y: d.sy + e.clientY - d.y }));
+    if (!d || !setZoom || pinchStart.current) return;
+    setZoom((s) => clampPan({ ...s, x: d.sx + e.clientX - d.x, y: d.sy + e.clientY - d.y }));
   };
   const endPan = () => { panDrag.current = null; };
 
@@ -188,7 +235,15 @@ export function StudyImage({
   const showThumb = (!fullLoaded || fullError) && !thumbError;
 
   return (
-    <div className="vstudy-frame" ref={frameRef} data-backdrop={interactive ? "" : undefined}>
+    <div
+      className={`vstudy-frame${interactive ? " interactive" : ""}`}
+      ref={frameRef}
+      data-backdrop={interactive ? "" : undefined}
+      onPointerDown={interactive ? onFramePointerDown : undefined}
+      onPointerMove={interactive ? onFramePointerMove : undefined}
+      onPointerUp={interactive ? onFramePointerEnd : undefined}
+      onPointerCancel={interactive ? onFramePointerEnd : undefined}
+    >
       <div
         className={`vstudy${fitted ? "" : " pending"}${zoomed ? " zoomed" : ""}`}
         style={{ width: fitted?.width, height: fitted?.height, transform, "--zoom": activeZoom.zoom } as React.CSSProperties}

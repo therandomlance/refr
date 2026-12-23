@@ -54,8 +54,8 @@ export function BoardPaletteDialog({
             </div>
             <div className="flex items-center gap-2">
               <select
-                className="inp"
-                style={{ width: "auto", padding: "4px 8px", fontSize: 12 }}
+                className="input"
+                style={{ width: "auto", padding: "5px 8px" }}
                 aria-label="Number of colors"
                 value={count}
                 onChange={(e) => setCount(Number(e.target.value))}
@@ -72,11 +72,11 @@ export function BoardPaletteDialog({
         )}
 
         <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold uppercase tracking-wide text-fg-subtle">Saved palettes</span>
             <input
-              className="inp"
-              style={{ width: 180, padding: "4px 8px", fontSize: 12 }}
+              className="input min-w-0 flex-1 sm:w-44 sm:flex-none"
+              style={{ padding: "5px 8px" }}
               placeholder="Filter palettes…"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}

@@ -58,7 +58,7 @@ export default function SettingsPage() {
   const save = (p: Parameters<typeof patch.mutate>[0]) => patch.mutate(p);
 
   return (
-    <div data-settings-scroller className="scroll-thin flex-1 overflow-y-auto p-6">
+    <div data-settings-scroller className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6">
       <header className="page-header page-header-inset"><div><h1>Settings</h1></div></header>
       <div className="settings-layout">
       <nav className="settings-nav" aria-label="Settings sections">
@@ -106,10 +106,10 @@ export default function SettingsPage() {
         <div className="settings-group" id="workspace"><h2>Workspace</h2>
         <Section title="Appearance">
           <AppearanceControls theme={s.theme} accent={s.accent} density={s.density} />
-          <label className="mt-5 flex items-center gap-2 text-sm">
+          <label className="mt-5 flex flex-wrap items-center gap-2 text-sm">
             Default thumbnail size
             <select
-              className="input"
+              className="input max-w-full min-w-0"
               value={s.defaultThumbnailSize}
               onChange={(e) => save({ defaultThumbnailSize: e.target.value as "small" | "medium" | "large" })}
             >
@@ -118,10 +118,10 @@ export default function SettingsPage() {
               <option value="large">Large</option>
             </select>
           </label>
-          <label className="mt-2 flex items-center gap-2 text-sm">
+          <label className="mt-2 flex flex-wrap items-center gap-2 text-sm">
             Default thumbnail layout
             <select
-              className="input"
+              className="input max-w-full min-w-0"
               value={s.defaultThumbnailLayout}
               onChange={(e) => save({ defaultThumbnailLayout: e.target.value as "horizontal" | "vertical" | "square" })}
             >
@@ -145,7 +145,7 @@ export default function SettingsPage() {
         </Section>
 
         <section>
-          <label className="flex items-center gap-2 text-sm">
+          <label className="flex flex-wrap items-center gap-2 text-sm">
             Session history per template
             <input
               className="input w-24"
@@ -316,7 +316,7 @@ function DestinationList({ values, onChange }: { values: Destination[]; onChange
           <input
             className="input"
             name="alias"
-            style={{ width: 130, padding: "5px 8px", fontSize: 12 }}
+            style={{ width: 130, padding: "5px 8px" }}
             aria-label={`Destination alias ${i + 1}`}
             title="Name shown in the Send to menu"
             placeholder="alias"
@@ -357,7 +357,7 @@ function LibraryList({
           <code className="min-w-40 flex-1 overflow-hidden text-ellipsis rounded px-2 py-1 text-xs bg-fill">{v.path}</code>
           <input
             className="input"
-            style={{ width: 130, padding: "5px 8px", fontSize: 12 }}
+            style={{ width: 130, padding: "5px 8px" }}
             placeholder="alias"
             title="Search this library with path:<alias>"
             defaultValue={v.alias ?? ""}
@@ -410,7 +410,7 @@ function TimelineExclusions({
           {value.paths.length > 0 && (
             <ul className="flex flex-col gap-1">
               {value.paths.map((p) => (
-                <li key={p} className="flex items-center gap-2">
+                <li key={p} className="flex flex-wrap items-center gap-2">
                   <code className="min-w-40 flex-1 overflow-hidden text-ellipsis rounded px-2 py-1 text-xs bg-fill">{p}</code>
                   {unresolved(p) && <span className="text-xs text-danger" title="No library has this alias, so nothing is excluded">No such library</span>}
                   <button className="btn" aria-label={`Show ${p} in the timeline again`} onClick={() => onChange({ ...value, paths: value.paths.filter((x) => x !== p) })}>
@@ -489,7 +489,7 @@ function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onT
 
   return (
     <div className="flex flex-col gap-3">
-      <label className="flex items-center gap-2 text-sm">
+      <label className="flex flex-wrap items-center gap-2 text-sm">
         Nightly scan
         <select
           className="input"
@@ -831,7 +831,7 @@ function MlControls({ ml }: { ml: MlSettings }) {
       )}
       {ml.enabled && (
         <>
-          <label className="flex items-center gap-2 text-sm">
+          <label className="flex flex-wrap items-center gap-2 text-sm">
             Tag suggestion text weight
             <input
               className="input w-20"
@@ -841,10 +841,10 @@ function MlControls({ ml }: { ml: MlSettings }) {
               onBlur={(e) => patch.mutate({ ml: { tagSuggestionTextWeight: Number(e.target.value) } })}
             />
           </label>
-          <label className="flex items-center gap-2 text-sm">
+          <label className="flex flex-wrap items-center gap-2 text-sm">
             Tag model
             <select
-              className="input w-auto"
+              className="input w-full max-w-full min-w-0 sm:w-auto"
               title="Classifiers learn from each tag's images, ✕ rejections and sibling tags"
               value={ml.tagModel}
               onChange={(e) => patch.mutate({ ml: { tagModel: e.target.value as MlSettings["tagModel"] } }, { onSuccess: () => void utils.ml.status.invalidate() })}
@@ -853,10 +853,10 @@ function MlControls({ ml }: { ml: MlSettings }) {
               <option value="vector">Tag vector only</option>
             </select>
           </label>
-          <label className="flex items-center gap-2 text-sm">
+          <label className="flex flex-wrap items-center gap-2 text-sm">
             Visual grouping
             <select
-              className="input w-auto"
+              className="input w-full max-w-full min-w-0 sm:w-auto"
               title="Controls how strictly images are grouped in Browse → Visual and Search"
               value={ml.clusterStrictness}
               onChange={(e) =>
@@ -971,7 +971,7 @@ function SnapshotControls({ enabled, keep, onChange }: { enabled: boolean; keep:
         <input type="checkbox" checked={enabled} onChange={(e) => onChange({ enabled: e.target.checked })} />
         Snapshot the database after each nightly scan
       </label>
-      <label className="flex items-center gap-2 text-sm">
+      <label className="flex flex-wrap items-center gap-2 text-sm">
         Keep the newest
         <input
           className="input w-20"

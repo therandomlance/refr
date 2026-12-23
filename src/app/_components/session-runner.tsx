@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useReducer, useRef } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { HistoryEntry, SessionTemplate } from "refr/server/services/sessions";
 import { Viewer } from "./viewer";
 import { publishViewerList } from "./viewer-store";
 import { FILE_SHORTCUTS, isTypingTarget } from "refr/lib/keyboard";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
+import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { api } from "refr/trpc/react";
 import { useActionFeedback } from "./action-feedback";
 import { Icon } from "./icon";
@@ -116,6 +117,8 @@ export function SessionRunner({
   reached.current = Math.max(reached.current, index);
   const recorded = useRef(false);
   const [chimeOn, setChimeOn] = usePersistentBoolean("refr:session-chime", () => true);
+  const isPhone = useMediaQuery(NARROW_MEDIA_QUERY);
+  const [hudMoreOpen, setHudMoreOpen] = useState(false);
   const pop = usePopout("refr session");
 
   const current = flat[index];
@@ -216,16 +219,16 @@ export function SessionRunner({
     const minutes = Math.round((Date.now() - startedAt.current) / 60000);
     return (
       <div className="viewer" onClick={onClose}>
-        <div className="m-auto flex flex-col items-center gap-4" onClick={(e) => e.stopPropagation()}>
+        <div className="m-auto flex w-full max-w-sm flex-col items-center gap-4 px-4" onClick={(e) => e.stopPropagation()}>
           <h2 className="text-xl font-semibold">Session complete</h2>
-          <div className="text-sm text-fg-muted">
+          <div className="w-full text-sm text-fg-muted">
             {entry.blocks.map((b, i) => (
-              <div key={i} className="kv" style={{ minWidth: 260 }}>
+              <div key={i} className="kv">
                 <span>{b.tag}</span>
                 <b>{b.kind === "break" ? (b.seconds ? clock(b.seconds) : "break") : `${b.fileIds.length} images`}</b>
               </div>
             ))}
-            <div className="kv" style={{ minWidth: 260 }}>
+            <div className="kv">
               <span>Total time</span>
               <b>~{minutes} min</b>
             </div>
@@ -287,16 +290,96 @@ export function SessionRunner({
       >
         {chimeOn ? "🔔" : "🔕"}
       </button>
-      <button
-        className="chip"
-        style={{ cursor: "pointer", padding: "8px 14px" }}
-        title={hasDocumentPip() ? "Show the image in a window that stays on top" : "Show the image in a separate window"}
-        onClick={() => void (pop.win ? pop.close() : pop.open())}
-      >
-        <Icon name="popout" size={14} /> {pop.win ? "Close pop-out" : "Pop out"}
-      </button>
+      {!isPhone && (
+        <button
+          className="chip"
+          style={{ cursor: "pointer", padding: "8px 14px" }}
+          title={hasDocumentPip() ? "Show the image in a window that stays on top" : "Show the image in a separate window"}
+          onClick={() => void (pop.win ? pop.close() : pop.open())}
+        >
+          <Icon name="popout" size={14} /> {pop.win ? "Close pop-out" : "Pop out"}
+        </button>
+      )}
       <button className="chip" style={{ cursor: "pointer", padding: "8px 14px" }} onClick={() => dispatch({ type: "finish" })}>End</button>
     </>
+  );
+
+  const mobileHud = (
+    <div className="session-hud-mobile" onClick={(e) => e.stopPropagation()}>
+      {hudMoreOpen && (
+        <div className="session-hud-drawer" role="dialog" aria-label="Session controls">
+          <div className="mb-2 flex items-center justify-between gap-2 text-xs text-fg-muted">
+            <span className="truncate font-medium text-fg">{isBreak ? "Break" : current!.tag}</span>
+            <button type="button" className="btn ghost sm" aria-label="Close session controls" onClick={() => setHudMoreOpen(false)}>
+              <Icon name="close" />
+            </button>
+          </div>
+          {remaining !== null && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {([30, 60, 300, 600] as const).map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className="btn sm"
+                  onClick={() => { dispatch({ type: "snooze", seconds: s }); setHudMoreOpen(false); }}
+                >
+                  +{s >= 60 ? `${s / 60}m` : `${s}s`}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className="btn sm"
+              aria-pressed={chimeOn}
+              onClick={() => setChimeOn((v) => !v)}
+            >
+              {chimeOn ? "🔔 Chime on" : "🔕 Chime off"}
+            </button>
+            <button
+              type="button"
+              className="btn sm danger ml-auto"
+              onClick={() => { setHudMoreOpen(false); dispatch({ type: "finish" }); }}
+            >
+              End session
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="session-hud-bar">
+        {!isBreak && <span className="session-hud-count">{imagePos + 1}/{imageIds.length}</span>}
+        {timerChip}
+        {remaining !== null && (
+          <button
+            type="button"
+            className="session-hud-btn"
+            aria-pressed={!!paused}
+            aria-label={paused ? "Resume timer" : "Pause timer"}
+            onClick={() => dispatch({ type: "togglePause" })}
+          >
+            {paused ? "▶" : "⏸"}
+          </button>
+        )}
+        <button
+          type="button"
+          className="session-hud-btn"
+          aria-label="Next image"
+          onClick={() => dispatch({ type: "next" })}
+        >
+          Skip →
+        </button>
+        <button
+          type="button"
+          className={`session-hud-btn ${hudMoreOpen ? "on" : ""}`}
+          aria-label="More session controls"
+          aria-expanded={hudMoreOpen}
+          onClick={() => setHudMoreOpen((v) => !v)}
+        >
+          <Icon name="more" size={18} />
+        </button>
+      </div>
+    </div>
   );
 
   const popout = pop.win && (
@@ -313,7 +396,7 @@ export function SessionRunner({
   if (isBreak) {
     return (
       <div className="viewer">
-        <div className="session-break">
+        <div className="session-break px-4">
           <span className="text-base font-medium text-fg-muted">{current.tag}</span>
           {remaining !== null && <span className="timer" style={flash ? { animation: "flash 0.6s infinite alternate" } : undefined}>{clock(remaining)}</span>}
           <div className="flex flex-wrap items-center justify-center gap-2">{controls}</div>
@@ -332,13 +415,17 @@ export function SessionRunner({
         onNavigate={navigateImage}
         onClose={close}
         overlayTop={
-          <div
-            className="absolute left-1/2 z-10 flex -translate-x-1/2 flex-wrap items-center justify-center gap-3 px-4"
-            style={{ top: "max(1rem, env(safe-area-inset-top))" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {controls}
-          </div>
+          isPhone ? (
+            mobileHud
+          ) : (
+            <div
+              className="absolute left-1/2 z-10 flex -translate-x-1/2 flex-wrap items-center justify-center gap-3 px-4"
+              style={{ top: "max(1rem, env(safe-area-inset-top))" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {controls}
+            </div>
+          )
         }
       />
       {popout}

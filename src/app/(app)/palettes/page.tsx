@@ -12,7 +12,9 @@ import { MAX_PALETTE_COLORS, contrast, exportPng, normalizeHex, reorderColor } f
 import { exportAse, exportGpl, exportProcreateSwatches } from "refr/lib/palette-exports";
 import { ColorWheelPanel } from "./_components/color-wheel";
 import { copyText } from "refr/lib/clipboard";
+import { Icon } from "refr/app/_components/icon";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
+import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { thumbUrl } from "refr/lib/thumbs";
 
 type Editing = {
@@ -30,6 +32,7 @@ export default function PalettesPage() {
   const params = useSearchParams();
   const router = useRouter();
   const notify = useActionFeedback();
+  const mobileChrome = useMobileChrome();
   // null = all palettes, "" = unfiled
   const [folder, setFolder] = useState<string | null>(null);
   const [sort, setSort] = useState<"name" | "date">("name");
@@ -158,6 +161,7 @@ export default function PalettesPage() {
                 selected={folder === null}
                 onSelect={() => setFolder(null)}
                 count={items.length}
+                closeMobileDrawer
                 scrollSelectedIntoView={false}
               />
               <TreeRow
@@ -165,6 +169,7 @@ export default function PalettesPage() {
                 selected={folder === ""}
                 onSelect={() => setFolder("")}
                 count={unfiledCount}
+                closeMobileDrawer
                 dropState={dropOnUnfiled ? "inside" : null}
                 scrollSelectedIntoView={false}
                 onDragOver={(e) => {
@@ -186,7 +191,13 @@ export default function PalettesPage() {
         />
       </SidePanel>
 
-      <main className="scroll-thin min-w-0 flex-1 overflow-y-auto p-6">
+      <main
+        className="scroll-thin min-w-0 flex-1 overflow-y-auto p-3 sm:p-6"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+        }}
+      >
         <header className="page-header page-header-inset">
           <div>
             <h1>Palettes</h1>
@@ -195,8 +206,8 @@ export default function PalettesPage() {
               {extract.isPending && " · Extracting colors…"}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-3">
-          <input className="input" type="search" placeholder="Filter…" aria-label="Filter palettes" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:gap-3">
+          <input className="input min-w-0 flex-1 sm:flex-none" type="search" placeholder="Filter…" aria-label="Filter palettes" value={filter} onChange={(e) => setFilter(e.target.value)} />
           <select className="input" aria-label="Sort palettes" value={sort} onChange={(e) => setSort(e.target.value as "name" | "date")}>
             <option value="name">Name</option>
             <option value="date">Date</option>
@@ -209,7 +220,7 @@ export default function PalettesPage() {
           </button>
           </div>
         </header>
-        <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))" }}>
+        <div className="palette-card-grid">
           {shown.map((p) => (
             <div
               key={`${p.folder}/${p.name}`}
@@ -247,10 +258,25 @@ export default function PalettesPage() {
                   </div>
                 ))}
               </div>
-              <button type="button" className="pname" title="Open" onClick={() => open(p)}>
-                <span className="truncate">{p.name}</span>
-                {folder === null && p.folder && <span className="pfolder">{p.folder}</span>}
-              </button>
+              <div className="pcard-foot">
+                <button type="button" className="pname" title="Open" onClick={() => open(p)}>
+                  <span className="truncate">{p.name}</span>
+                  {folder === null && p.folder && <span className="pfolder">{p.folder}</span>}
+                </button>
+                <button
+                  type="button"
+                  className="pcard-menu"
+                  aria-label={`Actions for ${p.name}`}
+                  title="Palette actions"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setMenu({ p, x: r.left, y: r.bottom });
+                  }}
+                >
+                  <Icon name="more" size={16} />
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -497,9 +523,9 @@ function PaletteEditor({
     <>
     <Dialog title="Palette" onClose={requestClose} wide={1620}>
       <fieldset disabled={saving} inert={saving} className="contents">
-      <div className="mb-3 flex gap-2">
-        <input className="input flex-1" aria-label="Palette name" value={e.name} onChange={(ev) => setE({ ...e, name: ev.target.value })} />
-        <select className="input" aria-label="Folder" value={e.folder} onChange={(ev) => setE({ ...e, folder: ev.target.value })}>
+      <div className="mb-3 flex flex-wrap gap-2">
+        <input className="input min-w-0 flex-1 basis-40" aria-label="Palette name" value={e.name} onChange={(ev) => setE({ ...e, name: ev.target.value })} />
+        <select className="input max-w-full" aria-label="Folder" value={e.folder} onChange={(ev) => setE({ ...e, folder: ev.target.value })}>
           <option value="">(unfiled)</option>
           {folders.map((f) => <option key={f} value={f}>{f}</option>)}
         </select>
@@ -511,7 +537,7 @@ function PaletteEditor({
           {e.colors.map((c, i) => (
             <div
               key={i}
-              className="flex min-h-10 flex-1 items-center gap-2 px-2"
+              className="palette-stripe-row flex min-h-10 flex-1 flex-wrap items-center gap-x-2 gap-y-1 px-2 py-1"
               onDragOver={(ev) => {
                 if (dragColor.current !== null) {
                   ev.preventDefault();
@@ -580,7 +606,13 @@ function PaletteEditor({
               ) : (
                 <span className="font-mono text-[11px]">{c}</span>
               )}
-              <span className="ml-auto flex gap-1">
+              <span className="ml-auto flex flex-wrap items-center gap-1">
+                <StripeBtn label="Move color up" disabled={i === 0} onClick={() => reorder(i, i - 1)}>
+                  <Icon name="up" size={14} />
+                </StripeBtn>
+                <StripeBtn label="Move color down" disabled={i === e.colors.length - 1} onClick={() => reorder(i, i + 1)}>
+                  <Icon name="down" size={14} />
+                </StripeBtn>
                 <StripeBtn label="Copy hex" onClick={() => copy(c)}><CopyIcon /></StripeBtn>
                 <StripeBtn label="Edit hex" onClick={() => { setHexDraft(c); setEditHex(i); }}><PencilIcon /></StripeBtn>
                 {/* native picker: works in every browser and needs no source image */}
@@ -629,9 +661,10 @@ function PaletteEditor({
                   onClick={pickFromCanvas}
                 />
                 <div
-                  className="pointer-events-none absolute left-2 top-2 rounded px-2 py-1 text-xs bg-surface-1 text-fg-muted"
+                  className="absolute left-2 top-2 flex items-center gap-2 rounded bg-surface-1 px-2 py-1 text-xs text-fg-muted shadow"
                 >
-                  {canvasReady ? `Click to pick color ${picking + 1} · Esc to cancel` : "Loading…"}
+                  <span>{canvasReady ? `Tap to pick color ${picking + 1}` : "Loading…"}</span>
+                  <button type="button" className="btn sm" onClick={() => setPicking(null)}>Cancel</button>
                 </div>
               </>
             )}
@@ -713,9 +746,10 @@ function PaletteEditor({
         >
           Export ▾
         </button>
-        <div className="flex-1" />
-        <button className="btn" aria-disabled={saving} onClick={requestClose}>Cancel</button>
-        <button className="btn primary" disabled={saving || !e.name.trim()} onClick={() => void onSave(e)}>{saving ? "Saving…" : "Save"}</button>
+        <div className="ml-auto flex items-center gap-2">
+          <button className="btn" aria-disabled={saving} onClick={requestClose}>Cancel</button>
+          <button className="btn primary" disabled={saving || !e.name.trim()} onClick={() => void onSave(e)}>{saving ? "Saving…" : "Save"}</button>
+        </div>
       </div>
     </Dialog>
     {exportMenu && (

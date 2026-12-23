@@ -10,6 +10,7 @@ import { useTagEdit } from "./tag-actions";
 import { moveQueueItems } from "refr/lib/queue-order";
 import { useActionFeedback } from "./action-feedback";
 import { FILE_SHORTCUTS, matchFileShortcut } from "refr/lib/keyboard";
+import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { useReferenceWindow } from "./reference-window";
 
 /** Grid-owned actions the grid hands the menu when it opens (e.g. invert needs all IDs). */
@@ -36,6 +37,7 @@ export function useFileContextMenu(
   const utils = api.useUtils();
   const notify = useActionFeedback();
   const reference = useReferenceWindow();
+  const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
 
   const queueQ = api.queue.get.useQuery();
   const boardsQ = api.boards.list.useQuery();
@@ -214,10 +216,12 @@ export function useFileContextMenu(
       hint: FILE_SHORTCUTS.favorite.hint(),
       onClick: () => toggleFavorite(fileIds, allFav === undefined ? undefined : !allFav),
     });
-    items.push({
-      label: fileIds.length > 1 ? `Pop out ${fileIds.length} images` : "Pop out",
-      onClick: () => reference.openImages(fileIds),
-    });
+    if (!isNarrow) {
+      items.push({
+        label: fileIds.length > 1 ? `Pop out ${fileIds.length} images` : "Pop out",
+        onClick: () => reference.openImages(fileIds),
+      });
+    }
     items.push({ label: "Find duplicates", onClick: () => router.push(`/duplicates?file=${fileIds[0]}`) });
     if (mlStatus.data?.state === "ready") {
       items.push({

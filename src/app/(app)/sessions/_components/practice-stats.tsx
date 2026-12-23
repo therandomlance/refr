@@ -58,8 +58,8 @@ export function PracticeStats() {
   return (
     <section className="card mb-6 p-4" aria-labelledby="practice-heading">
       <h2 id="practice-heading" className="mb-3 text-[13px] font-semibold">Practice</h2>
-      <div className="flex flex-wrap gap-8">
-        <dl className="flex gap-6">
+      <div className="flex flex-wrap gap-5 sm:gap-8">
+        <dl className="flex flex-wrap gap-x-6 gap-y-3">
           {[
             ["Time drawn", duration(data.totals.seconds)],
             ["Images", String(data.totals.images)],

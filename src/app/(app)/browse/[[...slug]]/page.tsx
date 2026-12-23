@@ -12,6 +12,7 @@ import { ContextMenu } from "refr/app/_components/context-menu";
 import { ConfirmDialog, PromptDialog, TagPromptDialog } from "refr/app/_components/dialog";
 import { publishViewerList } from "refr/app/_components/viewer-store";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
+import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { VisualGroupCard } from "refr/app/_components/visual-groups";
 import { usePersistentBoolean, usePersistentString } from "refr/lib/persistent-state";
 import { staticSuggestionOptions, useSuggestionActions } from "refr/app/_components/tag-actions";
@@ -32,6 +33,7 @@ export default function BrowsePage() {
   const router = useRouter();
   const pathname = usePathname();
   const notify = useActionFeedback();
+  const mobileChrome = useMobileChrome();
 
   // Client-side browse path synced with `window.history.pushState` / `popstate`
   // so clicking tree rows, cards, or breadcrumbs updates immediately without a
@@ -736,12 +738,24 @@ export default function BrowsePage() {
               >
                 <Icon name="search" size={14} /> Search
               </button>
+              <button
+                type="button"
+                className="btn sm"
+                aria-label="Visual group actions"
+                title="Group actions (tag all, create board, add to queue)"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setVisualMenu({ clusterId: selectedVisualId, x: r.left, y: r.bottom + 6 });
+                }}
+              >
+                <Icon name="more" size={15} />
+              </button>
             </div>
           )}
         </header>
 
         {missingVisualGroup ? (
-          <div className="scroll-thin flex flex-1 overflow-y-auto px-5 py-4">
+          <div className="scroll-thin flex flex-1 overflow-y-auto px-3 py-4 sm:px-5">
             <div className="empty-state m-auto max-w-sm">
               <p className="font-medium text-fg">Visual group not found</p>
               <p className="mt-1 text-xs text-fg-muted">
@@ -753,7 +767,14 @@ export default function BrowsePage() {
             </div>
           </div>
         ) : mode === "visual" && selectedVisualId === null ? (
-          <div className="scroll-thin flex-1 overflow-y-auto px-5 py-4">
+          <div
+            className="scroll-thin flex-1 overflow-y-auto px-3 py-4 sm:px-5"
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+            }}
+          >
+            <div className="mobile-chrome-spacer" />
             {visualJob?.error && !visualJob.running && (
               <p role="alert" className="mb-3 rounded-md border border-danger/40 bg-surface-1 px-3 py-2 text-xs text-danger">
                 Last build failed: {visualJob.error}
@@ -787,6 +808,7 @@ export default function BrowsePage() {
                       previewIds={g.previewIds}
                       subgroups={g.childIds.length}
                       onOpen={() => selectNode(String(g.id))}
+                      onMenu={(x, y) => setVisualMenu({ clusterId: g.id, x, y })}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         setVisualMenu({ clusterId: g.id, x: e.clientX, y: e.clientY });
@@ -800,6 +822,7 @@ export default function BrowsePage() {
                       previewIds={visualSummary.unclusteredPreviewIds}
                       unclustered
                       onOpen={() => selectNode("unclustered")}
+                      onMenu={(x, y) => setVisualMenu({ clusterId: UNCLUSTERED_ID, x, y })}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         setVisualMenu({ clusterId: UNCLUSTERED_ID, x: e.clientX, y: e.clientY });
@@ -853,7 +876,14 @@ export default function BrowsePage() {
             )}
           </div>
         ) : mode !== "visual" && selected === null ? (
-          <div className="scroll-thin flex-1 overflow-y-auto px-5 py-4">
+          <div
+            className="scroll-thin flex-1 overflow-y-auto px-3 py-4 sm:px-5"
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+            }}
+          >
+            <div className="mobile-chrome-spacer" />
             <div className="folder-card-grid">
               {rootCards.map((c) => (
                 <Card key={c.key} node={c} onOpen={() => selectNode(c.key)} />
@@ -980,6 +1010,7 @@ export default function BrowsePage() {
                           previewIds={child.previewIds}
                           subgroups={child.childIds.length}
                           onOpen={() => selectNode(visualKeyFor(child.id))}
+                          onMenu={(x, y) => setVisualMenu({ clusterId: child.id, x, y })}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             setVisualMenu({ clusterId: child.id, x: e.clientX, y: e.clientY });
@@ -1224,7 +1255,7 @@ function SuggestionStrip({
   isPending: (id: string) => boolean;
 }) {
   const settings = api.settings.get.useQuery();
-  const thumbSize = `calc(var(--row-h) * ${SIZE_SCALE[settings.data?.defaultThumbnailSize ?? "medium"]})`;
+  const thumbSize = `min(calc(var(--row-h) * ${SIZE_SCALE[settings.data?.defaultThumbnailSize ?? "medium"]}), 44vw)`;
   const scrollRef = useRef<HTMLDivElement>(null);
   const tilesMounted = open && items.length > 0;
   useEffect(() => {

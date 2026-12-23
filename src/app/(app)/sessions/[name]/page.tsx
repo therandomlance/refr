@@ -61,6 +61,16 @@ export default function SessionEditPage() {
     setDirty(true);
   };
 
+  const moveBlock = (from: number, to: number) => {
+    if (to < 0 || to >= blocks.length || from === to) return;
+    setBlocks((bs) => {
+      const next = [...bs];
+      next.splice(to, 0, ...next.splice(from, 1));
+      return next;
+    });
+    setDirty(true);
+  };
+
   const doSave = async () => {
     const invalid = blocks.some((b) =>
       parseDuration(b.time) === undefined || (b.kind === "break" ? !parseDuration(b.time) : b.tokens.length === 0));
@@ -91,11 +101,11 @@ export default function SessionEditPage() {
   if (!template.data) return <p className="p-6 text-sm">Template not found.</p>;
 
   return (
-    <div className="scroll-thin flex-1 overflow-y-auto p-6">
+    <div className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6">
       <header className="page-header page-header-inset">
-        <div className="flex items-center gap-3">
-          <button className="btn" aria-label="Back to sessions" onClick={() => router.push("/sessions")}><Icon name="left" /></button>
-          <div><h1>{name}</h1></div>
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <button className="btn shrink-0" aria-label="Back to sessions" onClick={() => router.push("/sessions")}><Icon name="left" /></button>
+          <div className="min-w-0"><h1 className="truncate">{name}</h1></div>
         </div>
         <div className="ml-auto flex gap-2">
           <button className="btn" onClick={() => void doSave()} disabled={!dirty || save.isPending}>
@@ -108,13 +118,17 @@ export default function SessionEditPage() {
       </header>
 
       <div className="flex flex-col gap-2" style={{ maxWidth: 860 }}>
-        <div className="label hidden sm:grid sm:grid-cols-[minmax(0,1fr)_90px_110px_120px_32px] gap-2 px-2">
+        <div className="label flex items-center gap-1 px-1 sm:hidden">
+          <span>Blocks</span>
+          <Hint text="Each row draws random images from a search, like the search bar: tags, -exclude, ~or, keywords such as fav or orient:portrait. Leave time blank for an untimed block." />
+        </div>
+        <div className="label hidden sm:grid sm:grid-cols-[minmax(0,1fr)_90px_110px_120px_auto] gap-2 px-2">
           <span>Search<Hint text="Each row draws random images from a search, like the search bar: tags, -exclude, ~or, keywords such as fav or orient:portrait. Leave time blank for an untimed block." /></span><span>Images</span><span>Time (mm:ss)</span><span>Auto-scroll</span><span />
         </div>
         {blocks.map((b, i) => (
           <div
             key={i}
-            className={`grid grid-cols-2 sm:grid-cols-[minmax(0,1fr)_90px_110px_120px_32px] items-center gap-2 rounded-lg p-2 card ${b.kind === "break" ? "border-dashed" : ""}`}
+            className={`grid grid-cols-2 sm:grid-cols-[minmax(0,1fr)_90px_110px_120px_auto] items-center gap-2 rounded-lg p-2 card ${b.kind === "break" ? "border-dashed" : ""}`}
             draggable
             onDragStart={(e) => {
               // dragging from inside a text field selects text instead
@@ -187,9 +201,37 @@ export default function SessionEditPage() {
                 Auto-scroll
               </label>
             )}
-            <button className="btn" aria-label={`Remove block ${i + 1}`} style={{ padding: "4px 8px" }} onClick={() => { setBlocks((bs) => bs.filter((_, j) => j !== i)); setDirty(true); }}>
-              <Icon name="close" />
-            </button>
+            <div className="flex items-center justify-end gap-1">
+              <button
+                type="button"
+                className="btn sm"
+                aria-label={`Move block ${i + 1} up`}
+                title="Move up"
+                disabled={i === 0}
+                onClick={() => moveBlock(i, i - 1)}
+              >
+                <Icon name="up" size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                aria-label={`Move block ${i + 1} down`}
+                title="Move down"
+                disabled={i === blocks.length - 1}
+                onClick={() => moveBlock(i, i + 1)}
+              >
+                <Icon name="down" size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                aria-label={`Remove block ${i + 1}`}
+                title="Remove block"
+                onClick={() => { setBlocks((bs) => bs.filter((_, j) => j !== i)); setDirty(true); }}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            </div>
           </div>
         ))}
         <div className="mt-1 flex gap-2">

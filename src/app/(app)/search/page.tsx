@@ -14,6 +14,8 @@ import { KEYWORD_HINTS, KEYWORD_NAMES, parseColorKeyword } from "refr/lib/keywor
 import { QUICK_SEARCH_COLORS } from "refr/lib/color";
 import { useSuggestionActions } from "refr/app/_components/tag-actions";
 import { Icon } from "refr/app/_components/icon";
+import { useMobileChrome } from "refr/app/_components/mobile-chrome";
+import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import type { SavedNode } from "refr/lib/saved-searches";
 import { thumbUrl } from "refr/lib/thumbs";
 import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
@@ -77,6 +79,12 @@ export default function SearchPage() {
   const [colorMods, setColorMods] = useState("");
   const colorPickerRef = useRef<HTMLDivElement>(null);
   const savedPalettes = api.palettes.list.useQuery(undefined, { enabled: colorPickerOpen, staleTime: 30_000 });
+  const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
+  const mobileChrome = useMobileChrome();
+  useEffect(() => {
+    mobileChrome.setPinned("search-color-picker", colorPickerOpen);
+    return () => mobileChrome.setPinned("search-color-picker", false);
+  }, [mobileChrome, colorPickerOpen]);
   // name of the saved search loaded via "Edit search" — Update overwrites it
   const [editingSaved, setEditingSaved] = useState<string | null>(null);
   const [hideReviewed, setHideReviewed] = useState(false);
@@ -99,16 +107,16 @@ export default function SearchPage() {
 
   useEffect(() => {
     if (!colorPickerOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (!colorPickerRef.current?.contains(e.target as Node)) closeColorPicker(true);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeColorPicker(true);
     };
-    document.addEventListener("mousedown", onDown);
+    document.addEventListener("pointerdown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("pointerdown", onDown);
       document.removeEventListener("keydown", onKey);
     };
   }, [colorPickerOpen, closeColorPicker]);
@@ -325,10 +333,10 @@ export default function SearchPage() {
         <header className="page-header">
           <div><h1>Search</h1></div>
           {editingSaved && (
-            <div role="status" className="flex items-center gap-2 text-xs text-fg-muted">
+            <div role="status" className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
               <span>Editing saved search <b className="text-fg">{editingSaved}</b></span>
-              <button className="btn primary" style={{ padding: "3px 10px", fontSize: 12 }} title={`Overwrite “${editingSaved}” with the current search`} onClick={updateSaved} disabled={tokens.length === 0 || saveM.isPending}>Update</button>
-              <button className="btn" style={{ padding: "3px 10px", fontSize: 12 }} onClick={() => setEditingSaved(null)}>Cancel</button>
+              <button className="btn primary sm" title={`Overwrite “${editingSaved}” with the current search`} onClick={updateSaved} disabled={tokens.length === 0 || saveM.isPending}>Update</button>
+              <button className="btn sm" onClick={() => setEditingSaved(null)}>Cancel</button>
             </div>
           )}
         </header>
@@ -406,7 +414,15 @@ export default function SearchPage() {
           })}
           <div className="relative min-w-0 basis-48 flex-1" ref={colorPickerRef}>
             <TagInput
-              placeholder={tokens.length === 0 ? "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:, path:, w>2000, added:7d)" : editingIndex !== null ? "Edit filter… (Enter to apply, Esc to cancel)" : ""}
+              placeholder={
+                tokens.length === 0
+                  ? isNarrow
+                    ? "Search tags, color:, path:…"
+                    : "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:, path:, w>2000, added:7d)"
+                  : editingIndex !== null
+                    ? "Edit filter… (Enter to apply, Esc to cancel)"
+                    : ""
+              }
               onCommit={addChip}
               onRawChange={handleSearchRawChange}
               onEscape={editingIndex !== null ? cancelChipEdit : undefined}
@@ -464,7 +480,7 @@ export default function SearchPage() {
                     <button
                       key={hex}
                       type="button"
-                      className="h-5 w-5 rounded border border-line-strong transition hover:scale-110"
+                      className="color-picker-swatch h-5 w-5 rounded border border-line-strong transition hover:scale-110"
                       style={{ background: hex }}
                       title={editingIndex !== null || pickerColors.length > 0 ? `Add ${hex}` : `Filter by ${hex}`}
                       aria-label={editingIndex !== null || pickerColors.length > 0 ? `Add ${hex}` : `Filter by ${hex}`}

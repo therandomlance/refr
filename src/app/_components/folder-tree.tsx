@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icon";
 import { ContextMenu, type MenuItem } from "./context-menu";
-import { ConfirmDialog, PromptDialog } from "./dialog";
+import { ConfirmDialog, Dialog, PromptDialog } from "./dialog";
 import { TreeRow, type DropState } from "./tree-row";
 import { usePersistentStringSet } from "refr/lib/persistent-state";
 import {
@@ -30,6 +30,18 @@ export type ExternalFolderDrop = {
 };
 
 type Prompt = { kind: "newFolder"; parent: string | null } | { kind: "renameFolder"; path: string; name: string };
+type MoveTarget = { key: string; label: string; currentParent: string | null };
+
+function collectFolderPaths<L extends TreeLeaf>(items: TreeNode<L>[], parent: string | null = null): string[] {
+  const out: string[] = [];
+  for (const n of items) {
+    if (isFolder(n)) {
+      const path = parent ? `${parent}/${n.name}` : n.name;
+      out.push(path, ...collectFolderPaths(n.children, path));
+    }
+  }
+  return out;
+}
 
 /**
  * Shared editable nested folder tree for saved items (Search, Boards, Queue)
@@ -112,7 +124,9 @@ export function FolderTree<L extends TreeLeaf>({
 
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
+  const [moveTarget, setMoveTarget] = useState<MoveTarget | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const allFolderPaths = collectFolderPaths(nodes);
 
   // -------- drag state (internal reorder/reparent + optional external card drop)
   const [dragging, setDragging] = useState<string | null>(null);
@@ -155,11 +169,26 @@ export function FolderTree<L extends TreeLeaf>({
     return null;
   };
 
-  const folderMenu = (path: string): MenuItem[] => [
-    { label: "New folder…", onClick: () => setPrompt({ kind: "newFolder", parent: path }) },
-    { label: "Rename…", onClick: () => setPrompt({ kind: "renameFolder", path, name: path.split("/").pop()! }) },
-    { label: "Delete…", onClick: () => setConfirmDelete(path), danger: true },
-  ];
+  const canMoveTo = (key: string, currentParent: string | null): (string | null)[] => {
+    const targets: (string | null)[] = [];
+    if (currentParent !== null && isValidMoveTarget(key, null)) targets.push(null);
+    for (const p of allFolderPaths) {
+      if (p !== currentParent && isValidMoveTarget(key, p)) targets.push(p);
+    }
+    return targets;
+  };
+
+  const folderMenu = (path: string, key: string, parent: string | null): MenuItem[] => {
+    const moveTargets = canMoveTo(key, parent);
+    return [
+      { label: "New folder…", onClick: () => setPrompt({ kind: "newFolder", parent: path }) },
+      { label: "Rename…", onClick: () => setPrompt({ kind: "renameFolder", path, name: path.split("/").pop()! }) },
+      ...(moveTargets.length > 0
+        ? [{ label: "Move to folder…", onClick: () => setMoveTarget({ key, label: path.split("/").pop()!, currentParent: parent }) }]
+        : []),
+      { label: "Delete…", onClick: () => setConfirmDelete(path), danger: true },
+    ];
+  };
 
   const renderNodes = (items: TreeNode<L>[], parent: string | null): React.ReactNode[] =>
     items.map((n, i) => {
@@ -168,7 +197,19 @@ export function FolderTree<L extends TreeLeaf>({
       if (!isFolder(n)) {
         const selected = isSelected?.(n) ?? false;
         const count = leafCount?.(n);
-        const menuItems = leafMenu?.(n);
+        const rawMenu = leafMenu?.(n);
+        const moveTargets = canMoveTo(key, parent);
+        const menuItems = rawMenu
+          ? moveTargets.length > 0
+            ? [
+                ...rawMenu,
+                ...(rawMenu.length > 0 ? (["sep"] as const) : []),
+                { label: "Move to folder…", onClick: () => setMoveTarget({ key, label: n.name, currentParent: parent }) },
+              ]
+            : rawMenu
+          : moveTargets.length > 0
+            ? [{ label: "Move to folder…", onClick: () => setMoveTarget({ key, label: n.name, currentParent: parent }) }]
+            : undefined;
         return (
           <TreeRow
             key={key}
@@ -177,6 +218,7 @@ export function FolderTree<L extends TreeLeaf>({
             expandable={false}
             onSelect={() => onOpen?.(n)}
             count={count}
+            closeMobileDrawer
             onContext={menuItems ? (x, y) => setMenu({ x, y, items: menuItems }) : undefined}
             draggable
             dragging={dragging === key}
@@ -209,9 +251,10 @@ export function FolderTree<L extends TreeLeaf>({
             expanded={open}
             onToggle={() => toggleFolder(path)}
             onSelect={() => (onSelectFolder ? onSelectFolder(path) : toggleFolder(path))}
+            closeMobileDrawer={!!onSelectFolder}
             leading={<span className="tree-icon"><Icon name="folder" size={14} /></span>}
             count={count}
-            onContext={(x, y) => setMenu({ x, y, items: folderMenu(path) })}
+            onContext={(x, y) => setMenu({ x, y, items: folderMenu(path, key, parent) })}
             draggable
             dragging={dragging === key}
             dropState={rowDropState(parent, key, next, path)}
@@ -339,6 +382,28 @@ export function FolderTree<L extends TreeLeaf>({
           onSubmit={(newName) => ops.renameFolder({ path: prompt.path, newName })}
           onClose={() => setPrompt(null)}
         />
+      )}
+      {moveTarget && (
+        <Dialog title={`Move “${moveTarget.label}” to`} onClose={() => setMoveTarget(null)}>
+          <div className="scroll-thin flex max-h-72 flex-col gap-1.5 overflow-y-auto">
+            {canMoveTo(moveTarget.key, moveTarget.currentParent).map((dest) => (
+              <button
+                key={dest ?? "__root__"}
+                type="button"
+                className="btn justify-start text-left"
+                onClick={() => {
+                  ops.move({ key: moveTarget.key, parent: dest, beforeKey: null });
+                  setMoveTarget(null);
+                }}
+              >
+                {dest ?? "(top level)"}
+              </button>
+            ))}
+          </div>
+          <div className="mt-3 flex justify-end">
+            <button type="button" className="btn" onClick={() => setMoveTarget(null)}>Cancel</button>
+          </div>
+        </Dialog>
       )}
       {confirmDelete !== null && (
         <ConfirmDialog

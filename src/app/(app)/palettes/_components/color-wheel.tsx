@@ -75,7 +75,7 @@ export function ColorWheelPanel({
   const canAddCount = Math.max(0, MAX_PALETTE_COLORS - colors.length);
 
   return (
-    <div className="color-wheel-panel scroll-thin flex w-72 shrink-0 flex-col gap-3 overflow-y-auto rounded-lg border border-line-subtle bg-surface-1 p-3">
+    <div className="color-wheel-panel scroll-thin flex w-full shrink-0 flex-col gap-3 overflow-y-auto rounded-lg border border-line-subtle bg-surface-1 p-3 lg:w-72">
       <div className="flex items-center justify-between">
         <span className="text-xs font-semibold uppercase tracking-wide text-fg-subtle">Color wheel</span>
         <span className="text-[11px] text-fg-muted">

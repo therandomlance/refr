@@ -59,6 +59,24 @@ export function Viewer({
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const [sheetOpen, setSheetOpen] = useState(false);
   useEffect(() => { if (!isPhone) setSheetOpen(false); }, [isPhone]);
+  // Prevent both 82vw overlay panels from stacking on top of each other on mobile
+  useEffect(() => {
+    if (isPhone && leftOpen && rightOpen) setLeftOpen(false);
+  }, [isPhone, leftOpen, rightOpen, setLeftOpen]);
+  const toggleLeft = () => {
+    setLeftOpen((prev) => {
+      const next = !prev;
+      if (next && isPhone) setRightOpen(false);
+      return next;
+    });
+  };
+  const toggleRight = () => {
+    setRightOpen((prev) => {
+      const next = !prev;
+      if (next && isPhone) setLeftOpen(false);
+      return next;
+    });
+  };
   const sheetRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (sheetOpen) sheetRef.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({ block: "center" });
@@ -204,13 +222,29 @@ export function Viewer({
     switch (action) {
       case "prev": nav(-1); break;
       case "next": nav(1); break;
-      case "close": onClose(); break;
+      case "close":
+        if (isPhone && (leftOpen || rightOpen)) {
+          setLeftOpen(false);
+          setRightOpen(false);
+        } else {
+          onClose();
+        }
+        break;
       case "panels":
-        setLeftOpen((l) => {
-          const next = !(l || rightOpen);
-          setRightOpen(next);
-          return next;
-        });
+        if (isPhone) {
+          if (leftOpen || rightOpen) {
+            setLeftOpen(false);
+            setRightOpen(false);
+          } else {
+            setRightOpen(true);
+          }
+        } else {
+          setLeftOpen((l) => {
+            const next = !(l || rightOpen);
+            setRightOpen(next);
+            return next;
+          });
+        }
         break;
       case "flip": study.toggleFlip(); break;
       case "gray": study.toggleGray(); break;
@@ -290,8 +324,24 @@ export function Viewer({
   return (
     <div className="viewer">
       <StudyFilterDefs />
+      {isPhone && (leftOpen || rightOpen) && (
+        <div
+          className="vside-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setLeftOpen(false);
+            setRightOpen(false);
+          }}
+        />
+      )}
       {leftOpen && panelFile && (
         <div className="vside left" onClick={(e) => e.stopPropagation()}>
+          <div className="vside-mobile-head">
+            <span>Info</span>
+            <button type="button" className="btn ghost sm" aria-label="Close info panel" onClick={() => setLeftOpen(false)}>
+              <Icon name="close" />
+            </button>
+          </div>
           <h3>Metadata</h3>
           <div className="kv"><span>Size</span><b>{formatBytes(Number(panelFile.size))}</b></div>
           {panelFile.width && panelFile.height && (
@@ -430,12 +480,11 @@ export function Viewer({
         {!onNavigate && listIndex >= 0 && items.length > 1 && (
           <div className="vpos" aria-live="polite">{listIndex + 1} / {items.length}{hasMore ? "+" : ""}</div>
         )}
-        <button className="vbtn" aria-label="Close viewer" style={{ top: 14, right: 14 }} onClick={onClose}><Icon name="close" /></button>
-        <button className="vbtn" style={{ top: 14, left: 14 }} onClick={() => setLeftOpen(!leftOpen)} title="Info" aria-label="Toggle file information" aria-expanded={leftOpen}><Icon name="info" /></button>
-        <button className="vbtn" style={{ top: 14, right: 60 }} onClick={() => setRightOpen(!rightOpen)} title="Tags" aria-label="Toggle tags" aria-expanded={rightOpen}><Icon name="tag" /></button>
+        <button className="vbtn vbtn-close" aria-label="Close viewer" onClick={onClose}><Icon name="close" /></button>
+        <button className="vbtn vbtn-info" onClick={toggleLeft} title="Info" aria-label="Toggle file information" aria-expanded={leftOpen}><Icon name="info" /></button>
+        <button className="vbtn vbtn-tags" onClick={toggleRight} title="Tags" aria-label="Toggle tags" aria-expanded={rightOpen}><Icon name="tag" /></button>
         <button
-          className={`vbtn ${currentFile?.meta?.favorite ? "fav-on text-accent" : ""}`}
-          style={{ top: 14, right: 106 }}
+          className={`vbtn vbtn-fav ${currentFile?.meta?.favorite ? "fav-on text-accent" : ""}`}
           onClick={toggleFavorite}
           title={`${currentFile?.meta?.favorite ? "Remove from favorites" : "Add to favorites"} (${FILE_SHORTCUTS.favorite.hint()})`}
           aria-label="Favorite"
@@ -467,7 +516,7 @@ export function Viewer({
         {isPhone ? (
           items.length > 1 && (
             <button
-              className="vbtn vsheet-toggle"
+              className={`vbtn vsheet-toggle${isVideo || overlayTop ? " vsheet-corner" : ""}`}
               onClick={() => setSheetOpen(true)}
               aria-label="Show all images"
               aria-haspopup="dialog"
@@ -523,6 +572,12 @@ export function Viewer({
 
       {rightOpen && (
         <div className="vside" onClick={(e) => e.stopPropagation()}>
+          <div className="vside-mobile-head">
+            <span>Tags</span>
+            <button type="button" className="btn ghost sm" aria-label="Close tags panel" onClick={() => setRightOpen(false)}>
+              <Icon name="close" />
+            </button>
+          </div>
           <h3>Tags</h3>
           <TagInput
             placeholder="Add tag…"

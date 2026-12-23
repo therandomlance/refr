@@ -173,6 +173,7 @@ const TreeNode = memo(function TreeNode({
         }
         muted={node.autoLabel}
         count={node.count}
+        closeMobileDrawer
         onContext={onContext ? (x, y) => onContext(node.key, x, y) : undefined}
       />
       {open && children && children.length > 0 && (

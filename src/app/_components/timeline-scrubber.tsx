@@ -41,6 +41,7 @@ export function TimelineScrubber({
   const [hoverFrac, setHoverFrac] = useState(0);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dragFrac, setDragFrac] = useState(0);
+  const lastTouch = useRef(0);
 
   useEffect(() => {
     const el = outerRef.current;
@@ -115,6 +116,10 @@ export function TimelineScrubber({
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") {
+      lastTouch.current = performance.now();
+      setHovering(false);
+    }
     if (!e.isPrimary || e.button !== 0) return;
     const hit = segIdxAt(e.clientY);
     if (!hit) return;
@@ -127,9 +132,12 @@ export function TimelineScrubber({
     onSeek(buckets[hit.idx]!, hit.frac);
   };
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") lastTouch.current = performance.now();
     const hit = segIdxAt(e.clientY);
-    setHoverIdx(hit?.idx ?? null);
-    setHoverFrac(hit?.frac ?? 0);
+    if (e.pointerType !== "touch") {
+      setHoverIdx(hit?.idx ?? null);
+      setHoverFrac(hit?.frac ?? 0);
+    }
     if (e.currentTarget.hasPointerCapture(e.pointerId) && hit) {
       setDragIdx(hit.idx);
       setDragFrac(hit.frac);
@@ -185,7 +193,10 @@ export function TimelineScrubber({
       aria-valuenow={Math.round(thumbTop)}
       aria-valuemax={Math.round(avail)}
       aria-valuemin={0}
-      onMouseEnter={() => setHovering(true)}
+      onMouseEnter={() => {
+        if (performance.now() - lastTouch.current < 800) return;
+        setHovering(true);
+      }}
       onMouseLeave={() => {
         setHovering(false);
         setHoverIdx(null);

@@ -30,7 +30,7 @@ export function Dialog({
   return (
     <div
       className="dialog-bg"
-      onMouseDown={(e) => { pressedBg.current = e.target === e.currentTarget; }}
+      onPointerDown={(e) => { pressedBg.current = e.target === e.currentTarget; }}
       onClick={(e) => {
         if (dismissOnBackdrop && pressedBg.current && e.target === e.currentTarget) onClose();
         pressedBg.current = false;

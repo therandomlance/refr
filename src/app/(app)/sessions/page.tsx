@@ -42,7 +42,7 @@ export default function SessionsPage() {
   };
 
   return (
-    <div className="scroll-thin flex-1 overflow-y-auto p-6">
+    <div className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6">
       <header className="page-header page-header-inset">
         <div><h1>Sessions</h1></div>
         <button className="btn primary" onClick={() => setNewPrompt(true)}>New session</button>
@@ -131,32 +131,45 @@ function SessionCard({
   return (
     <div className="card overflow-hidden">
       <div
-        className="flex items-center gap-3 px-4 py-3"
+        className="flex flex-wrap items-center gap-2 px-3 py-3 sm:gap-3 sm:px-4"
         onContextMenu={(e) => { e.preventDefault(); onMenu(e.clientX, e.clientY); }}
       >
-        <button className="flex min-w-0 items-center gap-2 text-sm font-semibold" onClick={onToggle} aria-expanded={expanded}>
+        <button className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold" onClick={onToggle} aria-expanded={expanded}>
           <span className="text-fg-subtle"><Icon name={expanded ? "down" : "right"} size={16} /></span>
           <span className="truncate">{name}</span>
         </button>
         <span className="chip text-fg-muted" style={{ padding: "2px 9px" }}>
           {template.data?.blocks.length ?? 0} blocks
         </span>
-        <div className="ml-auto flex gap-2">
+        <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
           <Link href={`/sessions/${encodeURIComponent(name)}`} className="btn sm">Edit</Link>
           <button className="btn primary sm" onClick={onStart} disabled={!template.data?.blocks.length}>
             Start
           </button>
+          <button
+            type="button"
+            className="btn ghost sm"
+            aria-label={`Actions for ${name}`}
+            title="Rename or delete"
+            onClick={(e) => {
+              e.stopPropagation();
+              const r = e.currentTarget.getBoundingClientRect();
+              onMenu(r.left, r.bottom + 4);
+            }}
+          >
+            <Icon name="more" size={16} />
+          </button>
         </div>
       </div>
       {expanded && (
-        <div className="px-4 pb-3 card-divider">
+        <div className="px-3 pb-3 card-divider sm:px-4">
           <div className="pt-2 text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">
             History
           </div>
           {(history.data ?? []).map((h, i) => (
             <button type="button" key={i} className="trow mt-1 w-full text-left" onClick={() => onReplay(i)}>
-              <span>{new Date(h.date).toLocaleString()}</span>
-              <span className="count">
+              <span className="min-w-0 flex-1 truncate">{new Date(h.date).toLocaleString()}</span>
+              <span className="count shrink-0">
                 {h.blocks.reduce((n, b) => n + b.fileIds.length, 0)} images
                 {h.elapsedSeconds ? ` · ${Math.round(h.elapsedSeconds / 60)} min` : ""}
               </span>
