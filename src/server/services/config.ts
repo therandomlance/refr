@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { z } from "zod";
 import YAML from "yaml";
 import { THEMES, ACCENTS, DENSITIES, LEGACY_THEME_MAP } from "refr/lib/themes";
+import { NAV_PAGE_IDS, normalizeNavConfig } from "refr/lib/nav";
 import { normalize } from "refr/lib/tag-names";
 import { resolveAliasedPath } from "refr/lib/timeline";
 import { initDataDir, paths } from "./dataDir";
@@ -63,6 +64,13 @@ const configObject = z.object({
   theme: z.enum(THEMES).default("obsidian"),
   accent: z.enum(ACCENTS).default("blue"),
   density: z.enum(DENSITIES).default("comfortable"),
+  nav: z
+    .object({
+      order: z.array(z.enum(NAV_PAGE_IDS)).default([...NAV_PAGE_IDS]),
+      hidden: z.array(z.enum(NAV_PAGE_IDS)).default([]),
+    })
+    .default({})
+    .transform((n) => normalizeNavConfig(n)),
   /** refr.db snapshot after each nightly scan, keeping the newest `keep` */
   backup: z
     .object({

@@ -19,6 +19,21 @@ describe("tileTagBadges", () => {
   it("does not treat a name prefix as an ancestor", () => {
     expect(tileTagBadges(["ref", "reference/x"], "reference").map((b) => b.label)).toEqual(["ref", "x"]);
   });
+  it("leafOnly reduces every tag to its bottom-level segment regardless of context", () => {
+    const names = ["reference", "reference/figure", "reference/figure/arms/left", "nsfw", "artwork/fanart/warframe/loki"];
+    expect(tileTagBadges(names, null, { leafOnly: true }).map((b) => b.label)).toEqual([
+      "reference",
+      "figure",
+      "left",
+      "nsfw",
+      "loki",
+    ]);
+    expect(tileTagBadges(names, "reference/figure", { leafOnly: true }).map((b) => b.label)).toEqual([
+      "left",
+      "nsfw",
+      "loki",
+    ]);
+  });
 });
 
 describe("batched file summary tags", () => {

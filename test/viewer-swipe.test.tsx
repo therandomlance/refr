@@ -188,6 +188,51 @@ describe("viewer swipe controller", () => {
     vi.advanceTimersByTime(300);
     expect(h.trackPx).toBe(0);
   });
+
+  it("supports vertical swipe up or down to dismiss and snaps back on short drags", () => {
+    vi.useFakeTimers();
+    let vertPx = 0;
+    let vertMs = 0;
+    const onDismiss = vi.fn();
+    const ctrl = createSwipeController({
+      setTrack: () => undefined,
+      setVertical: (py, ms = 0) => { vertPx = py; vertMs = ms; },
+      getWidth: () => 400,
+      getHeight: () => 700,
+      hasNeighbor: () => false,
+      onCommit: () => false,
+      canDismiss: () => true,
+      onDismiss,
+      reduceMotion: () => false,
+    });
+
+    // Small drag down snaps back without dismissing
+    ctrl.start(200, 300, 0);
+    ctrl.move(200, 340, 50);
+    expect(vertPx).toBe(40);
+    ctrl.end(200);
+    expect(vertPx).toBe(0);
+    expect(vertMs).toBe(SNAP_MS);
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // Drag up past threshold animates out and dismisses
+    ctrl.start(200, 400, 300);
+    ctrl.move(200, 260, 320);
+    expect(vertPx).toBe(-140);
+    ctrl.end(320);
+    expect(vertPx).toBe(-700);
+    ctrl.onTransitionEnd("transform");
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+
+    // Quick downward fling also dismisses
+    ctrl.start(200, 200, 500);
+    ctrl.move(200, 240, 515);
+    ctrl.move(200, 290, 530);
+    ctrl.end(530);
+    expect(vertPx).toBe(700);
+    ctrl.onTransitionEnd("transform");
+    expect(onDismiss).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("StudyImage SSR / pane rendering", () => {

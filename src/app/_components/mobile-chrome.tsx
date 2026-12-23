@@ -6,35 +6,35 @@ import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 
 type MobileChromeContextValue = {
   hidden: boolean;
+  immersive: boolean;
   reportScroll: (scrollTop: number, clientHeight: number, scrollHeight: number) => void;
   setPinned: (id: string, pinned: boolean) => void;
+  setImmersive: (active: boolean) => void;
   reset: () => void;
 };
 
 const MobileChromeContext = createContext<MobileChromeContextValue>({
   hidden: false,
+  immersive: false,
   reportScroll: () => undefined,
   setPinned: () => undefined,
+  setImmersive: () => undefined,
   reset: () => undefined,
 });
 
 export const useMobileChrome = () => useContext(MobileChromeContext);
 
 /**
- * Coordinates mobile scroll-away top chrome (page header, gallery toolbar,
- * floating sidebar toggle) across all pages without causing layout reflows.
- *
- * On `<= 960px`, pages with a non-inset `<header class="page-header">` have
- * their header + optional `.gallery-toolbar` measured into `--mobile-header-h`
- * and `--mobile-chrome-h` CSS variables so the scroll area can pad cleanly
- * beneath them while the top bar translates smoothly off-screen on scroll-down
- * and slides back on scroll-up.
+ * Coordinates mobile scroll-away chrome (page header, gallery toolbar, floating
+ * sidebar toggle, and floating bottom nav bar) plus immersive tap-to-hide mode
+ * (used by Boards) without causing layout reflows.
  */
 export function MobileChromeProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
-  const [hidden, setHidden] = useState(false);
-  const contentRef = useRef<HTMLDivElement>(null);
+  const [scrollHidden, setScrollHidden] = useState(false);
+  const [immersive, setImmersiveState] = useState(false);
+  const shellRef = useRef<HTMLDivElement>(null);
   const pinnedIds = useRef(new Set<string>());
   const lastTop = useRef(0);
   const accum = useRef(0);
@@ -44,7 +44,8 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
     lastTop.current = 0;
     accum.current = 0;
     lastDir.current = 0;
-    setHidden(false);
+    setScrollHidden(false);
+    setImmersiveState(false);
   }, []);
 
   useEffect(() => {
@@ -54,10 +55,14 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
   const setPinned = useCallback((id: string, pinned: boolean) => {
     if (pinned) {
       pinnedIds.current.add(id);
-      setHidden(false);
+      setScrollHidden(false);
     } else {
       pinnedIds.current.delete(id);
     }
+  }, []);
+
+  const setImmersive = useCallback((active: boolean) => {
+    setImmersiveState(active);
   }, []);
 
   const reportScroll = useCallback(
@@ -67,7 +72,7 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
       const dy = top - lastTop.current;
       lastTop.current = top;
 
-      // Keep top chrome visible near the top, when pinned (active selection /
+      // Keep chrome visible near the top, when pinned (active selection /
       // focused input / open popover), or when an input inside the chrome has focus.
       const focusedInChrome = Boolean(
         document.activeElement?.closest(".page-header, .gallery-toolbar"),
@@ -75,7 +80,7 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
       if (top <= 16 || pinnedIds.current.size > 0 || focusedInChrome) {
         accum.current = 0;
         lastDir.current = 0;
-        setHidden(false);
+        setScrollHidden(false);
         return;
       }
 
@@ -91,10 +96,10 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
       accum.current += Math.abs(dy);
 
       if (dir === 1 && top > 48 && accum.current >= 24) {
-        setHidden(true);
+        setScrollHidden(true);
         accum.current = 0;
       } else if (dir === -1 && accum.current >= 16) {
-        setHidden(false);
+        setScrollHidden(false);
         accum.current = 0;
       }
     },
@@ -102,9 +107,9 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
   );
 
   // Measure the active page's top header + gallery toolbar on mobile so the
-  // overlaid top chrome never overlaps the top of scroll content.
+  // overlaid top chrome never overlaps the top of scroll content or leaves a seam.
   useEffect(() => {
-    const root = contentRef.current;
+    const root = shellRef.current;
     if (!root) return;
     if (!isNarrow) {
       root.style.removeProperty("--mobile-header-h");
@@ -116,23 +121,28 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
     const measure = () => {
       const main = root.querySelector<HTMLElement>("main");
       if (!main || main.dataset.chromeStatic !== undefined) {
-        root.style.setProperty("--mobile-header-h", "0px");
+        const staticHeader = main?.querySelector<HTMLElement>(".page-header:not(.page-header-inset)");
+        const sh = staticHeader ? Math.floor(staticHeader.getBoundingClientRect().height) : 0;
+        root.style.setProperty("--mobile-header-h", `${sh}px`);
         root.style.setProperty("--mobile-chrome-h", "0px");
         return;
       }
       const header = main.querySelector<HTMLElement>(":scope > .page-header:not(.page-header-inset)");
       const toolbar = main.querySelector<HTMLElement>(".gallery-toolbar");
-      const hh = header ? Math.ceil(header.getBoundingClientRect().height) : 0;
-      const th = toolbar ? Math.ceil(toolbar.getBoundingClientRect().height) : 0;
+      const rawH = header ? header.getBoundingClientRect().height : 0;
+      const rawT = toolbar ? toolbar.getBoundingClientRect().height : 0;
+      // Floor header height so the toolbar overlaps by <=1px instead of leaving a transparent slit.
+      const hh = Math.floor(rawH);
+      const total = Math.ceil(rawH + rawT);
       root.style.setProperty("--mobile-header-h", `${hh}px`);
-      root.style.setProperty("--mobile-chrome-h", `${hh + th}px`);
+      root.style.setProperty("--mobile-chrome-h", `${total}px`);
     };
 
     const reobserve = () => {
       ro?.disconnect();
       ro = new ResizeObserver(measure);
       const main = root.querySelector<HTMLElement>("main");
-      if (main && main.dataset.chromeStatic === undefined) {
+      if (main) {
         const header = main.querySelector<HTMLElement>(":scope > .page-header:not(.page-header-inset)");
         const toolbar = main.querySelector<HTMLElement>(".gallery-toolbar");
         if (header) ro.observe(header);
@@ -155,24 +165,27 @@ export function MobileChromeProvider({ children }: { children: React.ReactNode }
     if (!isNarrow) return;
     const onFocusIn = (e: FocusEvent) => {
       if ((e.target as HTMLElement | null)?.closest(".page-header, .gallery-toolbar")) {
-        setHidden(false);
+        setScrollHidden(false);
       }
     };
     document.addEventListener("focusin", onFocusIn);
     return () => document.removeEventListener("focusin", onFocusIn);
   }, [isNarrow]);
 
+  const hidden = isNarrow && (scrollHidden || immersive);
+
   const value = useMemo(
-    () => ({ hidden: isNarrow && hidden, reportScroll, setPinned, reset }),
-    [isNarrow, hidden, reportScroll, setPinned, reset],
+    () => ({ hidden, immersive: isNarrow && immersive, reportScroll, setPinned, setImmersive, reset }),
+    [hidden, isNarrow, immersive, reportScroll, setPinned, setImmersive, reset],
   );
 
   return (
     <MobileChromeContext.Provider value={value}>
       <div
-        ref={contentRef}
-        className="app-content flex min-h-0 min-w-0 flex-1 flex-col"
-        data-chrome-hidden={isNarrow && hidden ? "true" : undefined}
+        ref={shellRef}
+        className="app-shell flex h-dvh overflow-hidden"
+        data-chrome-hidden={hidden ? "true" : undefined}
+        data-immersive={isNarrow && immersive ? "true" : undefined}
       >
         {children}
       </div>

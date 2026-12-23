@@ -206,17 +206,32 @@ it.each(["ids", "search"] as const)("shifts fixed-height thumbnails and restores
   } finally { state.extraFiles = false; }
 });
 
-it("renders embedded tile tags without enabling per-tile tags.forFiles queries", () => {
+it("renders embedded tile tags without enabling per-tile tags.forFiles queries and uses leaf-only tags on narrow viewports", () => {
   state.tagQueryEnabled.length = 0;
-  const html = renderToStaticMarkup(createElement(MediaGrid, {
-    source: { kind: "ids", ids: ["ui1"] },
-    tagBadges: {},
-    selection: new Set<string>(),
-    onSelectionChange: vi.fn(),
-  }));
-  expect(html).toContain('class="tile-tag"');
-  expect(html).toContain("reference/pose");
-  expect(state.tagQueryEnabled).toEqual([false]);
+  try {
+    state.narrow = false;
+    const html = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1"] },
+      tagBadges: {},
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(html).toContain('class="tile-tag"');
+    expect(html).toContain("reference/pose");
+    expect(state.tagQueryEnabled).toEqual([false]);
+
+    state.narrow = true;
+    const mobileHtml = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1"] },
+      tagBadges: {},
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(mobileHtml).toContain('title="reference/pose">pose<');
+    expect(mobileHtml).not.toContain(">reference/pose<");
+  } finally {
+    state.narrow = false;
+  }
 });
 
 it("renders cropped square thumbnails when selected and transitions automatically on narrow viewports", () => {
@@ -239,14 +254,14 @@ it("renders cropped square thumbnails when selected and transitions automaticall
     expect(new Set(wideSquare.map(([w, h]) => `${w}x${h}`)).size).toBe(1);
     expect(wideSquare[0]![0]).toBe(wideSquare[0]![1] + 6);
 
-    // Narrow viewport with full horizontal or vertical preference: transitions automatically to square grid without persisting
+    // Narrow viewport with full horizontal or vertical preference: transitions automatically to square grid with tight zero-pad tiles without persisting
     for (const saved of ["horizontal", "vertical"] as const) {
       state.defaultLayout = saved;
       state.narrow = true;
       const narrowSquare = sizes(renderToStaticMarkup(createElement(MediaGrid, props)));
       expect(narrowSquare).toHaveLength(3);
       expect(new Set(narrowSquare.map(([w, h]) => `${w}x${h}`)).size).toBe(1);
-      expect(narrowSquare[0]![0]).toBe(narrowSquare[0]![1] + 6);
+      expect(narrowSquare[0]![0]).toBe(narrowSquare[0]![1]);
     }
     expect(state.patchSettings).not.toHaveBeenCalled();
   } finally {

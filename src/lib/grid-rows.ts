@@ -13,17 +13,27 @@ const NARROW_SQUARE_SCALE_MAX = 0.62;
 
 /** Gap between groups packed onto one row (bigger than the tile gap, for visibility). */
 export const PACK_GAP = 16;
-/** Padding around every thumb (per side). Tiles are laid out footprint = h*aspect + 2*PAD. */
+/** Padding around every thumb on desktop (per side). Tiles are laid out footprint = h*aspect + 2*PAD. */
 export const PAD = 3;
+
+/** Per-side tile padding: 0 on narrow mobile grids for tight spacing, PAD on desktop. */
+export function tilePad(narrow = false): number {
+  return narrow ? 0 : PAD;
+}
+
+/** Tighter inter-thumbnail gap in mobile mode. */
+export function effectiveTileGap(gap: number, narrow = false): number {
+  return narrow ? Math.min(gap, 2) : gap;
+}
 
 /** Total horizontal padding (left + right) inside the scroll container in square mode. */
 export function squareEdgePad(narrow = false): number {
-  return narrow ? 8 : 32;
+  return narrow ? 4 : 32;
 }
 
 /**
  * Column count and uniform square tile geometry for `width`.
- * `slotWidth` is the tile footprint (inner square `side` + `2 * PAD`), quantized
+ * `slotWidth` is the tile footprint (inner square `side` + `2 * pad`), quantized
  * to 0.25 px (exact in binary float) so `cols` tiles + `(cols - 1)` gaps fill
  * the full available width cleanly without horizontal overflow.
  */
@@ -33,24 +43,26 @@ export function squareMetrics(
   gap: number,
   narrow = false,
 ): { cols: number; side: number; slotWidth: number } {
-  const avail = Math.max(2 * PAD + 1, width - squareEdgePad(narrow));
+  const pad = tilePad(narrow);
+  const avail = Math.max(2 * pad + 1, width - squareEdgePad(narrow));
   const narrowScale = Math.min(
     NARROW_SQUARE_SCALE_MAX,
     Math.max(NARROW_SQUARE_SCALE_MIN, NARROW_SQUARE_SCALE_MIN + ((avail - 360) / 540) * (NARROW_SQUARE_SCALE_MAX - NARROW_SQUARE_SCALE_MIN)),
   );
   const target = narrow ? rowH * narrowScale : rowH;
   const minCols = narrow && avail >= 160 ? 2 : 1;
-  const cols = Math.max(minCols, Math.round((avail + gap) / (target + 2 * PAD + gap)));
-  const rawSide = (avail - gap * (cols - 1)) / cols - 2 * PAD;
+  const cols = Math.max(minCols, Math.round((avail + gap) / (target + 2 * pad + gap)));
+  const rawSide = (avail - gap * (cols - 1)) / cols - 2 * pad;
   const side = Math.max(1, Math.floor(rawSide * 4) / 4);
-  const slotWidth = side + 2 * PAD;
+  const slotWidth = side + 2 * pad;
   return { cols, side, slotWidth };
 }
 
 /** Fixed-height footprint; crop panoramas only when a single tile cannot fit (or force 1:1 when `square`). */
-export function tileWidth(file: FileSummary, height: number, available: number, square = false): number {
+export function tileWidth(file: FileSummary, height: number, available: number, square = false, narrow = false): number {
+  const pad = tilePad(narrow);
   const aspect = square ? 1 : file.width && file.height ? file.width / file.height : 1;
-  return Math.min(height * aspect + 2 * PAD, Math.max(2 * PAD + 1, available));
+  return Math.min(height * aspect + 2 * pad, Math.max(2 * pad + 1, available));
 }
 
 export function groupLabel(mtime: number, grouping: "day" | "month" | "year"): string {
@@ -98,14 +110,15 @@ export function buildRows({
   square?: boolean;
   narrow?: boolean;
 }): GridRow[] {
-  const avail = square ? Math.max(2 * PAD + 1, width - squareEdgePad(narrow)) : width - 36; // page padding
+  const pad = tilePad(narrow);
+  const avail = square ? Math.max(2 * pad + 1, width - squareEdgePad(narrow)) : width - 36; // page padding
   const sq = square ? squareMetrics(width, rowH, gap, narrow) : null;
   const tileH = sq ? sq.side : rowH;
   const out: GridRow[] = [];
   const natWidth = (files: FileSummary[], h: number) =>
     sq
       ? files.length * sq.slotWidth + gap * (files.length - 1)
-      : files.reduce((s, f) => s + tileWidth(f, h, avail), 0) + gap * (files.length - 1);
+      : files.reduce((s, f) => s + tileWidth(f, h, avail, false, narrow), 0) + gap * (files.length - 1);
 
   // split into consecutive groups (single unlabeled group when not grouping)
   const groups: { label: string | null; files: FileSummary[] }[] = [];
@@ -138,7 +151,7 @@ export function buildRows({
       sum = 0;
     };
     for (const f of files) {
-      const w = tileWidth(f, tileH, avail);
+      const w = tileWidth(f, tileH, avail, false, narrow);
       if (cur.length && sum + gap + w > avail) flush();
       sum += (cur.length ? gap : 0) + w;
       cur.push(f);

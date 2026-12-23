@@ -119,12 +119,13 @@ export function TimelineScrubber({
     if (e.pointerType === "touch") {
       lastTouch.current = performance.now();
       setHovering(false);
+      setHoverIdx(null);
     }
     if (!e.isPrimary || e.button !== 0) return;
     const hit = segIdxAt(e.clientY);
     if (!hit) return;
     e.preventDefault();
-    e.currentTarget.focus({ preventScroll: true });
+    if (e.pointerType !== "touch") e.currentTarget.focus({ preventScroll: true });
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     setDragIdx(hit.idx);
@@ -146,12 +147,17 @@ export function TimelineScrubber({
     }
   };
   const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") lastTouch.current = performance.now();
     if (e.type === "pointerup" && e.currentTarget.hasPointerCapture(e.pointerId)) {
       const hit = segIdxAt(e.clientY);
       if (hit) onSeek(buckets[hit.idx]!, hit.frac);
     }
     setDragging(false);
     setDragIdx(null);
+    if (e.pointerType === "touch") {
+      setHovering(false);
+      setHoverIdx(null);
+    }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -183,6 +189,7 @@ export function TimelineScrubber({
     <div
       ref={outerRef}
       className="tl-scrub"
+      data-dragging={dragging ? "true" : undefined}
       style={{ paddingTop: PAD_TOP, paddingBottom: PAD_BOTTOM }}
       role="scrollbar"
       tabIndex={0}
@@ -208,6 +215,8 @@ export function TimelineScrubber({
       onLostPointerCapture={() => {
         setDragging(false);
         setDragIdx(null);
+        setHovering(false);
+        setHoverIdx(null);
       }}
       onKeyDown={onKeyDown}
     >

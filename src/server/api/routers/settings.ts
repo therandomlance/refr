@@ -2,6 +2,7 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import * as config from "refr/server/services/config";
+import { NAV_PAGE_IDS } from "refr/lib/nav";
 import * as auth from "refr/server/services/auth";
 import { scanNow, scanStatus } from "refr/server/services/scanner";
 import { thumbStatus } from "refr/server/services/thumbs";
@@ -35,6 +36,12 @@ export const settingsRouter = createTRPCRouter({
           theme: z.enum(config.THEMES),
           accent: z.enum(config.ACCENTS),
           density: z.enum(config.DENSITIES),
+          nav: z
+            .object({
+              order: z.array(z.enum(NAV_PAGE_IDS)),
+              hidden: z.array(z.enum(NAV_PAGE_IDS)),
+            })
+            .partial(),
           backup: z.object({ enabled: z.boolean(), keep: z.number().int().min(1).max(100) }).partial(),
           ml: z
             .object({

@@ -51,47 +51,63 @@ export function Viewer({
   const [rightOpen, setRightOpen] = usePersistentBoolean("refr:viewer-right", () =>
     typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
   );
-  const [carouselOpen, setCarouselOpen] = usePersistentBoolean("refr:viewer-carousel", () => true);
+  const [carouselOpen, setCarouselOpen] = usePersistentBoolean("refr:viewer-carousel", () =>
+    typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
+  );
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [studyMenuOpen, setStudyMenuOpen] = useState(false);
+  const [uiHidden, setUiHidden] = useState(false);
 
-  // phone layout: the thumbnail strip lives in a bottom-sheet popup instead of over the image
   const isPhone = useMediaQuery(NARROW_MEDIA_QUERY);
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
-  const [sheetOpen, setSheetOpen] = useState(false);
-  useEffect(() => { if (!isPhone) setSheetOpen(false); }, [isPhone]);
+  useEffect(() => {
+    if (!isPhone) {
+      setStudyMenuOpen(false);
+      setUiHidden(false);
+    }
+  }, [isPhone]);
   // Prevent both 82vw overlay panels from stacking on top of each other on mobile
   useEffect(() => {
     if (isPhone && leftOpen && rightOpen) setLeftOpen(false);
   }, [isPhone, leftOpen, rightOpen, setLeftOpen]);
   const toggleLeft = () => {
+    setUiHidden(false);
     setLeftOpen((prev) => {
       const next = !prev;
-      if (next && isPhone) setRightOpen(false);
+      if (next && isPhone) {
+        setRightOpen(false);
+        setStudyMenuOpen(false);
+      }
       return next;
     });
   };
   const toggleRight = () => {
+    setUiHidden(false);
     setRightOpen((prev) => {
       const next = !prev;
-      if (next && isPhone) setLeftOpen(false);
+      if (next && isPhone) {
+        setLeftOpen(false);
+        setStudyMenuOpen(false);
+      }
       return next;
     });
   };
-  const sheetRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (sheetOpen) sheetRef.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({ block: "center" });
-  }, [sheetOpen]);
 
-  // Swipe track: prev / current / next panes slide with the finger. Transforms are
-  // written straight to the DOM during a drag so moves don't re-render React.
+  // Swipe track: prev / current / next panes slide horizontally; vertical swipe closes.
+  // Transforms are written straight to the DOM during a drag so moves don't re-render React.
+  const viewerRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const swipeHooksRef = useRef<{
     hasNeighbor: (dir: SwipeDir) => boolean;
     onCommit: (dir: SwipeDir) => boolean;
+    canDismiss: () => boolean;
+    onDismiss: () => void;
     reduceMotion: () => boolean;
   }>({
     hasNeighbor: () => false,
     onCommit: () => false,
+    canDismiss: () => true,
+    onDismiss: () => undefined,
     reduceMotion: () => false,
   });
   const swipeRef = useRef<SwipeController | null>(null);
@@ -101,10 +117,30 @@ export function Viewer({
       if (!el) return;
       el.style.transition = ms ? `transform ${ms}ms cubic-bezier(.2,.75,.3,1)` : "none";
       el.style.transform = px ? `translate3d(${px}px,0,0)` : "";
+      const v = viewerRef.current;
+      if (v?.style.opacity) {
+        v.style.transition = "";
+        v.style.opacity = "";
+      }
+    },
+    setVertical: (py, ms = 0) => {
+      const el = trackRef.current;
+      if (!el) return;
+      el.style.transition = ms ? `transform ${ms}ms cubic-bezier(.2,.75,.3,1)` : "none";
+      el.style.transform = py ? `translate3d(0,${py}px,0)` : "";
+      const v = viewerRef.current;
+      if (v) {
+        const ratio = Math.min(1, Math.abs(py) / Math.max(240, window.innerHeight * 0.5));
+        v.style.transition = ms ? `opacity ${ms}ms ease-out` : "none";
+        v.style.opacity = py ? String(Math.max(0.2, 1 - ratio * 0.75)) : "";
+      }
     },
     getWidth: () => trackRef.current?.clientWidth ?? window.innerWidth,
+    getHeight: () => trackRef.current?.clientHeight ?? window.innerHeight,
     hasNeighbor: (dir) => swipeHooksRef.current.hasNeighbor(dir),
     onCommit: (dir) => swipeHooksRef.current.onCommit(dir),
+    canDismiss: () => swipeHooksRef.current.canDismiss(),
+    onDismiss: () => swipeHooksRef.current.onDismiss(),
     reduceMotion: () => swipeHooksRef.current.reduceMotion(),
   });
   useEffect(() => () => swipeRef.current?.destroy(), []);
@@ -210,10 +246,6 @@ export function Viewer({
   keyHandler.current = (e: KeyboardEvent) => {
     if (isTypingTarget(e.target)) return;
     const action = matchViewerShortcut(e);
-    if (sheetOpen) {
-      if (action === "close") setSheetOpen(false);
-      return;
-    }
     // grid tile actions keep their keys in the viewer (FILE_SHORTCUTS precedence)
     if (FILE_SHORTCUTS.favorite.match(e)) {
       toggleFavorite();
@@ -223,7 +255,9 @@ export function Viewer({
       case "prev": nav(-1); break;
       case "next": nav(1); break;
       case "close":
-        if (isPhone && (leftOpen || rightOpen)) {
+        if (isPhone && studyMenuOpen) {
+          setStudyMenuOpen(false);
+        } else if (isPhone && (leftOpen || rightOpen)) {
           setLeftOpen(false);
           setRightOpen(false);
         } else {
@@ -269,6 +303,8 @@ export function Viewer({
   swipeHooksRef.current = {
     hasNeighbor: (dir) => Boolean(dir > 0 ? nextItem : prevItem),
     onCommit: (dir) => nav(dir),
+    canDismiss: () => !leftOpen && !rightOpen,
+    onDismiss: () => onClose(),
     reduceMotion: () => reduceMotion,
   };
 
@@ -278,29 +314,62 @@ export function Viewer({
     swipeRef.current?.onNavigated();
   }, [currentId, controlledIndex]);
 
+  // Single touch tap toggles all viewer UI (top bar, bottom carousel/dock, study menu, overlays).
+  const tapRef = useRef<{ x: number; y: number; t: number; moved: boolean; multi: boolean } | null>(null);
+  const lastTouchTapAt = useRef(0);
+
   const onTouchStart = (e: React.TouchEvent) => {
     const t = e.target as HTMLElement;
-    if (
-      e.touches.length > 1 || zoomed ||
-      (window.visualViewport?.scale ?? 1) > 1.01 || // pinch-zoomed: let the browser pan
-      t.closest("button, input, a, .carousel")
-    ) {
+    if (e.touches.length > 1) {
+      if (tapRef.current) tapRef.current.multi = true;
+      swipeRef.current?.cancel();
+      return;
+    }
+    if (t.closest("button, input, textarea, select, a, video, .carousel, .vbottom-dock, .vstudybar, .vside, .session-hud-mobile")) {
+      tapRef.current = null;
       swipeRef.current?.cancel();
       return;
     }
     const p = e.touches[0]!;
+    tapRef.current = { x: p.clientX, y: p.clientY, t: e.timeStamp, moved: false, multi: false };
+    if (zoomed || (window.visualViewport?.scale ?? 1) > 1.01) {
+      swipeRef.current?.cancel();
+      return;
+    }
     swipeRef.current?.start(p.clientX, p.clientY, e.timeStamp);
   };
   const onTouchMove = (e: React.TouchEvent) => {
     if (e.touches.length > 1) {
+      if (tapRef.current) tapRef.current.multi = true;
       swipeRef.current?.cancel();
       return;
     }
     const p = e.touches[0]!;
+    if (tapRef.current && !tapRef.current.moved) {
+      if (Math.hypot(p.clientX - tapRef.current.x, p.clientY - tapRef.current.y) > 10) {
+        tapRef.current.moved = true;
+      }
+    }
     swipeRef.current?.move(p.clientX, p.clientY, e.timeStamp);
   };
   const onTouchEnd = (e: React.TouchEvent) => {
     swipeRef.current?.end(e.timeStamp);
+    if (e.touches.length === 0 && tapRef.current) {
+      const tap = tapRef.current;
+      tapRef.current = null;
+      if (!tap.moved && !tap.multi && e.timeStamp - tap.t < 350) {
+        lastTouchTapAt.current = performance.now();
+        setUiHidden((v) => {
+          const next = !v;
+          if (next) {
+            setStudyMenuOpen(false);
+            setLeftOpen(false);
+            setRightOpen(false);
+          }
+          return next;
+        });
+      }
+    }
   };
 
   const removeTag = (tag: string) => {
@@ -311,18 +380,44 @@ export function Viewer({
     }
   };
 
+  const carouselStart = Math.max(0, baseIndex - 20);
   const carouselItems = items.slice(
-    Math.max(0, listIndex - 10),
-    Math.min(items.length, listIndex + 11),
+    carouselStart,
+    Math.min(items.length, baseIndex + 21),
   );
-  // ponytail: the phone sheet shows a wider window around the current item, not the whole list
-  const sheetStart = Math.max(0, baseIndex - 60);
-  const sheetItems = sheetOpen ? items.slice(sheetStart, Math.min(items.length, baseIndex + 61)) : [];
   const jumpTo = (id: string, index = items.findIndex((x) => x.id === id)) =>
     onNavigate ? onNavigate(index) : setId(id);
 
+  // Keep the active thumbnail centered in the carousel strip on open and navigation.
+  const carouselRef = useRef<HTMLDivElement>(null);
+  const carouselWasOpen = useRef(false);
+  useLayoutEffect(() => {
+    const el = carouselRef.current;
+    if (!carouselOpen || !el) {
+      carouselWasOpen.current = false;
+      return;
+    }
+    const cur = el.querySelector<HTMLElement>('[aria-current="true"]');
+    if (cur) {
+      const target = cur.offsetLeft - el.clientWidth / 2 + cur.clientWidth / 2;
+      el.scrollTo({
+        left: Math.max(0, target),
+        behavior: carouselWasOpen.current && !reduceMotion ? "smooth" : "instant",
+      });
+    }
+    carouselWasOpen.current = true;
+  }, [carouselOpen, baseIndex, reduceMotion]);
+
+  const anyStudyActive =
+    study.tools.flip ||
+    study.tools.gray ||
+    study.tools.blur ||
+    study.tools.value > 0 ||
+    (!isVideo && study.tools.grid !== "off") ||
+    (!isVideo && zoom.zoom > 1);
+
   return (
-    <div className="viewer">
+    <div ref={viewerRef} className="viewer" data-ui-hidden={uiHidden ? "true" : undefined}>
       <StudyFilterDefs />
       {isPhone && (leftOpen || rightOpen) && (
         <div
@@ -400,11 +495,17 @@ export function Viewer({
       <div
         className="stage"
         data-backdrop=""
-        onClick={(e) => !onNavigate && (e.target as HTMLElement).dataset.backdrop !== undefined && onClose()}
+        onClick={(e) => {
+          if (performance.now() - lastTouchTapAt.current < 500) return;
+          if (!onNavigate && (e.target as HTMLElement).dataset.backdrop !== undefined) onClose();
+        }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
-        onTouchCancel={() => swipeRef.current?.cancel()}
+        onTouchCancel={() => {
+          tapRef.current = null;
+          swipeRef.current?.cancel();
+        }}
       >
         <div
           className="vtrack"
@@ -470,13 +571,15 @@ export function Viewer({
             </div>
           )}
         </div>
-        {overlayTop}
-        <StudyBar
-          study={study}
-          isVideo={isVideo}
-          zoom={zoom.zoom}
-          onResetZoom={() => setZoom(ZOOM_RESET)}
-        />
+        {overlayTop && <div className="vui-overlay">{overlayTop}</div>}
+        {!isPhone && (
+          <StudyBar
+            study={study}
+            isVideo={isVideo}
+            zoom={zoom.zoom}
+            onResetZoom={() => setZoom(ZOOM_RESET)}
+          />
+        )}
         {!onNavigate && listIndex >= 0 && items.length > 1 && (
           <div className="vpos" aria-live="polite">{listIndex + 1} / {items.length}{hasMore ? "+" : ""}</div>
         )}
@@ -494,81 +597,102 @@ export function Viewer({
         </button>
         <button className="nav prev" aria-label="Previous image" style={{ left: 18 }} onClick={() => nav(-1)}><Icon name="left" /></button>
         <button className="nav next" aria-label="Next image" style={{ right: 18 }} onClick={() => nav(1)}><Icon name="right" /></button>
-        {!isPhone && carouselOpen && items.length > 1 && (
-          <div className="carousel" onClick={(e) => e.stopPropagation()}>
-            {carouselItems.map((it) => (
-              <button type="button"
-                key={it.id}
-                aria-label={`Open image ${items.indexOf(it) + 1}`}
-                aria-current={it.id === currentId ? "true" : undefined}
-                onClick={() => jumpTo(it.id)}
-              >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={thumbUrl(it.id)}
-                className={it.id === currentId ? "cur" : ""}
-                alt=""
-              />
-              </button>
-            ))}
-          </div>
-        )}
-        {isPhone ? (
-          items.length > 1 && (
-            <button
-              className={`vbtn vsheet-toggle${isVideo || overlayTop ? " vsheet-corner" : ""}`}
-              onClick={() => setSheetOpen(true)}
-              aria-label="Show all images"
-              aria-haspopup="dialog"
-              aria-expanded={sheetOpen}
-            >
-              <Icon name="grid" />
-            </button>
-          )
-        ) : (
-          <button
-            className="vbtn"
-            style={{ bottom: carouselOpen ? 100 : 14, left: "50%", transform: "translateX(-50%)", width: 30, height: 20, borderRadius: 4, fontSize: 11 }}
-            onClick={() => setCarouselOpen(!carouselOpen)}
-            aria-label="Toggle image strip"
-            aria-expanded={carouselOpen}
+        {carouselOpen && items.length > 1 && (
+          <div
+            ref={carouselRef}
+            className={`carousel${isPhone ? " carousel-mobile" : ""}${isPhone && overlayTop ? " carousel-above-hud" : ""}`}
+            onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
           >
-            <Icon name={carouselOpen ? "down" : "up"} />
-          </button>
-        )}
-      </div>
-
-      {sheetOpen && (
-        <div className="vsheet-bg" onClick={() => setSheetOpen(false)}>
-          <div className="vsheet" role="dialog" aria-modal="true" aria-label="Images" onClick={(e) => e.stopPropagation()}>
-            <div className="vsheet-head">
-              <span>{baseIndex + 1} / {items.length}{hasMore ? "+" : ""}</span>
-              <button className="vbtn" aria-label="Close image list" onClick={() => setSheetOpen(false)}><Icon name="close" /></button>
-            </div>
-            <div className="vsheet-grid" ref={sheetRef}>
-              {sheetItems.map((it, j) => {
-                const i = sheetStart + j;
-                const cur = i === baseIndex;
+            <div className="carousel-track">
+              {carouselItems.map((it, j) => {
+                const idx = carouselStart + j;
+                const cur = idx === baseIndex;
                 return (
-                  <button type="button"
-                    key={`${i}`}
-                    aria-label={`Open image ${i + 1}`}
+                  <button
+                    type="button"
+                    key={`${idx}:${it.id}`}
+                    aria-label={`Open image ${idx + 1}`}
                     aria-current={cur ? "true" : undefined}
-                    className={cur ? "cur" : ""}
-                    onClick={() => { jumpTo(it.id, i); setSheetOpen(false); }}
+                    onClick={() => jumpTo(it.id, idx)}
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={thumbUrl(it.id)} alt="" loading="lazy" />
+                    <img
+                      src={thumbUrl(it.id)}
+                      className={cur ? "cur" : ""}
+                      alt=""
+                      loading="lazy"
+                    />
                   </button>
                 );
               })}
+              {hasMore && loadMore && carouselStart + carouselItems.length >= items.length && (
+                <button
+                  type="button"
+                  className="carousel-more"
+                  aria-label="Load more images"
+                  onClick={() => loadMore()}
+                >
+                  <Icon name="plus" size={18} />
+                </button>
+              )}
             </div>
-            {hasMore && loadMore && (
-              <button className="btn mt-3 w-full" onClick={() => loadMore()}>Load more</button>
-            )}
           </div>
-        </div>
-      )}
+        )}
+        {isPhone ? (
+          <div
+            className={`vbottom-dock${carouselOpen && items.length > 1 ? " with-carousel" : ""}${isVideo || overlayTop ? " above-controls" : ""}`}
+            onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+          >
+            {studyMenuOpen && (
+              <StudyBar
+                study={study}
+                isVideo={isVideo}
+                zoom={zoom.zoom}
+                onResetZoom={() => setZoom(ZOOM_RESET)}
+                className="vstudy-drawer"
+              />
+            )}
+            <div className="vbottom-dock-bar">
+              {items.length > 1 && (
+                <button
+                  type="button"
+                  className={`vdock-btn${carouselOpen ? " on" : ""}`}
+                  onClick={() => setCarouselOpen(!carouselOpen)}
+                  aria-label="Toggle image strip"
+                  aria-expanded={carouselOpen}
+                >
+                  <Icon name={carouselOpen ? "down" : "grid"} size={18} />
+                </button>
+              )}
+              <button
+                type="button"
+                className={`vdock-btn${studyMenuOpen || anyStudyActive ? " on" : ""}`}
+                onClick={() => setStudyMenuOpen((v) => !v)}
+                aria-label="Study tools"
+                aria-expanded={studyMenuOpen}
+                aria-haspopup="true"
+              >
+                <Icon name="sliders" size={18} />
+                {anyStudyActive && <span className="vdock-dot" aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+        ) : (
+          items.length > 1 && (
+            <button
+              className="vbtn"
+              style={{ bottom: carouselOpen ? 100 : 14, left: "50%", transform: "translateX(-50%)", width: 30, height: 20, borderRadius: 4, fontSize: 11 }}
+              onClick={() => setCarouselOpen(!carouselOpen)}
+              aria-label="Toggle image strip"
+              aria-expanded={carouselOpen}
+            >
+              <Icon name={carouselOpen ? "down" : "up"} />
+            </button>
+          )
+        )}
+      </div>
 
       {rightOpen && (
         <div className="vside" onClick={(e) => e.stopPropagation()}>
@@ -680,11 +804,13 @@ function StudyBar({
   isVideo,
   zoom,
   onResetZoom,
+  className = "vstudybar",
 }: {
   study: ReturnType<typeof useStudyTools>;
   isVideo: boolean;
   zoom: number;
   onResetZoom: () => void;
+  className?: string;
 }) {
   const t = study.tools;
   const btn = (label: string, key: keyof typeof VIEWER_SHORTCUTS, on: boolean, onClick: () => void, content: React.ReactNode) => (
@@ -700,7 +826,7 @@ function StudyBar({
     </button>
   );
   return (
-    <div className="vstudybar" role="toolbar" aria-label="Study tools" onClick={(e) => e.stopPropagation()}>
+    <div className={className} role="toolbar" aria-label="Study tools" onClick={(e) => e.stopPropagation()}>
       {btn("Flip horizontally", "flip", t.flip, study.toggleFlip, <Icon name="flip" />)}
       {btn("Grayscale", "gray", t.gray, study.toggleGray, <Icon name="contrast" />)}
       {btn("Squint blur", "blur", t.blur, study.toggleBlur, <Icon name="blur" />)}

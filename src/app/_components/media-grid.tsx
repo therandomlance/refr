@@ -8,7 +8,7 @@ import type { FileSummary, Sort, Token } from "refr/server/services/search";
 import { isPositiveColorToken, isVectorToken } from "refr/server/services/search";
 import type { TimelineBucket } from "refr/lib/timeline";
 import { buildTimelineLayout, timelineOffset, timelinePosition, timelineRowHeight, type TimelineLayout, type TimelineRow } from "refr/lib/timeline-layout";
-import { buildRows, squareEdgePad, squareMetrics, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
+import { buildRows, effectiveTileGap, squareEdgePad, squareMetrics, tilePad, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { useMobileChrome } from "./mobile-chrome";
 import { publishViewerList } from "./viewer-store";
@@ -115,11 +115,35 @@ export function MediaGrid({
   const setIncludeKids = onRecursiveChange ?? setInternalIncludeKids;
   const utils = api.useUtils();
   const notify = useActionFeedback();
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const viewMenuRef = useRef<HTMLDivElement>(null);
   const mobileChrome = useMobileChrome();
   useEffect(() => {
     mobileChrome.setPinned("grid-selection", selection.size > 0);
     return () => mobileChrome.setPinned("grid-selection", false);
   }, [mobileChrome, selection.size]);
+  useEffect(() => {
+    mobileChrome.setPinned("grid-view-menu", viewMenuOpen);
+    return () => mobileChrome.setPinned("grid-view-menu", false);
+  }, [mobileChrome, viewMenuOpen]);
+  useEffect(() => {
+    if (!viewMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (!viewMenuRef.current?.contains(e.target as Node)) setViewMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setViewMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [viewMenuOpen]);
   const patchSettings = api.settings.patch.useMutation({
     onSuccess: () => void utils.settings.get.invalidate(),
   });
@@ -185,6 +209,8 @@ export function MediaGrid({
     return () => mo.disconnect();
   }, []);
   const rowH = baseRowH * SIZE_SCALE[size];
+  const tileGap = effectiveTileGap(gap, isNarrow);
+  const pad = tilePad(isNarrow);
 
   // ---------------- data
   const sourceIds = source.kind === "ids" ? source.ids : null;
@@ -449,13 +475,13 @@ export function MediaGrid({
     buckets: timelineMode ? buckets ?? [] : [],
     months: monthQueries.map((q) => hiddenIds?.size ? q.items?.filter((f) => !hiddenIds.has(f.id)) : q.items),
     partialMonths: monthQueries.map((q) => q.partial),
-    width, rowH, gap, grouping, square: isSquare, narrow: isNarrow,
-  }), [timelineMode, buckets, monthQueries, hiddenIds, width, rowH, gap, grouping, isSquare, isNarrow]);
+    width, rowH, gap: tileGap, grouping, square: isSquare, narrow: isNarrow,
+  }), [timelineMode, buckets, monthQueries, hiddenIds, width, rowH, tileGap, grouping, isSquare, isNarrow]);
   // Keep the track fixed while months load, as Immich does. Actual canvas
   // geometry changes underneath it, but a pointer coordinate keeps its date.
   const scrubberHeights = useMemo(() => buildTimelineLayout({
-    buckets: buckets ?? [], months: [], width, rowH, gap, grouping, square: isSquare, narrow: isNarrow,
-  }).positions.map((p) => p.height), [buckets, width, rowH, gap, grouping, isSquare, isNarrow]);
+    buckets: buckets ?? [], months: [], width, rowH, gap: tileGap, grouping, square: isSquare, narrow: isNarrow,
+  }).positions.map((p) => p.height), [buckets, width, rowH, tileGap, grouping, isSquare, isNarrow]);
   const rows: (GridRow | TimelineRow)[] = useMemo(() => {
     if (effectiveLayout === "vertical") return [];
     if (timelineMode) return timelineLayout.rows;
@@ -463,17 +489,17 @@ export function MediaGrid({
       items: visibleItems,
       width,
       rowH,
-      gap,
+      gap: tileGap,
       grouping,
       doGrouping: sort === "date" && source.kind !== "ids",
       square: isSquare,
       narrow: isNarrow,
     });
-  }, [visibleItems, effectiveLayout, isSquare, isNarrow, timelineMode, timelineLayout, width, rowH, gap, sort, grouping, source.kind]);
+  }, [visibleItems, effectiveLayout, isSquare, isNarrow, timelineMode, timelineLayout, width, rowH, tileGap, sort, grouping, source.kind]);
 
   // vertical: assign each item to the shortest column
   const colWidth = Math.round(rowH * 1.3);
-  const colCount = Math.max(1, Math.floor((width - 36) / (colWidth + gap)));
+  const colCount = Math.max(1, Math.floor((width - 36) / (colWidth + tileGap)));
   const columns = useMemo(() => {
     if (effectiveLayout !== "vertical") return [];
     const heights = new Array<number>(colCount).fill(0);
@@ -482,10 +508,10 @@ export function MediaGrid({
       const c = heights.indexOf(Math.min(...heights));
       const h = colWidth / aspectOf(f);
       cols[c]!.push({ file: f, top: heights[c]!, height: h });
-      heights[c]! += h + gap;
+      heights[c]! += h + tileGap;
     }
     return cols;
-  }, [visibleItems, effectiveLayout, colCount, colWidth, gap]);
+  }, [visibleItems, effectiveLayout, colCount, colWidth, tileGap]);
 
   // ---------------- virtualization
   // Stable per-content keys so prepended rows keep their measured sizes instead
@@ -505,14 +531,14 @@ export function MediaGrid({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     getItemKey: rowKey,
-    estimateSize: (i) => timelineMode ? timelineRowHeight(rows[i]!, gap) : (rows[i]!.type === "header" ? 46 : (rows[i] as { height: number }).height + 2 * PAD + gap),
+    estimateSize: (i) => timelineMode ? timelineRowHeight(rows[i]!, tileGap, isNarrow) : (rows[i]!.type === "header" ? 46 : (rows[i] as { height: number }).height + 2 * pad + tileGap),
     scrollMargin: headerHeight,
     overscan: 4,
   });
-  const squareSide = isSquare ? squareMetrics(width, rowH, gap, isNarrow).side : 0;
+  const squareSide = isSquare ? squareMetrics(width, rowH, tileGap, isNarrow).side : 0;
   useLayoutEffect(() => {
     rowVirtualizer.measure();
-  }, [timelineMode, rowH, gap, isSquare, squareSide, rowVirtualizer]);
+  }, [timelineMode, rowH, tileGap, pad, isSquare, squareSide, rowVirtualizer]);
 
   const indexOf = useMemo(() => new Map(items.map((f, i) => [f.id, i])), [items]);
 
@@ -684,9 +710,10 @@ export function MediaGrid({
   // long-press for touch: start a timer on pointerdown, cancel on move (>10px) or up.
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressStart = useRef({ x: 0, y: 0 });
-  // tracks the pointer type of the in-progress gesture so onClick (a MouseEvent) knows
-  // whether it came from a touch tap; touch taps always open the viewer, long-press selects.
+  // tracks the pointer type & timestamp of the in-progress touch gesture so we can
+  // suppress browser-synthesized long-press contextmenu events on touch devices.
   const lastPointerType = useRef("mouse");
+  const lastTouchAt = useRef(0);
   // when true, the touch is in drag-select mode (long-press already fired) — pointermove
   // extends the selection to whatever tile is under the finger via elementFromPoint.
   const touchSelecting = useRef(false);
@@ -868,17 +895,10 @@ export function MediaGrid({
       suppressClick.current = false;
       return;
     }
-    // touch: tap always opens the viewer — selection is via long-press, not tap.
-    // (a long-press sets suppressClick, so we never reach here after one.)
-    if (e.detail !== 0 && lastPointerType.current === "touch") {
-      anchor.current = index;
-      openViewer(f.id);
-      return;
-    }
     if (e.shiftKey && anchor.current >= 0) {
       selectRange(anchor.current, index, true);
     } else if (e.ctrlKey || e.metaKey || selection.size > 0) {
-      // any plain click toggles while a selection exists — viewer opens only
+      // any plain click or tap toggles while a selection exists — viewer opens only
       // when nothing is selected
       anchor.current = index;
       toggle(f.id);
@@ -946,7 +966,20 @@ export function MediaGrid({
         }}
         onDrop={(e) => drop(e, f.id)}
         onDragEnd={endDrag}
-        onContextMenu={(e) => onContextMenu && (e.preventDefault(), onContextMenu(e, f.id, gridActions))}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (!onContextMenu) return;
+          // Long-press on touch selects the tile instead of opening a context menu.
+          const pt = (e.nativeEvent as PointerEvent).pointerType;
+          if (pt === "touch" || lastPointerType.current === "touch" || touchSelecting.current || performance.now() - lastTouchAt.current < 1500) {
+            return;
+          }
+          onContextMenu(e, f.id, gridActions);
+        }}
+        onTouchStart={() => {
+          lastTouchAt.current = performance.now();
+          lastPointerType.current = "touch";
+        }}
         onFocus={() => {
           const now = performance.now();
           // ponytail: "arrived via Tab" = a Tab keydown just before this focus event
@@ -957,6 +990,7 @@ export function MediaGrid({
           if (!(e.target as HTMLElement).closest(".tile-open")) return;
           suppressClick.current = false;
           lastPointerType.current = e.pointerType;
+          if (e.pointerType === "touch") lastTouchAt.current = performance.now();
           if (e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
             if (e.pointerType === "touch") {
               // long-press → toggle into selection, then enter drag-select mode so the
@@ -1064,7 +1098,7 @@ export function MediaGrid({
             }}
           ><Icon name="more" /></button>
         )}
-        {tagBadges && <TileTags id={f.id} tags={f.tags} context={tagBadges.context} />}
+        {tagBadges && <TileTags id={f.id} tags={f.tags} context={tagBadges.context} leafOnly={isNarrow} />}
         {f.mediaType === "video" && (
           <div className="badge">{formatDuration(f.duration)}</div>
         )}
@@ -1073,43 +1107,17 @@ export function MediaGrid({
     );
   };
 
-  const viewControls = (
-    <div className="gallery-view-controls">
-      {suggestionMode && <button className="btn" disabled={searchQ.isFetching} onClick={() => void searchQ.refetch()}>Refresh suggestions</button>}
-      <div className="seg gallery-layout-control">
-        {(["horizontal", "vertical", "square"] as const).map((l) => (
-          <button
-            key={l}
-            className={layout === l ? "on" : ""}
-            aria-pressed={layout === l}
-            title={l === "horizontal" ? "Full thumbnails in rows" : l === "vertical" ? "Full thumbnails in columns" : "Cropped square thumbnails"}
-            onClick={() => changeLayout(l)}
-          >
-            {l === "horizontal" ? "Rows" : l === "vertical" ? "Columns" : "Square"}
-          </button>
-        ))}
-      </div>
-      {source.kind !== "ids" && (
-        <>
-          <select aria-label="Sort images" title={vectorMode ? "Semantic searches are ranked by similarity" : undefined} disabled={vectorMode} className="input" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-            <option value="date">Date</option>
-            {supportsSimilarity && (
-              <option value="similarity">
-                {clusterSimilarityMode ? "Most typical" : colorSimilarityMode ? "Color match" : "Similarity"}
-              </option>
-            )}
-            <option value="name">Name</option>
-            <option value="size">Size</option>
-            <option value="random">Random</option>
-          </select>
-          {sort === "date" && (
-            <select aria-label="Group images" className="input" value={grouping} onChange={(e) => setGrouping(e.target.value as Grouping)}>
-              <option value="day">Day</option>
-              <option value="month">Month</option>
-              <option value="year">Year</option>
-            </select>
-          )}
-        </>
+  const hasExtraControls = Boolean(
+    suggestionMode ||
+    Boolean(toolbarActions) ||
+    (source.kind === "files" && (source.pathPrefix ?? source.tag)),
+  );
+  const extraControls = hasExtraControls ? (
+    <div className="gallery-extra-controls">
+      {suggestionMode && (
+        <button type="button" className="btn" disabled={searchQ.isFetching} onClick={() => void searchQ.refetch()}>
+          Refresh suggestions
+        </button>
       )}
       {toolbarActions}
       {source.kind === "files" && (source.pathPrefix ?? source.tag) && (
@@ -1119,57 +1127,155 @@ export function MediaGrid({
         </label>
       )}
     </div>
-  );
-  const selectionControls = (
-    <div className="gallery-toolbar-end">
-      {selection.size > 0 && (
-        <>
-          <span className="text-xs text-fg-subtle">{selection.size} selected</span>
-          <button className="btn" disabled={selectingAll} aria-busy={selectingAll} onClick={selectAll}>{selectingAll ? "Selecting…" : "Select all"}</button>
-          <button className="btn" title="Clear selection" aria-label="Clear selection" onClick={() => onSelectionChange(new Set())}>
-            <Icon name="close" />
-          </button>
-          <button className="btn" disabled={selectingAll} title="Selection actions" aria-label="Selection actions" onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const first = selection.values().next().value;
-            // the page's file menu acts on the whole selection when given a selected
-            // id, so this gets queue/send-to/palette/similar too, not just tagging
-            if (onContextMenu && first) onContextMenu({ ...e, clientX: rect.left, clientY: rect.bottom + 8 }, first, gridActions);
-            else setSelMenu({ x: rect.left, y: rect.bottom + 8 });
-          }}>
-            <Icon name="more" />
-          </button>
-          <button
-            className={`btn ${allSelectedFav ? "fav-on text-accent" : ""}`}
-            disabled={selectingAll || favorite.isPending}
-            title={allSelectedFav ? `Remove from favorites (${FILE_SHORTCUTS.favorite.hint()})` : `Add to favorites (${FILE_SHORTCUTS.favorite.hint()})`}
-            aria-label={allSelectedFav ? "Remove selection from favorites" : "Add selection to favorites"}
-            aria-pressed={allSelectedFav}
-            onClick={() => favorite.mutate({ fileIds: [...selection] })}
-          >
-            <Icon name="heart" />
-          </button>
-        </>
+  ) : null;
+
+  const viewMenuControl = (
+    <div className="gallery-view-menu-wrap" ref={viewMenuRef}>
+      <button
+        type="button"
+        className={`btn gallery-view-btn ${viewMenuOpen ? "on" : ""}`}
+        aria-label="View options"
+        aria-expanded={viewMenuOpen}
+        aria-haspopup="dialog"
+        title="View options (size, layout, sort, grouping)"
+        onClick={() => setViewMenuOpen((v) => !v)}
+      >
+        <Icon name="sliders" size={16} />
+      </button>
+      {viewMenuOpen && (
+        <div className="gallery-view-popover" role="dialog" aria-label="View options">
+          <div className="gallery-view-section">
+            <span className="gallery-view-label">Thumbnail size</span>
+            <div className="seg seg-fill" role="group" aria-label="Thumbnail size">
+              {(["small", "medium", "large"] as const).map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={size === s ? "on" : ""}
+                  aria-label={`${s} thumbnails`}
+                  aria-pressed={size === s}
+                  onClick={() => changeSize(s)}
+                >
+                  {s === "small" ? "Small" : s === "medium" ? "Medium" : "Large"}
+                </button>
+              ))}
+            </div>
+          </div>
+          {!isNarrow && (
+            <div className="gallery-view-section">
+              <span className="gallery-view-label">Layout</span>
+              <div className="seg seg-fill" role="group" aria-label="Thumbnail layout">
+                {(["horizontal", "vertical", "square"] as const).map((l) => (
+                  <button
+                    key={l}
+                    type="button"
+                    className={layout === l ? "on" : ""}
+                    aria-pressed={layout === l}
+                    title={l === "horizontal" ? "Full thumbnails in rows" : l === "vertical" ? "Full thumbnails in columns" : "Cropped square thumbnails"}
+                    onClick={() => changeLayout(l)}
+                  >
+                    {l === "horizontal" ? "Rows" : l === "vertical" ? "Columns" : "Square"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {source.kind !== "ids" && (
+            <div className="gallery-view-section">
+              <label className="gallery-view-label" htmlFor={`${scrollId}-sort`}>Sort</label>
+              <select
+                id={`${scrollId}-sort`}
+                aria-label="Sort images"
+                title={vectorMode ? "Semantic searches are ranked by similarity" : undefined}
+                disabled={vectorMode}
+                className="input w-full"
+                value={sort}
+                onChange={(e) => setSort(e.target.value as Sort)}
+              >
+                <option value="date">Date</option>
+                {supportsSimilarity && (
+                  <option value="similarity">
+                    {clusterSimilarityMode ? "Most typical" : colorSimilarityMode ? "Color match" : "Similarity"}
+                  </option>
+                )}
+                <option value="name">Name</option>
+                <option value="size">Size</option>
+                <option value="random">Random</option>
+              </select>
+            </div>
+          )}
+          {source.kind !== "ids" && sort === "date" && (
+            <div className="gallery-view-section">
+              <span className="gallery-view-label">Group by</span>
+              <div className="seg seg-fill" role="group" aria-label="Group images">
+                {(["day", "month", "year"] as const).map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    className={grouping === g ? "on" : ""}
+                    aria-pressed={grouping === g}
+                    onClick={() => setGrouping(g)}
+                  >
+                    {g === "day" ? "Day" : g === "month" ? "Month" : "Year"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       )}
-      <div className="seg">
-        {(["small", "medium", "large"] as const).map((s) => (
-          <button key={s} className={size === s ? "on" : ""} aria-label={`${s} thumbnails`} aria-pressed={size === s} onClick={() => changeSize(s)}>
-            {s[0]!.toUpperCase()}
-          </button>
-        ))}
-      </div>
     </div>
   );
+
+  const selectionControls = selection.size > 0 ? (
+    <div className="gallery-toolbar-end">
+      <span className="text-xs text-fg-subtle">{selection.size} selected</span>
+      <button type="button" className="btn" disabled={selectingAll} aria-busy={selectingAll} onClick={selectAll}>{selectingAll ? "Selecting…" : "Select all"}</button>
+      <button type="button" className="btn" title="Clear selection" aria-label="Clear selection" onClick={() => onSelectionChange(new Set())}>
+        <Icon name="close" />
+      </button>
+      <button type="button" className="btn" disabled={selectingAll} title="Selection actions" aria-label="Selection actions" onClick={(e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const first = selection.values().next().value;
+        // the page's file menu acts on the whole selection when given a selected
+        // id, so this gets queue/send-to/palette/similar too, not just tagging
+        if (onContextMenu && first) onContextMenu({ ...e, clientX: rect.left, clientY: rect.bottom + 8 }, first, gridActions);
+        else setSelMenu({ x: rect.left, y: rect.bottom + 8 });
+      }}>
+        <Icon name="more" />
+      </button>
+      <button
+        type="button"
+        className={`btn ${allSelectedFav ? "fav-on text-accent" : ""}`}
+        disabled={selectingAll || favorite.isPending}
+        title={allSelectedFav ? `Remove from favorites (${FILE_SHORTCUTS.favorite.hint()})` : `Add to favorites (${FILE_SHORTCUTS.favorite.hint()})`}
+        aria-label={allSelectedFav ? "Remove selection from favorites" : "Add selection to favorites"}
+        aria-pressed={allSelectedFav}
+        onClick={() => favorite.mutate({ fileIds: [...selection] })}
+      >
+        <Icon name="heart" />
+      </button>
+    </div>
+  ) : null;
+
+  const showMobileSecondary = isNarrow && (selection.size > 0 || (Boolean(toolbarSearch) && hasExtraControls));
 
   return (
     <div className="media-grid-root flex min-h-0 flex-1 flex-col" data-has-selection={selection.size > 0 ? "true" : undefined}>
       {toolbar && (
         <div className="gallery-toolbar" data-has-selection={selection.size > 0 ? "true" : undefined}>
-          {toolbarSearch && <div className="gallery-search">{toolbarSearch}</div>}
-          {/* ponytail: display:contents on desktop; one horizontally scrolling row on phones */}
-          <div className="gallery-controls">
-            {toolbarSearch ? <>{selectionControls}{viewControls}</> : <>{viewControls}{selectionControls}</>}
+          <div className="gallery-toolbar-primary">
+            {toolbarSearch && <div className="gallery-search">{toolbarSearch}</div>}
+            {viewMenuControl}
+            {(!isNarrow || !toolbarSearch) && extraControls}
+            {!isNarrow && selectionControls}
           </div>
+          {showMobileSecondary && (
+            <div className="gallery-toolbar-secondary">
+              {selectionControls}
+              {toolbarSearch && extraControls}
+            </div>
+          )}
         </div>
       )}
       <div className="relative flex min-h-0 flex-1">
@@ -1216,7 +1322,7 @@ export function MediaGrid({
                     width: "100%",
                     transform: `translateY(${vr.start - headerHeight}px)`,
                     height: timelineMode ? vr.size : undefined,
-                    padding: row.type === "tiles" ? `${PAD}px 0 ${PAD + gap}px` : undefined,
+                    padding: row.type === "tiles" ? `${pad}px 0 ${pad + tileGap}px` : undefined,
                   }}
                 >
                   {row.type === "placeholder" ? (
@@ -1247,11 +1353,11 @@ export function MediaGrid({
                       ))}
                     </div>
                   ) : (
-                    <div className="flex" style={{ gap: row.groupSizes ? PACK_GAP : gap, height: row.height }}>
+                    <div className="flex" style={{ gap: row.groupSizes ? PACK_GAP : tileGap, height: row.height }}>
                       {chunkGroups(row.files, row.groupSizes).map((gf, gi) => (
-                        <div key={gi} className="flex" style={{ gap }}>
+                        <div key={gi} className="flex" style={{ gap: tileGap }}>
                           {gf.map((f) => (
-                            <div key={f.id} style={{ width: tileWidth(f, row.height, isSquare ? width - squareEdgePad(isNarrow) : width - 36, isSquare), height: row.height, padding: `0 ${PAD}px`, flex: "none" }}>
+                            <div key={f.id} style={{ width: tileWidth(f, row.height, isSquare ? width - squareEdgePad(isNarrow) : width - 36, isSquare, isNarrow), height: row.height, padding: `0 ${pad}px`, flex: "none" }}>
                               {renderTileSized(f)}
                             </div>
                           ))}
@@ -1265,9 +1371,9 @@ export function MediaGrid({
           </div>
         )}
         {effectiveLayout === "vertical" && (
-          <div className="flex" style={{ gap }}>
+          <div className="flex" style={{ gap: tileGap }}>
             {columns.map((col, ci) => (
-              <ColumnView key={ci} col={col} width={colWidth} gap={gap} scrollRef={scrollRef} renderTileSized={renderTileSized} />
+              <ColumnView key={ci} col={col} width={colWidth} gap={tileGap} scrollRef={scrollRef} renderTileSized={renderTileSized} />
             ))}
           </div>
         )}
@@ -1324,10 +1430,10 @@ export function MediaGrid({
 /** A thumbnail's tags as badges along its bottom edge. Uses tags embedded in
  *  `FileSummary` (fetched in one batched query per grid page); falls back to
  *  `tags.forFiles` only when a caller omits them. */
-function TileTags({ id, tags, context }: { id: string; tags?: string[]; context?: string | null }) {
+function TileTags({ id, tags, context, leafOnly }: { id: string; tags?: string[]; context?: string | null; leafOnly?: boolean }) {
   const q = api.tags.forFiles.useQuery({ fileIds: [id] }, { enabled: tags === undefined, staleTime: 60_000 });
   const raw = tags ?? q.data;
-  const badges = useMemo(() => tileTagBadges(raw ?? [], context), [raw, context]);
+  const badges = useMemo(() => tileTagBadges(raw ?? [], context, { leafOnly }), [raw, context, leafOnly]);
   if (!badges.length) return null;
   return (
     <div className="tile-tags">

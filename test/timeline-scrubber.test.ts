@@ -97,3 +97,35 @@ it("uses grid heights instead of file counts for pointer and thumb positions", (
   } as unknown as React.PointerEvent<HTMLDivElement>);
   expect(onSeek).toHaveBeenCalledWith(buckets[0], 125 / 150);
 });
+
+it("does not leave focus or dragging state active after a touch drag", () => {
+  hooks.values = [undefined, undefined, 242];
+  const buckets = [2025, 2024].map((year) => ({ year, month: 1, count: 10, minMtime: 0, maxMtime: 100 }));
+  const onSeek = vi.fn();
+  type Node = ReactElement<Record<string, unknown>>;
+  const render = () => {
+    hooks.index = 0;
+    const node = TimelineScrubber({ buckets, active: null, onSeek, controls: "grid" });
+    const track = node.props.children.at(-1) as Node;
+    (track.props.ref as { current: unknown }).current = { getBoundingClientRect: () => ({ top: 32 }) };
+    return node;
+  };
+  let captured = false;
+  const focus = vi.fn();
+  const currentTarget = {
+    focus,
+    setPointerCapture: () => { captured = true; },
+    hasPointerCapture: () => captured,
+    releasePointerCapture: () => { captured = false; },
+  };
+  const touchEvent = (clientY: number, type: string) => ({
+    clientY, type, button: 0, isPrimary: true, pointerId: 1, pointerType: "touch", currentTarget, preventDefault: vi.fn(),
+  }) as unknown as React.PointerEvent<HTMLDivElement>;
+
+  expect(render().props["data-dragging"]).toBeUndefined();
+  render().props.onPointerDown(touchEvent(57, "pointerdown"));
+  expect(focus).not.toHaveBeenCalled();
+  expect(render().props["data-dragging"]).toBe("true");
+  render().props.onPointerUp(touchEvent(182, "pointerup"));
+  expect(render().props["data-dragging"]).toBeUndefined();
+});

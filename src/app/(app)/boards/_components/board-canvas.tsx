@@ -18,6 +18,7 @@ import { copyText } from "refr/lib/clipboard";
 import { contrast } from "refr/lib/palette-colors";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
+import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
 import { useTagEdit } from "refr/app/_components/tag-actions";
 import { SessionRunner } from "refr/app/_components/session-runner";
@@ -69,7 +70,16 @@ import { exportBoardPng } from "./board-export";
 type Tool = "select" | "text" | "arrow";
 
 type Gesture =
-  | { kind: "pan"; sx: number; sy: number; view: ZoomState }
+  | {
+      kind: "pan";
+      sx: number;
+      sy: number;
+      view: ZoomState;
+      moved: boolean;
+      tapItemId?: string;
+      tapEmpty?: boolean;
+      tapReveal?: boolean;
+    }
   | { kind: "pinch"; dist: number; mid: Pt; view: ZoomState }
   | {
       kind: "move";
@@ -84,6 +94,8 @@ type Gesture =
       copyHex?: string;
       /** clicked (not dragged) one member of a multi-selection: narrow to it on release */
       collapseTo?: string;
+      /** tapped an already-selected item in touch multi-select mode: deselect on release if not dragged */
+      deselectOnTap?: string;
     }
   /** `inEdit`: resizing the text box being edited — part of the edit's undo step */
   | { kind: "resize"; id: string; corner: Corner; box: Box; aspect?: number; inEdit?: boolean }
@@ -119,6 +131,7 @@ function shuffleIds(ids: string[]): string[] {
 export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHiddenSignal: number }) {
   const reference = useReferenceWindow();
   const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
+  const mobileChrome = useMobileChrome();
   const notify = useActionFeedback();
   const utils = api.useUtils();
   const doc = useBoardDoc(name);
@@ -126,7 +139,17 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [multiSelect, setMultiSelect] = useState(false);
+  const [uiHidden, setUiHidden] = useState(false);
   const [tool, setTool] = useState<Tool>("select");
+
+  useEffect(() => {
+    if (!isNarrow) setUiHidden(false);
+  }, [isNarrow]);
+
+  useEffect(() => {
+    mobileChrome.setImmersive(uiHidden);
+    return () => mobileChrome.setImmersive(false);
+  }, [mobileChrome, uiHidden]);
   const [snapOn, setSnapOn] = usePersistentBoolean("refr:board-snap", () => true);
   const [guides, setGuides] = useState<SnapGuide[]>([]);
   const [croppingId, setCroppingId] = useState<string | null>(null);
@@ -698,7 +721,13 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       }
     }
     if (spaceDown || e.button === 1) {
-      gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current };
+      gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current, moved: true };
+      return;
+    }
+
+    // While mobile UI is hidden, single touch drags pan and single touch taps reveal the UI.
+    if (e.pointerType === "touch" && uiHidden) {
+      gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current, moved: false, tapReveal: true };
       return;
     }
 
@@ -749,8 +778,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     pressedItem.current = itemEl?.dataset.item ?? null;
     if (!id) {
       if (e.pointerType === "touch") {
-        if (!e.shiftKey && !multiSelect) setSelected(new Set());
-        gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current };
+        gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current, moved: false, tapEmpty: true };
         return;
       }
       const base = e.shiftKey ? new Set(selected) : new Set<string>();
@@ -775,11 +803,21 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       gesture.current = { kind: "resize", id, corner: handle as Corner, box, aspect: lockedAspect, inEdit };
       return;
     }
+    // Touch: an unselected item must be tapped to select first; dragging starts a canvas pan.
+    if (e.pointerType === "touch" && !selected.has(id)) {
+      gesture.current = { kind: "pan", sx: e.clientX, sy: e.clientY, view: viewRef.current, moved: false, tapItemId: id };
+      return;
+    }
     const additive = e.shiftKey || (e.pointerType === "touch" && multiSelect);
     let next = selected;
+    let deselectOnTap: string | undefined;
     if (additive) {
-      next = new Set(selected);
-      if (next.has(id)) next.delete(id); else next.add(id);
+      if (e.pointerType === "touch" && selected.has(id)) {
+        deselectOnTap = id;
+      } else {
+        next = new Set(selected);
+        if (next.has(id)) next.delete(id); else next.add(id);
+      }
     } else if (!selected.has(id)) {
       next = new Set([id]);
     }
@@ -793,6 +831,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       link: target.closest("a")?.getAttribute("href") ?? undefined,
       copyHex: target.closest<HTMLElement>("[data-swatch]")?.dataset.swatch,
       collapseTo: !additive && next.size > 1 ? id : undefined,
+      deselectOnTap,
       items: new Map(board.items.filter((i) => next.has(i.id)).map((i) => [i.id, { x: i.x, y: i.y }])),
       arrows: new Map(board.arrows.filter((a) => next.has(a.id)).map((a) => [a.id, { from: a.from, to: a.to }])),
     };
@@ -828,6 +867,8 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
         break;
       }
       case "pan":
+        if (!g.moved && Math.hypot(e.clientX - g.sx, e.clientY - g.sy) < 6) break;
+        g.moved = true;
         setView({ ...g.view, x: g.view.x + e.clientX - g.sx, y: g.view.y + e.clientY - g.sy });
         break;
       case "pinch": {
@@ -922,7 +963,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       if (pointers.current.size === 1 && viewRef.current) {
         // lifting one finger of a pinch continues as a pan from the remaining one
         const [p] = [...pointers.current.values()] as [Pt];
-        gesture.current = { kind: "pan", sx: p.x, sy: p.y, view: viewRef.current };
+        gesture.current = { kind: "pan", sx: p.x, sy: p.y, view: viewRef.current, moved: true };
       } else if (pointers.current.size === 0) gesture.current = null;
       return;
     }
@@ -930,6 +971,32 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
     gesture.current = null;
     setGuides([]);
     if (!g) return;
+    if (g.kind === "pan") {
+      if (!g.moved && e.type === "pointerup") {
+        if (g.tapReveal) {
+          setUiHidden(false);
+        } else if (g.tapItemId) {
+          const tid = g.tapItemId;
+          setSelected((cur) => {
+            if (multiSelect) {
+              const next = new Set(cur);
+              next.add(tid);
+              return next;
+            }
+            return new Set([tid]);
+          });
+        } else if (g.tapEmpty) {
+          if (selected.size > 0) {
+            setSelected(new Set());
+          } else {
+            setMenu(null);
+            setActionsMenu(null);
+            setUiHidden(true);
+          }
+        }
+      }
+      return;
+    }
     if (g.kind === "arrow-end") {
       const b = doc.current.current!;
       const a = b.arrows.find((x) => x.id === g.id);
@@ -953,10 +1020,19 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
         notify(ok ? { message: `Copied ${hex.toUpperCase()}` } : { message: "Could not copy hex.", error: true }),
       );
     }
-    if (g.kind === "move" && !g.moved && g.collapseTo) setSelected(new Set([g.collapseTo]));
+    if (g.kind === "move" && !g.moved && g.deselectOnTap) {
+      const drop = g.deselectOnTap;
+      setSelected((cur) => {
+        const next = new Set(cur);
+        next.delete(drop);
+        return next;
+      });
+    } else if (g.kind === "move" && !g.moved && g.collapseTo) {
+      setSelected(new Set([g.collapseTo]));
+    }
     if (g.kind === "marquee") { setMarquee(null); return; }
     if (g.kind === "resize" && g.inEdit) return; // the edit's own undo step covers it
-    if (g.kind !== "pan") end();
+    end();
   };
 
   // ---- render
@@ -1018,6 +1094,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   const targetFiles = targetImageFileIds(board);
   const scopeLabel = targetFiles.fromSel ? `${targetFiles.ids.length} selected` : `all ${targetFiles.ids.length}`;
   const headerActions: MenuItem[] = [
+    { label: "Pop out", onClick: () => reference.openBoard(name) },
     ...(board.items.length >= 2 ? [{ label: itemsSel.length >= 2 ? "Auto-pack selection" : "Auto-pack board", onClick: () => runPack() }] : []),
     { label: "Pin palette…", onClick: () => setPaletteDialog(true) },
     ...(board.items.length > 0 ? ["sep" as const] : []),
@@ -1040,33 +1117,26 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   };
 
   return (
-    <>
-      <header className="page-header">
-        <div>
-          <h1>{name}</h1>
+    <div className="board-shell flex min-h-0 flex-1 flex-col" data-board-ui-hidden={uiHidden ? "true" : undefined}>
+      <header className="page-header board-page-header">
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate">{name}</h1>
           <p>{imageCount} image{imageCount === 1 ? "" : "s"} · {doc.saving ? "Saving…" : "Saved"}</p>
         </div>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          {uniqueImageIds.length > 0 && (
-            <button className="btn" title="Start a timed drawing session from this board's images" onClick={() => setSessionDialog(true)}>
-              <Icon name="play" size={15} /> Study
-            </button>
-          )}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
           <button
-            className="btn"
-            title="Board actions: export PNG, queue, bulk tag, auto-pack, palettes"
+            type="button"
+            className="btn board-actions-btn"
+            aria-label="Board actions"
+            title="Board actions: pop out, export PNG, session, queue, bulk tag, auto-pack, palettes"
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
               setActionsMenu({ x: r.left, y: r.bottom + 6 });
             }}
           >
-            <Icon name="more" size={16} /> Actions
+            <Icon name="more" size={16} />
+            {!isNarrow && <span>Actions</span>}
           </button>
-          {!isNarrow && (
-            <button className="btn" title="Show this board in a separate reference window" onClick={() => reference.openBoard(name)}>
-              <Icon name="popout" size={16} /> Pop out
-            </button>
-          )}
         </div>
       </header>
       <div className="flex min-h-0 flex-1">
@@ -1332,7 +1402,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
           onClose={() => setActiveSession(null)}
         />
       )}
-    </>
+    </div>
   );
 }
 

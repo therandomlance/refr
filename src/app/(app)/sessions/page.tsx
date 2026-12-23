@@ -7,10 +7,12 @@ import { api } from "refr/trpc/react";
 import { SessionRunner } from "refr/app/_components/session-runner";
 import { ConfirmDialog, PromptDialog } from "refr/app/_components/dialog";
 import { ContextMenu } from "refr/app/_components/context-menu";
+import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import type { HistoryEntry, SessionTemplate } from "refr/server/services/sessions";
 import { PracticeStats } from "./_components/practice-stats";
 
 export default function SessionsPage() {
+  const mobileChrome = useMobileChrome();
   const [newPrompt, setNewPrompt] = useState(false);
   const [menu, setMenu] = useState<{ name: string; x: number; y: number } | null>(null);
   const [renameOf, setRenameOf] = useState<string | null>(null);
@@ -42,7 +44,13 @@ export default function SessionsPage() {
   };
 
   return (
-    <div className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6">
+    <div
+      className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6"
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+      }}
+    >
       <header className="page-header page-header-inset">
         <div><h1>Sessions</h1></div>
         <button className="btn primary" onClick={() => setNewPrompt(true)}>New session</button>

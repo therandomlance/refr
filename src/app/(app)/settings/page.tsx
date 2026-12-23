@@ -5,6 +5,8 @@ import { api } from "refr/trpc/react";
 import { ConfirmDialog } from "refr/app/_components/dialog";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
 import { THEMES, ACCENTS, DENSITIES, type Theme, type Accent, type Density } from "refr/lib/themes";
+import { DEFAULT_NAV_CONFIG, normalizeNavConfig, reorderNavPage, resolveAllNavPages, type NavConfig, type NavPageId } from "refr/lib/nav";
+import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { formatRelativeAge, type ClusterStrictness } from "refr/lib/clusters";
 import { Icon } from "refr/app/_components/icon";
 import { Hint } from "refr/app/_components/hint";
@@ -33,6 +35,7 @@ function jumpTo(id: string, behavior: ScrollBehavior) {
 
 export default function SettingsPage() {
   const settings = api.settings.get.useQuery();
+  const mobileChrome = useMobileChrome();
   const utils = api.useUtils();
   const patch = api.settings.patch.useMutation({
     onSuccess: (_data, input) => {
@@ -58,7 +61,14 @@ export default function SettingsPage() {
   const save = (p: Parameters<typeof patch.mutate>[0]) => patch.mutate(p);
 
   return (
-    <div data-settings-scroller className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6">
+    <div
+      data-settings-scroller
+      className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6"
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+      }}
+    >
       <header className="page-header page-header-inset"><div><h1>Settings</h1></div></header>
       <div className="settings-layout">
       <nav className="settings-nav" aria-label="Settings sections">
@@ -138,6 +148,10 @@ export default function SettingsPage() {
             />
             Skip confirmation when removing tags
           </label>
+        </Section>
+
+        <Section title="Navigation" hint="Reorder pages in the sidebar and mobile bar, or hide pages you don’t use. On mobile, the first four visible pages appear in the bottom bar.">
+          <NavigationControls value={s.nav} onChange={(nav) => save({ nav })} />
         </Section>
 
         <Section title="Send-to destinations" hint="Existing filenames are skipped, never overwritten or renamed.">
@@ -273,6 +287,114 @@ function AppearanceControls({ theme, accent, density }: { theme: Theme; accent: 
           ))}
         </div>
       </fieldset>
+    </div>
+  );
+}
+
+function NavigationControls({ value, onChange }: { value: NavConfig; onChange: (v: NavConfig) => void }) {
+  const normalized = normalizeNavConfig(value);
+  const pages = resolveAllNavPages(normalized);
+  const dragIdx = useRef<number | null>(null);
+  const [dragging, setDragging] = useState<number | null>(null);
+
+  const move = (from: number, to: number) => {
+    const nextOrder = reorderNavPage(normalized.order, from, to);
+    if (nextOrder.join() !== normalized.order.join()) {
+      onChange({ order: nextOrder, hidden: normalized.hidden });
+    }
+  };
+
+  const toggleHidden = (id: NavPageId, currentlyHidden: boolean) => {
+    const nextHidden = currentlyHidden
+      ? normalized.hidden.filter((x) => x !== id)
+      : [...normalized.hidden, id];
+    onChange(normalizeNavConfig({ order: normalized.order, hidden: nextHidden }));
+  };
+
+  const isDefault =
+    normalized.hidden.length === 0 &&
+    normalized.order.every((id, i) => id === DEFAULT_NAV_CONFIG.order[i]);
+
+  return (
+    <div className="flex max-w-md flex-col gap-1.5">
+      {pages.map((p, i) => (
+        <div
+          key={p.id}
+          className={`flex items-center gap-2 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 text-sm transition ${dragging === i ? "opacity-45" : ""}`}
+          draggable
+          onDragStart={(e) => {
+            dragIdx.current = i;
+            setDragging(i);
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", p.id);
+          }}
+          onDragOver={(e) => {
+            if (dragIdx.current === null) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            if (dragIdx.current !== null) move(dragIdx.current, i);
+            dragIdx.current = null;
+            setDragging(null);
+          }}
+          onDragEnd={() => {
+            dragIdx.current = null;
+            setDragging(null);
+          }}
+        >
+          <span className="cursor-grab text-fg-subtle" title="Drag to reorder" aria-hidden="true">
+            <Icon name="more" size={14} />
+          </span>
+          <span className={p.hidden ? "text-fg-subtle opacity-50" : "text-fg-muted"}>
+            <Icon name={p.icon} size={17} />
+          </span>
+          <span className={`min-w-0 flex-1 truncate font-medium ${p.hidden ? "text-fg-subtle line-through" : ""}`}>
+            {p.label}
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              className="btn ghost sm px-1.5"
+              aria-label={`Move ${p.label} up`}
+              title="Move up"
+              disabled={i === 0}
+              onClick={() => move(i, i - 1)}
+            >
+              <Icon name="up" size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn ghost sm px-1.5"
+              aria-label={`Move ${p.label} down`}
+              title="Move down"
+              disabled={i === pages.length - 1}
+              onClick={() => move(i, i + 1)}
+            >
+              <Icon name="down" size={14} />
+            </button>
+            <button
+              type="button"
+              className={`btn sm ${p.hidden ? "" : "ghost"}`}
+              aria-label={p.alwaysVisible ? `${p.label} is always visible` : p.hidden ? `Show ${p.label}` : `Hide ${p.label}`}
+              aria-pressed={!p.hidden}
+              disabled={p.alwaysVisible}
+              title={p.alwaysVisible ? "Settings stays visible so you can restore hidden pages" : p.hidden ? "Show page" : "Hide page"}
+              onClick={() => toggleHidden(p.id, p.hidden)}
+            >
+              <Icon name={p.hidden ? "eye-off" : "eye"} size={15} />
+            </button>
+          </div>
+        </div>
+      ))}
+      {!isDefault && (
+        <div className="mt-1">
+          <button type="button" className="btn sm" onClick={() => onChange(DEFAULT_NAV_CONFIG)}>
+            Reset to default
+          </button>
+        </div>
+      )}
     </div>
   );
 }
