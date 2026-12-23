@@ -1272,8 +1272,8 @@ export function MediaGrid({
           </div>
           {showMobileSecondary && (
             <div className="gallery-toolbar-secondary">
-              {selectionControls}
               {toolbarSearch && extraControls}
+              {selectionControls}
             </div>
           )}
         </div>

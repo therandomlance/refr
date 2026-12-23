@@ -18,6 +18,12 @@ export function ActionFeedback({ children }: { children: React.ReactNode }) {
   // meta.silent: background writes (board autosave) never show "Working…"
   const pending = useIsMutating({ predicate: (m) => !m.options.meta?.silent }) > 0 || undoing;
 
+  useEffect(() => {
+    if (!notice || pending) return;
+    const t = setTimeout(() => setNotice(null), 5000);
+    return () => clearTimeout(t);
+  }, [notice, pending]);
+
   useEffect(() => client.getMutationCache().subscribe((event) => {
     if (event.type !== "updated") return;
     if (event.action.type === "error") {

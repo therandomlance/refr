@@ -521,7 +521,7 @@ function PaletteEditor({
 
   return (
     <>
-    <Dialog title="Palette" onClose={requestClose} wide={1620}>
+    <Dialog title="Palette" onClose={requestClose} wide={1620} autoFocus={false}>
       <fieldset disabled={saving} inert={saving} className="contents">
       <div className="mb-3 flex flex-wrap gap-2">
         <input className="input min-w-0 flex-1 basis-40" aria-label="Palette name" value={e.name} onChange={(ev) => setE({ ...e, name: ev.target.value })} />

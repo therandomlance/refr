@@ -10,12 +10,15 @@ export function Dialog({
   onClose,
   wide = false,
   dismissOnBackdrop = true,
+  autoFocus = true,
 }: {
   title: string;
   children: React.ReactNode;
   onClose: () => void;
   wide?: boolean | number;
   dismissOnBackdrop?: boolean;
+  /** Focus the first interactive control on open (disable for dialogs like PaletteEditor where focusing a text input pops up the mobile keyboard). */
+  autoFocus?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -24,9 +27,13 @@ export function Dialog({
   const pressedBg = useRef(false);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    ref.current?.querySelector<HTMLElement>("input, button, [tabindex='0']")?.focus();
+    if (autoFocus) {
+      ref.current?.querySelector<HTMLElement>("input, button, [tabindex='0']")?.focus();
+    } else {
+      ref.current?.focus({ preventScroll: true });
+    }
     return () => { if (previous?.isConnected) previous.focus(); };
-  }, []);
+  }, [autoFocus]);
   return (
     <div
       className="dialog-bg"
@@ -36,7 +43,7 @@ export function Dialog({
         pressedBg.current = false;
       }}
     >
-      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} className="dialog" style={wide ? { maxWidth: typeof wide === "number" ? wide : 1080, width: "calc(100vw - 32px)", maxHeight: "calc(100dvh - 32px)", overflowY: "auto" } : undefined} onClick={(e) => e.stopPropagation()}
+      <div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} className="dialog" style={wide ? { maxWidth: typeof wide === "number" ? wide : 1080, width: "calc(100vw - 32px)", maxHeight: "calc(100dvh - 32px)", overflowY: "auto" } : undefined} onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key === "Escape") { e.stopPropagation(); onClose(); }
           if (e.key !== "Tab") return;
