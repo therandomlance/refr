@@ -7,7 +7,18 @@ import { api } from "refr/trpc/react";
 import type { FileSummary, Sort, Token } from "refr/server/services/search";
 import { isPositiveColorToken, isVectorToken } from "refr/server/services/search";
 import type { TimelineBucket } from "refr/lib/timeline";
-import { buildTimelineLayout, timelineOffset, timelinePosition, timelineRowHeight, type TimelineLayout, type TimelineRow } from "refr/lib/timeline-layout";
+import {
+  buildTimelineLayout,
+  restoreTimelineScrollTop,
+  scrollTopToTimelineOffset,
+  timelineOffset,
+  timelineOffsetToScrollTop,
+  timelinePosition,
+  timelineRowHeight,
+  timelineScrollScale,
+  type TimelineLayout,
+  type TimelineRow,
+} from "refr/lib/timeline-layout";
 import { buildRows, effectiveTileGap, squareEdgePad, squareMetrics, tilePad, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { useMobileChrome } from "./mobile-chrome";
@@ -542,16 +553,24 @@ export function MediaGrid({
 
   const indexOf = useMemo(() => new Map(items.map((f, i) => [f.id, i])), [items]);
 
-  // Like Immich, map the full timeline onto the *scrollable* range. This makes
-  // the last month reachable even when it is shorter than the viewport.
-  const scrollScale = timelineLayout.height > 0
-    ? Math.max(0, timelineLayout.height + headerHeight + 40 - viewportHeight) / timelineLayout.height
-    : 0;
+  // Like Immich, map the full timeline onto the *scrollable* range below the header.
+  // Keeping the header outside this mapping ensures scrubber seeks land inside the
+  // target month and interacting with header controls (e.g. image suggestions) never
+  // triggers timeline scroll jumps when recent rows change underneath.
+  const scrollScale = timelineScrollScale(timelineLayout.height, viewportHeight);
   const activeMonth = timelineMode
-    ? timelinePosition(timelineLayout, scrollScale > 0 ? scrollTop / scrollScale : 0)
+    ? timelinePosition(timelineLayout, scrollTopToTimelineOffset(scrollTop, headerHeight, scrollScale))
     : null;
   const seekToBucket = (bucket: TimelineBucket, fraction: number) => {
-    scrollRef.current?.scrollTo({ top: timelineOffset(timelineLayout, { ...bucket, fraction }) * scrollScale, behavior: "instant" });
+    const offset = timelineOffset(timelineLayout, { ...bucket, fraction });
+    const top = timelineOffsetToScrollTop({
+      offset,
+      headerHeight,
+      scrollScale,
+      timelineHeight: timelineLayout.height,
+      viewportHeight,
+    });
+    scrollRef.current?.scrollTo({ top, behavior: "instant" });
     updateScrollTop(scrollRef.current?.scrollTop ?? 0);
   };
 
@@ -568,7 +587,7 @@ export function MediaGrid({
   }, [filterKey, timelineMode, updateScrollTop]);
 
   // Loading/resize changes geometry, not the month/fraction the user chose.
-  const previousTimeline = useRef<{ key: string; layout: TimelineLayout; scale: number } | null>(null);
+  const previousTimeline = useRef<{ key: string; layout: TimelineLayout; scale: number; headerHeight: number } | null>(null);
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const previous = previousTimeline.current;
@@ -576,13 +595,23 @@ export function MediaGrid({
       previousTimeline.current = null;
       return;
     }
-    const position = previous?.key === filterKey
-      ? timelinePosition(previous.layout, previous.scale > 0 ? latestScrollTop.current / previous.scale : 0)
-      : null;
-    el.scrollTop = position ? timelineOffset(timelineLayout, position) * scrollScale : 0;
+    if (previous?.key !== filterKey) {
+      el.scrollTop = 0;
+    } else {
+      const nextScrollTop = restoreTimelineScrollTop({
+        scrollTop: latestScrollTop.current,
+        previousLayout: previous.layout,
+        previousScale: previous.scale,
+        previousHeaderHeight: previous.headerHeight,
+        layout: timelineLayout,
+        scale: scrollScale,
+        headerHeight,
+      });
+      if (nextScrollTop !== null) el.scrollTop = nextScrollTop;
+    }
     updateScrollTop(el.scrollTop);
-    previousTimeline.current = { key: filterKey, layout: timelineLayout, scale: scrollScale };
-  }, [timelineMode, filterKey, timelineLayout, scrollScale, updateScrollTop]);
+    previousTimeline.current = { key: filterKey, layout: timelineLayout, scale: scrollScale, headerHeight };
+  }, [timelineMode, filterKey, timelineLayout, scrollScale, headerHeight, updateScrollTop]);
 
   const virtualRows = rowVirtualizer.getVirtualItems();
   useEffect(() => {
@@ -1290,7 +1319,7 @@ export function MediaGrid({
           className="media-grid-scroll scroll-thin min-w-0 flex-1 select-none overflow-y-auto px-4 pb-10"
           style={{ touchAction: "pan-y", overflowAnchor: "none" }}
         >
-        <div ref={headerRef} className="mobile-chrome-spacer">
+        <div ref={headerRef} className="mobile-chrome-spacer flow-root">
           {header}
           {searchNotice && <p role="status" className="state-message">{searchNotice}</p>}
         </div>

@@ -397,7 +397,7 @@ export default function BrowsePage() {
   );
 
   // cards of the selected node's children shown atop the grid (folders / tags)
-  const [childCards, setChildCards] = useState<TreeNodeData[]>([]);
+  const [folderChildCards, setFolderChildCards] = useState<TreeNodeData[]>([]);
   const rootCards: TreeNodeData[] = useMemo(() => {
     if (mode === "folders") {
       return (folders.data ?? []).map((f) => ({ name: f.name, key: f.path, hasChildren: f.hasChildren, count: f.count }));
@@ -408,20 +408,27 @@ export default function BrowsePage() {
     return [];
   }, [mode, folders.data, tagNames, tagCounts]);
 
+  const tagChildCards: TreeNodeData[] = useMemo(() => {
+    if (mode !== "tags" || selected === null) return [];
+    return childSegments(tagNames, selected).map((n) => ({ ...n, count: tagCounts.get(n.key) }));
+  }, [mode, selected, tagNames, tagCounts]);
+
   useEffect(() => {
-    if (selected === null || mode === "visual") {
-      setChildCards([]);
+    if (selected === null || mode !== "folders") {
+      setFolderChildCards([]);
       return;
     }
     let cancelled = false;
-    setChildCards([]);
-    void (mode === "folders" ? folderChildren(selected) : tagChildren(selected)).then((cards) => {
-      if (!cancelled) setChildCards(cards);
+    setFolderChildCards([]);
+    void folderChildren(selected).then((cards) => {
+      if (!cancelled) setFolderChildCards(cards);
     });
     return () => {
       cancelled = true;
     };
-  }, [selected, mode, folderChildren, tagChildren]);
+  }, [selected, mode, folderChildren]);
+
+  const childCards = mode === "tags" ? tagChildCards : mode === "folders" ? folderChildCards : [];
 
   // suggested strips for tag mode.
   const suggestions = api.ml.suggestImagesForTag.useQuery(

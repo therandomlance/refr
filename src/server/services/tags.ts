@@ -14,9 +14,20 @@ export { ancestors, normalize };
 export type TagChange = { fileId: string; before: string[]; after: string[] };
 export class TagUndoConflict extends Error {}
 
-function invalidateTags(names: string[]) {
-  invalidateTreeCache();
-  const affected = new Set(names.flatMap((name) => ancestors(name)));
+function changedTagNames(changes: TagChange[]): string[] {
+  const out = new Set<string>();
+  for (const c of changes) {
+    const before = new Set(c.before);
+    const after = new Set(c.after);
+    for (const t of before) if (!after.has(t)) out.add(t);
+    for (const t of after) if (!before.has(t)) out.add(t);
+  }
+  return [...out];
+}
+
+function invalidateTagsForChanges(changes: TagChange[]) {
+  applyChangesToTreeCache(changes);
+  const affected = new Set(changedTagNames(changes).flatMap((name) => ancestors(name)));
   return invalidateTagVectors([...affected]);
 }
 
@@ -53,6 +64,7 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
   fileIds = [...new Set(fileIds)];
   const changes = await db.$transaction(async (tx) => {
     const before = await namesFor(tx, fileIds);
+    const presentNames = new Set([...before.values()].flat());
     for (const [names, onlyUncovered] of [[add, false], [implied, true]] as const) for (const name of names) {
       const n = normalize(name);
       if (!n) continue;
@@ -78,15 +90,18 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
           );
         }
       }
-      // the new tag implies its ancestors — remove explicit ancestor links
-      for (const ancestor of ancestors(n).slice(0, -1)) {
+      presentNames.add(n);
+      // the new tag implies its ancestors — remove explicit ancestor links when present
+      const redundant = ancestors(n).slice(0, -1).filter((ancestor) => presentNames.has(ancestor));
+      if (redundant.length > 0) {
         await tx.fileTag.deleteMany({
-          where: { fileId: { in: fileIds }, tag: { name: ancestor } },
+          where: { fileId: { in: fileIds }, tag: { name: { in: redundant } } },
         });
       }
     }
     for (const name of remove) {
       const n = normalize(name);
+      if (!presentNames.has(n)) continue;
       await tx.fileTag.deleteMany({
         where: { fileId: { in: fileIds }, tag: { name: n } },
       });
@@ -98,7 +113,7 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
     });
   });
   if (changes.length) {
-    await invalidateTags(changes.flatMap((c) => [...c.before, ...c.after]));
+    await invalidateTagsForChanges(changes);
   }
   return { changes };
 }
@@ -120,7 +135,7 @@ export async function undoTags(changes: TagChange[]): Promise<void> {
       }
     }
   });
-  await invalidateTags(changes.flatMap((c) => [...c.before, ...c.after]));
+  await invalidateTagsForChanges(changes.map((c) => ({ fileId: c.fileId, before: c.after, after: c.before })));
 }
 
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => "\\" + c);
@@ -386,6 +401,42 @@ export async function applyRulesToExisting(): Promise<{ renamedTags: number; cha
     }
   }
   return { renamedTags, changedFiles: changed.size };
+}
+
+/** Incrementally patch a fresh tag-tree cache for exact per-file tag diffs so
+ *  rapid tagging doesn't trigger a full recursive-CTE FileTag scan on every
+ *  browse.tagTree refetch. Falls back to invalidation when no fresh cache exists. */
+function applyChangesToTreeCache(changes: TagChange[]) {
+  const cached = tagTreeState.cache;
+  if (!cached || tagTreeState.pending || Date.now() - cached.checkedAt >= TREE_STAMP_INTERVAL) {
+    invalidateTreeCache();
+    return;
+  }
+  const deltas = new Map<string, number>();
+  for (const c of changes) {
+    const beforePrefixes = new Set(c.before.flatMap((n) => ancestors(n)));
+    const afterPrefixes = new Set(c.after.flatMap((n) => ancestors(n)));
+    for (const p of afterPrefixes) {
+      if (!beforePrefixes.has(p)) deltas.set(p, (deltas.get(p) ?? 0) + 1);
+    }
+    for (const p of beforePrefixes) {
+      if (!afterPrefixes.has(p)) deltas.set(p, (deltas.get(p) ?? 0) - 1);
+    }
+  }
+  if (deltas.size === 0) return;
+  const counts = new Map(cached.data.map((n) => [n.name, n.count]));
+  for (const [name, delta] of deltas) {
+    const next = (counts.get(name) ?? 0) + delta;
+    if (next > 0) counts.set(name, next);
+    else counts.delete(name);
+  }
+  const data = [...counts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  tagTreeState.generation++;
+  // Leave stamp empty so active bursts serve in O(1) for TREE_STAMP_INTERVAL
+  // and self-heal against SQLite on the next idle stamp check.
+  tagTreeState.cache = { stamp: "", checkedAt: Date.now(), data };
 }
 
 export function invalidateTreeCache() {

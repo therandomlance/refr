@@ -143,6 +143,53 @@ describe("tag tree concurrent loads", () => {
       expect(query).toHaveBeenCalledTimes(2);
     } finally { query.mockRestore(); invalidateTreeCache(); }
   });
+
+  it("incrementally updates a fresh tag tree cache on setTags and undoTags without a full SQL reload", async () => {
+    const id = "inc-tree-file";
+    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    invalidateTreeCache();
+    await tree(); // warm fresh cache
+    const query = vi.spyOn(db, "$queryRaw");
+    try {
+      // Add nested tag → increments both parent and child without querying DB
+      await setTags([id], ["incroot/a"], []);
+      const afterAddA = await tree();
+      expect(query).not.toHaveBeenCalled();
+
+      // Add sibling tag on same file → root count must stay deduped (+0), sibling +1
+      const { changes } = await setTags([id], ["incroot/b"], []);
+      const afterAddB = await tree();
+      expect(query).not.toHaveBeenCalled();
+
+      // Undo sibling → matches DB exactly
+      await undoTags(changes);
+      const afterUndo = await tree();
+      expect(query).not.toHaveBeenCalled();
+
+      // Remove last tag → prunes zero-count prefixes
+      await setTags([id], [], ["incroot/a"]);
+      const afterRemove = await tree();
+      expect(query).not.toHaveBeenCalled();
+
+      // Verify exact parity with a cold SQLite load after each state transition
+      const mapOf = (rows: { name: string; count: number }[]) => new Map(rows.map((r) => [r.name, r.count]));
+      expect(mapOf(afterAddA).get("incroot")).toBe(1);
+      expect(mapOf(afterAddA).get("incroot/a")).toBe(1);
+      expect(mapOf(afterAddB).get("incroot")).toBe(1);
+      expect(mapOf(afterAddB).get("incroot/b")).toBe(1);
+      expect(mapOf(afterUndo).get("incroot")).toBe(1);
+      expect(mapOf(afterUndo).has("incroot/b")).toBe(false);
+      expect(mapOf(afterRemove).has("incroot")).toBe(false);
+
+      invalidateTreeCache();
+      expect(await tree()).toEqual(afterRemove);
+    } finally {
+      query.mockRestore();
+      await db.file.deleteMany({ where: { id } });
+      await db.tag.deleteMany({ where: { name: { startsWith: "incroot" } } });
+      invalidateTreeCache();
+    }
+  });
 });
 
 describe("batched tag edits", () => {

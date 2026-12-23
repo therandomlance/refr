@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type RouterInputs } from "refr/trpc/react";
 import { useActionFeedback } from "./action-feedback";
 
 type TagInput = RouterInputs["tags"]["setTags"];
-type Callbacks = { onSuccess?: () => void; onUndo?: () => void };
+type Callbacks = { onSuccess?: () => void; onUndo?: () => void; deferInvalidate?: boolean };
 
 // Keep review candidates stable across edits/invalidation; explicit refetch still works.
 export const staticSuggestionOptions = { staleTime: "static" as const };
@@ -16,16 +16,16 @@ export function useTagEdit() {
   const utils = api.useUtils();
   const edit = api.tags.setTags.useMutation({ meta: { customFeedback: true } });
   const undo = api.tags.undo.useMutation({ meta: { customFeedback: true } });
-  const invalidate = () => {
+  const invalidate = useCallback(() => {
     void utils.tags.invalidate();
     void utils.browse.tagTree.invalidate();
     void utils.files.invalidate();
     void utils.search.invalidate();
     void utils.ml.invalidate();
-  };
+  }, [utils]);
   const mutateAsync = async (input: TagInput, callbacks: Callbacks = {}) => {
     const result = await edit.mutateAsync(input);
-    invalidate();
+    if (!callbacks.deferInvalidate) invalidate();
     callbacks.onSuccess?.();
     notify({
       message: result.changes.length ? "Tags updated." : "Tags already up to date.",
@@ -39,12 +39,17 @@ export function useTagEdit() {
   };
   return {
     isPending: edit.isPending || undo.isPending,
+    invalidate,
     mutateAsync,
     mutate: (input: TagInput, callbacks?: Callbacks) => { void mutateAsync(input, callbacks).catch(() => undefined); },
   };
 }
 
-/** Hide only persisted decisions; undo restores both persistence and the tile. */
+const SUGGESTION_INVALIDATE_COALESCE_MS = 350;
+
+/** Optimistically hide accepted/denied suggestions immediately; restore the tile
+ *  on failure or undo. Coalesces grid/tree invalidation across rapid clicks so
+ *  back-to-back mutations don't queue behind heavy refetches. */
 export function useSuggestionActions(tag: string | null) {
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(new Set());
   const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
@@ -53,10 +58,40 @@ export function useSuggestionActions(tag: string | null) {
   currentTag.current = tag;
   const notify = useActionFeedback();
   const edit = useTagEdit();
+  const invalidateRef = useRef(edit.invalidate);
+  invalidateRef.current = edit.invalidate;
+  const invalidateTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const needsInvalidate = useRef(false);
   const exclude = api.ml.excludeSuggestion.useMutation({ meta: { customFeedback: true } });
   const restore = api.ml.restoreSuggestion.useMutation({ meta: { customFeedback: true } });
   const utils = api.useUtils();
-  useEffect(() => { setHiddenIds(new Set()); }, [tag]);
+
+  const flushInvalidate = useCallback(() => {
+    if (invalidateTimer.current) {
+      clearTimeout(invalidateTimer.current);
+      invalidateTimer.current = null;
+    }
+    if (!needsInvalidate.current) return;
+    needsInvalidate.current = false;
+    invalidateRef.current();
+  }, []);
+
+  const scheduleInvalidate = useCallback(() => {
+    needsInvalidate.current = true;
+    if (invalidateTimer.current) clearTimeout(invalidateTimer.current);
+    invalidateTimer.current = setTimeout(() => {
+      invalidateTimer.current = null;
+      if (pending.current.size > 0) return;
+      flushInvalidate();
+    }, SUGGESTION_INVALIDATE_COALESCE_MS);
+  }, [flushInvalidate]);
+
+  useEffect(() => {
+    setHiddenIds(new Set());
+    flushInvalidate();
+  }, [tag, flushInvalidate]);
+
+  useEffect(() => () => flushInvalidate(), [flushInvalidate]);
 
   const decide = async (id: string, accept: boolean) => {
     if (!tag) return;
@@ -64,13 +99,32 @@ export function useSuggestionActions(tag: string | null) {
     if (pending.current.has(key)) return;
     pending.current.add(key);
     setPendingIds(new Set(pending.current));
+    const hide = () => {
+      if (currentTag.current !== tag) return;
+      setHiddenIds((previous) => {
+        if (previous.has(id)) return previous;
+        const next = new Set(previous);
+        next.add(id);
+        return next;
+      });
+    };
     const unhide = () => {
       if (currentTag.current !== tag) return;
-      setHiddenIds((previous) => { const next = new Set(previous); next.delete(id); return next; });
+      setHiddenIds((previous) => {
+        if (!previous.has(id)) return previous;
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
     };
+    hide();
     try {
       if (accept) {
-        await edit.mutateAsync({ fileIds: [id], add: [tag], remove: [] }, { onUndo: unhide });
+        await edit.mutateAsync(
+          { fileIds: [id], add: [tag], remove: [] },
+          { onUndo: unhide, deferInvalidate: true },
+        );
+        scheduleInvalidate();
       } else {
         const result = await exclude.mutateAsync({ tag, fileId: id });
         notify({ message: "Suggestion excluded.", undo: result.alreadyExcluded ? undefined : async () => {
@@ -80,11 +134,15 @@ export function useSuggestionActions(tag: string | null) {
           void utils.search.invalidate();
         } });
       }
-      if (currentTag.current === tag) setHiddenIds((previous) => new Set(previous).add(id));
-    } catch { /* mutation feedback reports failures; the tile stays visible */ }
-    finally {
+    } catch {
+      // Mutation feedback reports failures; restore the optimistically hidden tile.
+      unhide();
+    } finally {
       pending.current.delete(key);
       setPendingIds(new Set(pending.current));
+      if (pending.current.size === 0 && needsInvalidate.current && !invalidateTimer.current) {
+        scheduleInvalidate();
+      }
     }
   };
   return {

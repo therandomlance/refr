@@ -147,6 +147,33 @@ describe("ml (stub sidecar)", () => {
     expect(cached).not.toBeNull();
   });
 
+  it("setTags invalidates only changed tags and their ancestors, keeping unrelated tags cached", async () => {
+    const id = "ml-selective-inv";
+    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await setTags([id], ["selkeep/one", "selparent/a"], []);
+    const keepTag = await db.tag.findUnique({ where: { name: "selkeep/one" } });
+    const parentTag = await db.tag.findUnique({ where: { name: "selparent/a" } });
+    try {
+      await ml.tagVector(keepTag!.id);
+      await ml.tagVector(parentTag!.id);
+      expect(await db.tagVector.findUnique({ where: { tagId: keepTag!.id } })).not.toBeNull();
+      expect(await db.tagVector.findUnique({ where: { tagId: parentTag!.id } })).not.toBeNull();
+
+      // Adding a new tag on the same file must NOT wipe selkeep/one or selparent/a
+      await setTags([id], ["seladded/leaf"], []);
+      expect(await db.tagVector.findUnique({ where: { tagId: keepTag!.id } })).not.toBeNull();
+      expect(await db.tagVector.findUnique({ where: { tagId: parentTag!.id } })).not.toBeNull();
+
+      // Removing selparent/a invalidates selparent/a while keeping selkeep/one cached
+      await setTags([id], [], ["selparent/a"]);
+      expect(await db.tagVector.findUnique({ where: { tagId: parentTag!.id } })).toBeNull();
+      expect(await db.tagVector.findUnique({ where: { tagId: keepTag!.id } })).not.toBeNull();
+    } finally {
+      await db.file.deleteMany({ where: { id } });
+      await db.tag.deleteMany({ where: { name: { in: ["selkeep/one", "selparent/a", "seladded/leaf"] } } });
+    }
+  });
+
   it("suggestTagsForFile excludes tags already on the file", async () => {
     await setTags(["ml1"], ["other"], []);
     const out = await ml.suggestTagsForFile("ml1");

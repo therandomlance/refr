@@ -59,6 +59,7 @@ type MlRuntime = {
   exitRegistered: boolean;
   tagRefresh: Promise<void> | null;
   tagRefreshRequested: boolean;
+  tagRefreshTimer?: NodeJS.Timeout | null;
   tagGeneration: number;
 };
 
@@ -70,7 +71,7 @@ const globalForMl = globalThis as typeof globalThis & {
 const runtime = globalForMl.refrMl ??= {
   state: "disabled", bootLog: [], child: null, healthInfo: {}, healthCache: null,
   restarts: 0, stopping: false, starting: null, restartTimer: null, exitRegistered: false,
-  tagRefresh: null, tagRefreshRequested: false, tagGeneration: 0,
+  tagRefresh: null, tagRefreshRequested: false, tagRefreshTimer: null, tagGeneration: 0,
 };
 
 // Kill the sidecar when the Node process exits so it doesn't orphan and squat
@@ -781,7 +782,7 @@ export async function invalidateTagVectors(tagNames: string[]) {
   const tagIds = tags.map((t) => t.id);
   await db.tagVector.deleteMany({ where: { tagId: { in: tagIds } } });
   await db.tagClassifier.deleteMany({ where: { tagId: { in: tagIds } } });
-  void enqueueTagVectors();
+  scheduleTagVectors();
 }
 
 /** Wipe every tag vector and classifier — for rare bulk admin ops (rename/merge/
@@ -798,7 +799,7 @@ export async function invalidateAllTagVectors() {
 async function invalidateClassifier(tagName: string) {
   runtime.tagGeneration++;
   await db.tagClassifier.deleteMany({ where: { tag: { name: tagName } } });
-  void enqueueTagVectors();
+  scheduleTagVectors();
 }
 
 function normalize(v: Float32Array): Float32Array {
@@ -853,15 +854,20 @@ async function computeTagVector(
   modelId = currentModelId(),
   params = vectorParams(modelId),
 ): Promise<{ v: Float32Array; fileCount: number }> {
+  // Sample up to 2,000 small fileIds first so SQLite sorts 64-byte IDs instead
+  // of 3KB float32 embedding blobs on broad/root tags.
   const samples = await db.$queryRawUnsafe<{ vector: Buffer }[]>(
     `SELECT fe.vector FROM FileEmbedding fe
-     WHERE fe.model = ?
-       AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe.fileId AND m.duplicateOf IS NOT NULL)
-       AND fe.fileId IN (
-       SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-       WHERE t.name = ? OR t.name LIKE ? ESCAPE '\\'
-     )
-     ORDER BY RANDOM() LIMIT 2000`,
+     WHERE fe.fileId IN (
+       SELECT fe2.fileId FROM FileEmbedding fe2
+       WHERE fe2.model = ?
+         AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe2.fileId AND m.duplicateOf IS NOT NULL)
+         AND fe2.fileId IN (
+           SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+           WHERE t.name = ? OR t.name LIKE ? ESCAPE '\\'
+         )
+       ORDER BY RANDOM() LIMIT 2000
+     )`,
     modelId,
     tagName,
     `${tagName.replace(/[%_\\]/g, (c) => "\\" + c)}/%`,
@@ -1058,9 +1064,28 @@ function canWarm() {
   return config.get().ml.enabled && !embedJob.running && !thumbStatus().running;
 }
 
+const TAG_WARM_DEBOUNCE_MS = 2500;
+
+/** Debounced background warmup for per-file tag edits and suggestion denials so
+ *  rapid clicks don't fight SQLite's single connection and Python /train. */
+function scheduleTagVectors() {
+  if (!canWarm()) return;
+  if (runtime.tagRefreshTimer) clearTimeout(runtime.tagRefreshTimer);
+  const timer = setTimeout(() => {
+    if (runtime.tagRefreshTimer === timer) runtime.tagRefreshTimer = null;
+    void enqueueTagVectors();
+  }, TAG_WARM_DEBOUNCE_MS);
+  timer.unref?.();
+  runtime.tagRefreshTimer = timer;
+}
+
 /** Process-wide, best-effort warming: centroid vectors first, then (when enabled)
  *  classifiers. Never await this from a suggestion request. */
 export function enqueueTagVectors(): Promise<void> {
+  if (runtime.tagRefreshTimer) {
+    clearTimeout(runtime.tagRefreshTimer);
+    runtime.tagRefreshTimer = null;
+  }
   if (runtime.tagRefresh) {
     runtime.tagRefreshRequested = true;
     return runtime.tagRefresh;
@@ -1082,9 +1107,14 @@ export function enqueueTagVectors(): Promise<void> {
         where: { id: { gt: vectorCursor }, OR: [{ vector: { is: null } }, { vector: { is: { model: { not: params.key } } } }] },
         orderBy: { id: "asc" }, select: { id: true, name: true }, take: 500,
       });
-      if (stale()) { restart(); continue; }
+      if (stale()) {
+        if (runtime.tagRefreshTimer) return;
+        restart();
+        continue;
+      }
       if (tags.length) {
         if (await refreshTagVectors(tags, modelId, params, stale)) vectorCursor = tags[tags.length - 1]!.id;
+        else if (runtime.tagRefreshTimer) return;
         else restart();
         continue;
       }
@@ -1095,9 +1125,14 @@ export function enqueueTagVectors(): Promise<void> {
         where: { id: { gt: classifierCursor }, classifiers: { none: { variant, model: modelId } } },
         orderBy: { id: "asc" }, select: { id: true, name: true }, take: 100,
       });
-      if (stale()) { restart(); continue; }
+      if (stale()) {
+        if (runtime.tagRefreshTimer) return;
+        restart();
+        continue;
+      }
       if (!untrained.length) return;
       if (await refreshClassifiers(untrained, modelId, variant, stale)) classifierCursor = untrained[untrained.length - 1]!.id;
+      else if (runtime.tagRefreshTimer) return;
       else restart();
     }
   })().catch((error) => {
