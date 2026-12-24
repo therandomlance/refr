@@ -421,7 +421,14 @@ function PaletteEditor({
   const setColor = (i: number, hex: string) => setE((s) => ({ ...s, colors: s.colors.map((c, j) => (j === i ? hex : c)) }));
 
   const reorder = (from: number, to: number) => {
+    if (from === to || from < 0 || from >= e.colors.length || to < 0 || to >= e.colors.length) return;
     setE((s) => ({ ...s, colors: reorderColor(s.colors, from, to) }));
+    setActiveIdx((cur) => {
+      if (cur === from) return to;
+      if (from < cur && to >= cur) return cur - 1;
+      if (from > cur && to <= cur) return cur + 1;
+      return cur;
+    });
     setEditHex(null);
     setPicking(null);
   };
@@ -511,6 +518,7 @@ function PaletteEditor({
     try {
       const colors = await onExtract(extractN);
       setE((s) => ({ ...s, colors }));
+      setActiveIdx(0);
       setEditHex(null);
       setPicking(null);
     } catch { /* mutation feedback reports failures */ }
@@ -585,6 +593,13 @@ function PaletteEditor({
                   {[5, 12, 19].map((y) => <g key={y}><circle cx="9" cy={y} r="1.5" /><circle cx="15" cy={y} r="1.5" /></g>)}
                 </svg>
               </button>
+              <span
+                className={`inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded px-1 font-mono text-[10px] font-bold ${showWheel && activeIdx === i ? "ring-1 ring-current" : "opacity-75"}`}
+                style={{ background: showWheel && activeIdx === i ? "rgba(0,0,0,.35)" : "rgba(0,0,0,.18)" }}
+                title={`Swatch #${i + 1}`}
+              >
+                {i + 1}
+              </span>
               {editHex === i ? (
                 <input
                   className={`w-20 rounded bg-transparent font-mono text-[11px] text-inherit outline-none ${hexInvalid ? "ring-2 ring-danger" : ""}`}
@@ -639,6 +654,11 @@ function PaletteEditor({
                   onClick={() => {
                     setEditHex(null);
                     setPicking(null);
+                    setActiveIdx((cur) => {
+                      if (i < cur) return cur - 1;
+                      if (i === cur) return Math.max(0, Math.min(cur, e.colors.length - 2));
+                      return cur;
+                    });
                     setE({ ...e, colors: e.colors.filter((_, j) => j !== i) });
                   }}
                 ><XIcon /></StripeBtn>
@@ -649,7 +669,7 @@ function PaletteEditor({
 
         {/* referenced image, side by side with the stripes; a canvas overlays it while picking */}
         {e.sourceFileId && (
-          <div className="relative h-full flex-none" style={{ maxWidth: "60%" }}>
+          <div className="relative h-full flex-none" style={{ maxWidth: showWheel ? "42%" : "60%" }}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src={thumbUrl(e.sourceFileId)} className="h-full w-auto max-w-full rounded object-contain" alt="" />
             {picking !== null && (

@@ -1,13 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { db } from "refr/server/db";
 import {
+  analyzePalette,
+  colorRamps,
   colorTemperature,
+  contrastRatio,
+  convexHull2d,
   harmonyColors,
+  harmonyCompanions,
   hexToHsl,
   hexToOklab,
+  hexToOklch,
+  isNeutralColor,
   oklabDistSq,
   perceptualValue,
+  rgbHueToRyb,
   rgbToOklab,
+  rybHueToRgb,
+  wcagRating,
   type Rgb,
 } from "refr/lib/color";
 import { buildAse, buildGpl, buildProcreateSwatches } from "refr/lib/palette-exports";
@@ -53,6 +63,71 @@ describe("perceptual color math & harmonies", () => {
 
     expect(harmonyColors("#ff0000", "tetradic")).toHaveLength(3);
     expect(harmonyColors("#e05a47", "monochromatic").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("maps RGB and painter's RYB hues inversely and produces RYB complements", () => {
+    for (const deg of [0, 15, 30, 45, 60, 90, 120, 180, 210, 240, 270, 315, 350]) {
+      expect(rybHueToRgb(rgbHueToRyb(deg))).toBeCloseTo(deg, 5);
+    }
+    // RYB complements: Red(0)->Green(120 RGB), Orange(30)->Blue(240 RGB), Yellow(60)->Violet(270 RGB)
+    const redCompRyb = harmonyColors("#ff0000", "complementary", "ryb");
+    expect(hexToHsl(redCompRyb[0]!)?.h).toBeCloseTo(120, 0);
+    const orangeCompRyb = harmonyColors("#ff8000", "complementary", "ryb");
+    expect(hexToHsl(orangeCompRyb[0]!)?.h).toBeCloseTo(240, 0);
+    const yellowCompRyb = harmonyColors("#ffff00", "complementary", "ryb");
+    expect(hexToHsl(yellowCompRyb[0]!)?.h).toBeCloseTo(270, 0);
+
+    // RYB triad of red is red + yellow + blue
+    const rybTriad = harmonyCompanions("#ff0000", "triadic", "ryb");
+    expect(rybTriad.map((c) => Math.round(hexToHsl(c.hex)!.h))).toEqual([60, 240]);
+    expect(rybTriad[0]!.label).toContain("+120°");
+    expect(isNeutralColor("#888888")).toBe(true);
+    expect(isNeutralColor("#e05a47")).toBe(false);
+  });
+
+  it("computes OKLCH, WCAG contrast, painter ramps, convex hull, and palette analysis", () => {
+    const oklch = hexToOklch("#ff0000")!;
+    expect(oklch.l).toBeGreaterThan(0.5);
+    expect(oklch.c).toBeGreaterThan(0.2);
+
+    expect(contrastRatio("#000000", "#ffffff")).toBeCloseTo(21, 1);
+    expect(wcagRating(contrastRatio("#000000", "#ffffff"))).toBe("AAA");
+    expect(contrastRatio("#777777", "#777777")).toBeCloseTo(1, 5);
+    expect(wcagRating(2.5)).toBe("Fail");
+    expect(wcagRating(3.5)).toBe("AA Large");
+    expect(wcagRating(5.0)).toBe("AA");
+
+    const warmRamp = colorRamps("#c85a32", "ryb", "warm-light");
+    const coolRamp = colorRamps("#c85a32", "ryb", "cool-light");
+    expect(warmRamp.valueSteps).toHaveLength(7);
+    expect(perceptualValue(warmRamp.valueSteps[0]!)).toBeLessThan(perceptualValue(warmRamp.valueSteps[6]!));
+    expect(warmRamp.lightShadowSteps).toHaveLength(7);
+    expect(warmRamp.lightShadowSteps[3]).toBe("#c85a32");
+    expect(warmRamp.lightShadowSteps[0]).not.toBe(coolRamp.lightShadowSteps[0]);
+    expect(warmRamp.toneSteps).toHaveLength(5);
+
+    const achromatic = analyzePalette(["#888888", "#aaaaaa", "#cccccc"], "ryb");
+    expect(achromatic.harmony.label).toBe("Achromatic");
+    expect(achromatic.temperature.neutral).toBe(3);
+
+    const compAnalysis = analyzePalette(["#d93829", "#2f9e44", "#222222", "#f5f5f5"], "ryb");
+    expect(compAnalysis.harmony.label).toBe("Complementary");
+    expect(compAnalysis.values.key).toBe("Full range");
+    expect(compAnalysis.contrast.bestPair).not.toBeNull();
+    expect(compAnalysis.contrast.bestPair!.ratio).toBeGreaterThan(10);
+
+    // Close-value pair triggers a value collision warning
+    const muddy = analyzePalette(["#c94a4a", "#4a8cc9"], "ryb");
+    expect(muddy.values.collisions.length).toBeGreaterThanOrEqual(1);
+
+    const hull = convexHull2d([
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 10 },
+      { x: 0, y: 10 },
+      { x: 5, y: 5 },
+    ]);
+    expect(hull).toHaveLength(4);
   });
 });
 
