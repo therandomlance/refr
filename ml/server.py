@@ -1,6 +1,9 @@
 """refr CLIP sidecar: embeddings + in-RAM kNN. See SPEC.md §13.1."""
 import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -51,6 +54,7 @@ model = None
 preprocess = None
 tokenizer = None
 model_lock = threading.Lock()
+decode_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
 state = {"status": "booting"}
 
 
@@ -324,6 +328,7 @@ class TextReq(BaseModel):
 
 class ImageReq(BaseModel):
     paths: list[str]
+    encoding: str | None = None
 
 
 class KnnReq(BaseModel):
@@ -351,26 +356,49 @@ def embed_text(req: TextReq):
     return {"vectors": encode_text(req.texts).tolist()}
 
 
+def _load_and_preprocess(p: str):
+    try:
+        with Image.open(p) as im:
+            return preprocess(im.convert("RGB"))
+    except Exception:
+        return None
+
+
 @app.post("/embed/image")
 def embed_image(req: ImageReq):
     if model is None or preprocess is None:
         raise HTTPException(status_code=503, detail="model not ready")
+    if len(req.paths) > 1:
+        loaded = list(decode_pool.map(_load_and_preprocess, req.paths))
+    else:
+        loaded = [_load_and_preprocess(p) for p in req.paths]
     imgs = []
     keep = []
-    for i, p in enumerate(req.paths):
-        try:
-            with Image.open(p) as im:
-                imgs.append(preprocess(im.convert("RGB")))
+    for i, tensor in enumerate(loaded):
+        if tensor is not None:
+            imgs.append(tensor)
             keep.append(i)
-        except Exception:
-            pass
     if not imgs:
+        if req.encoding == "f32b64":
+            return {"vectorsB64": "", "dim": 0, "kept": []}
         return {"vectors": [], "kept": []}
     with model_lock, torch.no_grad():
-        batch = torch.stack(imgs).to(device)
-        feats = model.encode_image(batch)
+        batch = torch.stack(imgs).to(device, non_blocking=(device == "cuda"))
+        if device == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                feats = model.encode_image(batch)
+        else:
+            feats = model.encode_image(batch)
+        feats = feats.float()
         feats = feats / feats.norm(dim=-1, keepdim=True)
-    return {"vectors": feats.cpu().numpy().astype(np.float32).tolist(), "kept": keep}
+    arr = np.ascontiguousarray(feats.cpu().numpy(), dtype="<f4")
+    if req.encoding == "f32b64":
+        return {
+            "vectorsB64": base64.b64encode(arr.tobytes()).decode("ascii"),
+            "dim": int(arr.shape[1]),
+            "kept": keep,
+        }
+    return {"vectors": arr.tolist(), "kept": keep}
 
 
 @app.post("/knn")

@@ -1,20 +1,44 @@
 import "server-only";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import type sharp from "sharp";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { db } from "refr/server/db";
+import { forEachConcurrent, mapConcurrent } from "refr/lib/concurrency";
 import { parseExif, type ExifInfo } from "./exif";
 import * as config from "./config";
-import { catchUpMissingThumbs, deleteThumb, registerOnThumbDrain, repairRotatedThumbs } from "./thumbs";
+import {
+  beginThumbBatch,
+  deleteThumb,
+  endThumbBatch,
+  enqueueThumbs,
+  registerOnThumbDrain,
+  repairRotatedThumbs,
+  thumbPath,
+  type ThumbJob,
+} from "./thumbs";
 import { enqueueEmbeddings } from "./ml";
 import { applyFolderImplicationsForPaths } from "./tags";
 
 const execFileP = promisify(execFile);
 const FFPROBE_TIMEOUT_MS = 30_000;
 const DELETE_CHUNK = 500;
+const STAT_CONCURRENCY = 64;
+const WALK_CONCURRENCY = 16;
+const HASH_CONCURRENCY = Math.max(2, Math.min(os.cpus().length, 8));
+const PROBE_CONCURRENCY = Math.max(2, Math.min(os.cpus().length, 8));
+const INGEST_BATCH = 128;
+const INLINE_READ_MAX_BYTES = 16 * 1024 * 1024;
+const STREAM_HWM = 256 * 1024;
+
+let sharpPromise: Promise<typeof sharp> | null = null;
+function getSharp() {
+  return (sharpPromise ??= import("sharp").then((m) => m.default));
+}
 
 export const EXTENSIONS: Record<string, "image" | "video"> = Object.assign(
   Object.create(null) as Record<string, "image" | "video">,
@@ -35,6 +59,7 @@ function rootPrefix(root: string): string {
 
 export type ScanProgress = {
   running: boolean;
+  cancelling: boolean;
   phase: string;
   processed: number;
   total: number;
@@ -42,43 +67,95 @@ export type ScanProgress = {
 
 // Instrumentation and request handlers must share both the guard and progress.
 const globalForScan = globalThis as typeof globalThis & {
-  refrScan?: { running: Promise<void> | null; progress: ScanProgress };
+  refrScan?: {
+    running: Promise<void> | null;
+    controller?: AbortController | null;
+    progress: ScanProgress;
+  };
 };
 const scan = globalForScan.refrScan ??= {
   running: null,
-  progress: { running: false, phase: "", processed: 0, total: 0 },
+  controller: null,
+  progress: { running: false, cancelling: false, phase: "", processed: 0, total: 0 },
 };
 const progress = scan.progress;
+progress.cancelling ??= false;
 export function scanStatus(): ScanProgress {
   return { ...progress };
 }
 
-async function* walk(dir: string): AsyncGenerator<string> {
-  let entries;
-  try {
-    entries = await fsp.readdir(dir, { withFileTypes: true });
-  } catch {
-    return; // unreadable dir — skip
+/** Request cancellation of an in-flight scan. Safe no-op when idle. */
+export function cancelScan(): ScanProgress {
+  if (scan.running && scan.controller && !scan.controller.signal.aborted) {
+    progress.cancelling = true;
+    progress.phase = "cancelling";
+    scan.controller.abort();
   }
-  for (const e of entries) {
-    const full = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      yield* walk(full);
-    } else if (e.isFile()) {
-      const ext = path.extname(e.name).slice(1).toLowerCase();
-      if (!mediaTypeForExt(ext)) continue;
-      yield full;
+  return scanStatus();
+}
+
+/** Walk a library tree with bounded concurrent `readdir` calls, yielding media
+ *  file paths grouped per directory for filesystem locality and bounded memory. */
+async function* walkBatched(
+  root: string,
+  concurrency = WALK_CONCURRENCY,
+  signal?: AbortSignal,
+): AsyncGenerator<string[]> {
+  const dirs: string[] = [root];
+  while (dirs.length > 0 && !signal?.aborted) {
+    const batch = dirs.splice(0, concurrency);
+    const results = await Promise.all(
+      batch.map(async (dir) => {
+        if (signal?.aborted) return { subdirs: [] as string[], files: [] as string[] };
+        let entries: fs.Dirent[];
+        try {
+          entries = await fsp.readdir(dir, { withFileTypes: true });
+        } catch {
+          return { subdirs: [] as string[], files: [] as string[] };
+        }
+        const subdirs: string[] = [];
+        const files: string[] = [];
+        for (const e of entries) {
+          const full = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            subdirs.push(full);
+          } else if (e.isFile()) {
+            const ext = path.extname(e.name).slice(1).toLowerCase();
+            if (mediaTypeForExt(ext)) files.push(full);
+          }
+        }
+        return { subdirs, files };
+      }),
+    );
+    if (signal?.aborted) return;
+    for (const r of results) {
+      for (const s of r.subdirs) dirs.push(s);
+      if (r.files.length > 0) yield r.files;
     }
   }
 }
 
-async function hashFile(filePath: string): Promise<string> {
+async function hashFile(filePath: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw new Error("aborted");
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash("sha256");
-    const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+    const stream = fs.createReadStream(filePath, { highWaterMark: STREAM_HWM });
+    const onAbort = () => {
+      stream.destroy(new Error("aborted"));
+    };
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex")));
-    stream.on("error", reject);
+    stream.on("end", () => {
+      cleanup();
+      resolve(hash.digest("hex"));
+    });
+    stream.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
   });
 }
 
@@ -94,27 +171,37 @@ export function displayDims(
   return { width: swap ? height : width, height: swap ? width : height };
 }
 
-/** Store EXIF date/camera and mark the file checked (so the backfill skips it). */
-async function saveExif(fileId: string, exif: ExifInfo) {
-  const data = { takenAt: exif.takenAt ?? null, camera: exif.camera ?? null, exifChecked: true };
-  await db.fileMeta.upsert({ where: { fileId }, create: { fileId, ...data }, update: data });
+type ProbeResult = {
+  width?: number;
+  height?: number;
+  duration?: number;
+  exif?: ExifInfo;
+};
+
+async function probeImageInput(input: string | Buffer): Promise<ProbeResult> {
+  try {
+    const sharp = await getSharp();
+    const meta = await sharp(input).metadata();
+    return {
+      width: meta.autoOrient.width,
+      height: meta.autoOrient.height,
+      exif: parseExif(meta.exif),
+    };
+  } catch {
+    return {};
+  }
 }
 
-async function probe(filePath: string, mediaType: "image" | "video") {
+async function probe(filePath: string, mediaType: "image" | "video", signal?: AbortSignal): Promise<ProbeResult> {
+  if (signal?.aborted) return {};
   if (mediaType === "image") {
-    try {
-      const sharp = (await import("sharp")).default;
-      const meta = await sharp(filePath).metadata();
-      return { width: meta.autoOrient.width, height: meta.autoOrient.height, exif: parseExif(meta.exif) };
-    } catch {
-      return {};
-    }
+    return probeImageInput(filePath);
   }
   try {
     const { stdout } = await execFileP(
       "ffprobe",
       ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filePath],
-      { timeout: FFPROBE_TIMEOUT_MS },
+      { timeout: FFPROBE_TIMEOUT_MS, signal },
     );
     const data = JSON.parse(stdout) as {
       format?: { duration?: string };
@@ -149,13 +236,284 @@ export function scanNow(): Promise<void> {
   return scan.running;
 }
 
+type PendingItem = {
+  path: string;
+  size?: number;
+  mtime?: Date;
+  existingPath: { id: number; fileId: string } | null;
+};
+
+type PreparedItem = {
+  path: string;
+  size: number;
+  mtime: Date;
+  mediaType: "image" | "video";
+  hash: string;
+  probed?: ProbeResult;
+  existingPath: { id: number; fileId: string } | null;
+};
+
+type IngestContext = {
+  knownFileIds: Set<string>;
+  touchedFiles: Set<string>;
+  addedPaths: { fileId: string; path: string }[];
+  enqueueThumbJobs: (jobs: ThumbJob[]) => void;
+};
+
+async function prepareItem(
+  item: PendingItem,
+  knownFileIds: Set<string>,
+  signal?: AbortSignal,
+): Promise<PreparedItem | null> {
+  if (signal?.aborted) return null;
+  const ext = path.extname(item.path).slice(1).toLowerCase();
+  const mediaType = mediaTypeForExt(ext);
+  if (!mediaType) return null;
+
+  let size = item.size;
+  let mtime = item.mtime;
+  if (size === undefined || mtime === undefined) {
+    const st = await fsp.stat(item.path).catch(() => null);
+    if (!st || signal?.aborted) return null; // vanished between readdir and stat
+    size = st.size;
+    mtime = st.mtime;
+  }
+
+  try {
+    if (mediaType === "image" && size <= INLINE_READ_MAX_BYTES) {
+      // Single read: compute SHA-256 and parse image header/EXIF from the same buffer.
+      const buf = await fsp.readFile(item.path);
+      if (signal?.aborted) return null;
+      const hash = crypto.createHash("sha256").update(buf).digest("hex");
+      const probed = knownFileIds.has(hash) ? undefined : await probeImageInput(buf);
+      return { path: item.path, size, mtime, mediaType, hash, probed, existingPath: item.existingPath };
+    }
+    const hash = await hashFile(item.path, signal);
+    if (signal?.aborted) return null;
+    const probed = knownFileIds.has(hash) ? undefined : await probe(item.path, mediaType, signal);
+    return { path: item.path, size, mtime, mediaType, hash, probed, existingPath: item.existingPath };
+  } catch {
+    return null; // unreadable or aborted
+  }
+}
+
+async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: AbortSignal): Promise<void> {
+  if (items.length === 0 || signal.aborted) return;
+  const prepared: PreparedItem[] = [];
+  await forEachConcurrent(
+    items,
+    HASH_CONCURRENCY,
+    async (item) => {
+      const res = await prepareItem(item, ctx.knownFileIds, signal);
+      if (res) prepared.push(res);
+    },
+    signal,
+  );
+  if (prepared.length === 0 || signal.aborted) return;
+
+  const uniqueHashes = [...new Set(prepared.map((p) => p.hash))];
+  const existingRows = await db.file.findMany({
+    where: { id: { in: uniqueHashes } },
+    select: { id: true, duration: true },
+  });
+  const existingMap = new Map(existingRows.map((r) => [r.id, r]));
+
+  // Defensive fallback: if a hash was in knownFileIds (so probing was skipped)
+  // yet vanished from File concurrently, probe it now before writing.
+  const needProbe = prepared.filter((p) => !existingMap.has(p.hash) && p.probed === undefined);
+  if (needProbe.length > 0) {
+    await forEachConcurrent(
+      needProbe,
+      PROBE_CONCURRENCY,
+      async (p) => {
+        p.probed = await probe(p.path, p.mediaType, signal);
+      },
+      signal,
+    );
+  }
+  if (signal.aborted) return;
+
+  // Group brand-new File rows by hash (deduping identical content in the same batch
+  // and setting File.mtime to the max mtime across all paths for that hash).
+  const newFiles = new Map<
+    string,
+    {
+      id: string;
+      size: bigint;
+      mtime: Date;
+      mediaType: "image" | "video";
+      width?: number;
+      height?: number;
+      duration?: number;
+      exif?: ExifInfo;
+      samplePath: string;
+    }
+  >();
+  for (const p of prepared) {
+    if (existingMap.has(p.hash)) continue;
+    const prev = newFiles.get(p.hash);
+    if (!prev) {
+      newFiles.set(p.hash, {
+        id: p.hash,
+        size: BigInt(p.size),
+        mtime: p.mtime,
+        mediaType: p.mediaType,
+        width: p.probed?.width,
+        height: p.probed?.height,
+        duration: p.probed?.duration,
+        exif: p.probed?.exif,
+        samplePath: p.path,
+      });
+    } else {
+      if (p.mtime > prev.mtime) prev.mtime = p.mtime;
+      if (prev.width === undefined && p.probed?.width !== undefined) {
+        prev.width = p.probed.width;
+        prev.height = p.probed.height;
+      }
+      if (prev.duration === undefined && p.probed?.duration !== undefined) {
+        prev.duration = p.probed.duration;
+      }
+      if (prev.exif === undefined && p.probed?.exif !== undefined) {
+        prev.exif = p.probed.exif;
+      }
+    }
+  }
+
+  // Deduplicate FilePath upserts by path (last entry wins).
+  const pathUpserts = new Map<string, { path: string; fileId: string; size: bigint; mtimeMs: number }>();
+  for (const p of prepared) {
+    pathUpserts.set(p.path, {
+      path: p.path,
+      fileId: p.hash,
+      size: BigInt(p.size),
+      mtimeMs: p.mtime.getTime(),
+    });
+  }
+
+  const newFileRows = [...newFiles.values()];
+  const exifRows = newFileRows.filter((f) => f.exif !== undefined);
+  const pathRows = [...pathUpserts.values()];
+
+  await db.$transaction(
+    async (tx) => {
+      if (newFileRows.length > 0) {
+        await tx.file.createMany({
+          data: newFileRows.map((f) => ({
+            id: f.id,
+            size: f.size,
+            mtime: f.mtime,
+            mediaType: f.mediaType,
+            width: f.width,
+            height: f.height,
+            duration: f.duration,
+          })),
+        });
+      }
+      if (exifRows.length > 0) {
+        const placeholders = exifRows.map(() => "(?, ?, ?, 1)").join(",");
+        await tx.$executeRawUnsafe(
+          `INSERT INTO FileMeta (fileId, takenAt, camera, exifChecked) VALUES ${placeholders}
+           ON CONFLICT (fileId) DO UPDATE SET takenAt = excluded.takenAt, camera = excluded.camera, exifChecked = 1`,
+          ...exifRows.flatMap((f) => [
+            f.id,
+            f.exif?.takenAt ? f.exif.takenAt.getTime() : null,
+            f.exif?.camera ?? null,
+          ]),
+        );
+      }
+      if (pathRows.length > 0) {
+        const placeholders = pathRows.map(() => "(?, ?, ?, ?)").join(",");
+        await tx.$executeRawUnsafe(
+          `INSERT INTO FilePath (path, fileId, size, mtime) VALUES ${placeholders}
+           ON CONFLICT (path) DO UPDATE SET fileId = excluded.fileId, size = excluded.size, mtime = excluded.mtime`,
+          ...pathRows.flatMap((r) => [r.path, r.fileId, r.size, r.mtimeMs]),
+        );
+      }
+    },
+    { timeout: 30_000 },
+  );
+
+  // Bookkeeping + pipelined thumbnail enqueueing.
+  const thumbJobs: ThumbJob[] = [];
+  for (const f of newFileRows) {
+    ctx.knownFileIds.add(f.id);
+    thumbJobs.push({
+      fileId: f.id,
+      mediaType: f.mediaType,
+      path: f.samplePath,
+      duration: f.duration,
+    });
+  }
+
+  const reattachedCandidates = new Map<string, { fileId: string; mediaType: "image" | "video"; path: string; duration: number | null }>();
+  for (const p of prepared) {
+    if (existingMap.has(p.hash)) {
+      ctx.touchedFiles.add(p.hash);
+      if (!reattachedCandidates.has(p.hash)) {
+        reattachedCandidates.set(p.hash, {
+          fileId: p.hash,
+          mediaType: p.mediaType,
+          path: p.path,
+          duration: existingMap.get(p.hash)?.duration ?? null,
+        });
+      }
+    }
+    if (p.existingPath !== null) {
+      if (p.existingPath.fileId !== p.hash) {
+        ctx.touchedFiles.add(p.existingPath.fileId);
+        ctx.addedPaths.push({ fileId: p.hash, path: p.path });
+      }
+    } else {
+      ctx.addedPaths.push({ fileId: p.hash, path: p.path });
+    }
+  }
+
+  if (reattachedCandidates.size > 0) {
+    const missingReattached = await mapConcurrent(
+      [...reattachedCandidates.values()],
+      STAT_CONCURRENCY,
+      async (c) => {
+        const exists = await fsp.access(thumbPath(c.fileId)).then(() => true, () => false);
+        return exists ? null : c;
+      },
+    );
+    for (const c of missingReattached) {
+      if (c) thumbJobs.push(c);
+    }
+  }
+
+  if (thumbJobs.length > 0) ctx.enqueueThumbJobs(thumbJobs);
+  progress.processed += prepared.length;
+}
+
 async function runScan() {
+  const controller = new AbortController();
+  const { signal } = controller;
+  scan.controller = controller;
   progress.running = true;
+  progress.cancelling = false;
   progress.processed = 0;
   progress.total = 0;
   progress.phase = "scanning";
   const touchedFiles = new Set<string>();
   const addedPaths: { fileId: string; path: string }[] = [];
+  let thumbLeaseHeld = false;
+
+  // Ensure new files get embeddings once the thumbnail queue drains
+  // (without clobbering boot's dHash/color hooks).
+  registerOnThumbDrain("embeddings", () => {
+    void enqueueEmbeddings();
+  });
+
+  const enqueueThumbJobs = (jobs: ThumbJob[]) => {
+    if (jobs.length === 0) return;
+    if (!thumbLeaseHeld) {
+      beginThumbBatch();
+      thumbLeaseHeld = true;
+    }
+    enqueueThumbs(jobs);
+  };
+
   try {
     const allLibraries = config.libraryRoots();
     // A missing/unreadable/empty root is far more likely an unmounted share
@@ -163,195 +521,257 @@ async function runScan() {
     // instead of orphaning every file (and exposing their tags to a purge).
     // ponytail: a library emptied on purpose keeps stale paths until removed from settings.
     const unavailable = new Set<string>();
-    for (const lib of allLibraries) {
-      const entries = await fsp.readdir(lib).catch(() => null);
-      if (!entries?.length) {
-        unavailable.add(lib);
-        console.warn(`[scan] library unavailable or empty, skipping: ${lib}`);
-      }
-    }
+    await Promise.all(
+      allLibraries.map(async (lib) => {
+        const entries = await fsp.readdir(lib).catch(() => null);
+        if (!entries?.length) {
+          unavailable.add(lib);
+          console.warn(`[scan] library unavailable or empty, skipping: ${lib}`);
+        }
+      }),
+    );
+    if (signal.aborted) return;
     const libraries = allLibraries.filter((l) => !unavailable.has(l));
+    const unavailableEntries = [...unavailable].map((l) => ({ root: l, prefix: rootPrefix(l) }));
     const inUnavailable = (p: string) =>
-      [...unavailable].some((l) => p === l || p.startsWith(rootPrefix(l)));
+      unavailableEntries.length > 0 &&
+      unavailableEntries.some((u) => p === u.root || p.startsWith(u.prefix));
 
-    // Pass 1: reconcile known paths (all libraries at once, batched)
-    const known = await db.filePath.findMany({ select: { id: true, fileId: true, path: true, size: true, mtime: true } });
-    const rehashQueue = new Map<number, { path: string; fileId: string }>(); // filePathId -> { path, old fileId }
+    // Pass 1: reconcile known paths concurrently in path-sorted order for dentry/inode locality
+    const known = await db.filePath.findMany({
+      select: { id: true, fileId: true, path: true, size: true, mtime: true },
+    });
+    if (signal.aborted) return;
     const knownPaths = new Set<string>();
+    const knownFileIds = new Set<string>();
+    const availableKnown: typeof known = [];
     for (const k of known) {
       knownPaths.add(k.path);
-      if (inUnavailable(k.path)) continue;
-      let st: fs.Stats;
-      try {
-        st = await fsp.stat(k.path);
-      } catch (error) {
-        // only a definite "gone" unlinks the path; EACCES/EIO etc. may be transient
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") {
-          await db.filePath.delete({ where: { id: k.id } });
-          touchedFiles.add(k.fileId);
-        }
-        continue;
-      }
-      if (BigInt(st.size) !== k.size || st.mtime.getTime() !== k.mtime.getTime()) {
-        rehashQueue.set(k.id, { path: k.path, fileId: k.fileId });
-      }
+      knownFileIds.add(k.fileId);
+      if (!inUnavailable(k.path)) availableKnown.push(k);
     }
-    // Rehash drifted paths
-    for (const [fpId, entry] of rehashQueue) {
-      const st = await fsp.stat(entry.path).catch(() => null);
-      if (!st) continue;
-      await hashAndAttach({ path: entry.path, size: st.size, mtime: st.mtime }, { id: fpId, fileId: entry.fileId }, touchedFiles, addedPaths);
-      progress.processed++;
+    availableKnown.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+    const vanishedIds: number[] = [];
+    const drifted: PendingItem[] = [];
+    await forEachConcurrent(
+      availableKnown,
+      STAT_CONCURRENCY,
+      async (k) => {
+        let st: fs.Stats;
+        try {
+          st = await fsp.stat(k.path);
+        } catch (error) {
+          // only a definite "gone" unlinks the path; EACCES/EIO etc. may be transient
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "ENOENT" || code === "ENOTDIR") {
+            vanishedIds.push(k.id);
+            touchedFiles.add(k.fileId);
+          }
+          return;
+        }
+        if (BigInt(st.size) !== k.size || st.mtime.getTime() !== k.mtime.getTime()) {
+          drifted.push({
+            path: k.path,
+            size: st.size,
+            mtime: st.mtime,
+            existingPath: { id: k.id, fileId: k.fileId },
+          });
+        }
+      },
+      signal,
+    );
+    if (signal.aborted) return;
+
+    for (let i = 0; i < vanishedIds.length; i += DELETE_CHUNK) {
+      await db.filePath.deleteMany({ where: { id: { in: vanishedIds.slice(i, i + DELETE_CHUNK) } } });
     }
 
-    // Pass 2: walk libraries, hash unknown paths
+    const ingestCtx: IngestContext = { knownFileIds, touchedFiles, addedPaths, enqueueThumbJobs };
+
+    // Rehash drifted paths in batches (without re-statting)
+    for (let i = 0; i < drifted.length && !signal.aborted; i += INGEST_BATCH) {
+      await ingestBatch(drifted.slice(i, i + INGEST_BATCH), ingestCtx, signal);
+    }
+
+    // Pass 2: walk libraries concurrently, hash & batch-insert unknown paths
+    let pendingUnknown: PendingItem[] = [];
     for (const lib of libraries) {
+      if (signal.aborted) break;
       progress.phase = `scanning ${lib}`;
-      for await (const filePath of walk(lib)) {
-        progress.total++;
-        if (knownPaths.has(filePath)) continue; // already statted during reconciliation
-        const st = await fsp.stat(filePath).catch(() => null);
-        if (!st) continue; // vanished between readdir and stat
-        await hashAndAttach({ path: filePath, size: st.size, mtime: st.mtime }, null, touchedFiles, addedPaths);
-        progress.processed++;
+      for await (const files of walkBatched(lib, WALK_CONCURRENCY, signal)) {
+        if (signal.aborted) break;
+        progress.total += files.length;
+        for (const filePath of files) {
+          if (knownPaths.has(filePath)) continue; // already statted during reconciliation
+          pendingUnknown.push({ path: filePath, existingPath: null });
+          if (pendingUnknown.length >= INGEST_BATCH) {
+            const batch = pendingUnknown;
+            pendingUnknown = [];
+            await ingestBatch(batch, ingestCtx, signal);
+            if (signal.aborted) break;
+          }
+        }
+        if (signal.aborted) break;
       }
+    }
+    if (pendingUnknown.length > 0 && !signal.aborted) {
+      await ingestBatch(pendingUnknown, ingestCtx, signal);
     }
 
     // Pass 2.5: re-probe files whose probe failed at creation (file unreadable
     // or still copying then) — without this, null dims persist forever and
     // their tiles render wrong. Usually an empty set.
-    progress.phase = "re-probing";
-    const dimless = await db.file.findMany({
-      where: { OR: [{ width: null }, { height: null }] },
-      select: { id: true, mediaType: true, paths: { select: { path: true }, take: 1 } },
-    });
-    for (const f of dimless) {
-      const p = f.paths[0]?.path;
-      if (!p || inUnavailable(p)) continue;
-      const probed = await probe(p, f.mediaType as "image" | "video");
-      if (probed.width == null && probed.height == null && !("duration" in probed && probed.duration !== undefined)) continue;
-      await db.file.update({
-        where: { id: f.id },
-        data: {
-          width: probed.width,
-          height: probed.height,
-          duration: "duration" in probed ? probed.duration : undefined,
-        },
+    if (!signal.aborted) {
+      progress.phase = "re-probing";
+      const dimless = await db.file.findMany({
+        where: { OR: [{ width: null }, { height: null }] },
+        select: { id: true, mediaType: true, paths: { select: { path: true }, take: 1 } },
       });
-    }
-
-    // Pass 2.6: read EXIF (date taken, camera) for images indexed before it was
-    // recorded. Once per file (FileMeta.exifChecked), keyset-paged, resumable.
-    progress.phase = "reading photo metadata";
-    for (let after = ""; ;) {
-      const rows = await db.$queryRawUnsafe<{ id: string; width: number | null; height: number | null; path: string | null }[]>(
-        `SELECT f.id, f.width, f.height, (SELECT MIN(p.path) FROM FilePath p WHERE p.fileId = f.id) AS path
-         FROM File f LEFT JOIN FileMeta m ON m.fileId = f.id
-         WHERE f.mediaType = 'image' AND COALESCE(m.exifChecked, 0) = 0 AND f.id > ?
-         ORDER BY f.id LIMIT 200`,
-        after,
-      );
-      if (rows.length === 0) break;
-      after = rows[rows.length - 1]!.id;
-      for (const r of rows) {
-        if (!r.path || inUnavailable(r.path)) continue; // missing/unmounted: retry when it returns
-        const probed = await probe(r.path, "image");
-        if (probed.width != null && probed.height != null && (r.width !== probed.width || r.height !== probed.height)) {
-          await db.file.update({ where: { id: r.id }, data: { width: probed.width, height: probed.height } });
-        }
-        // Only mark exifChecked when sharp successfully read the image; transient
-        // read errors return `{}` without `exif` so they will be retried next scan.
-        if ("exif" in probed && probed.exif !== undefined) {
-          await saveExif(r.id, probed.exif);
+      const dimlessAvailable = dimless
+        .map((f) => ({ id: f.id, mediaType: f.mediaType as "image" | "video", path: f.paths[0]?.path }))
+        .filter((f): f is { id: string; mediaType: "image" | "video"; path: string } =>
+          Boolean(f.path && !inUnavailable(f.path)),
+        );
+      if (dimlessAvailable.length > 0 && !signal.aborted) {
+        const reprobed: { id: string; probed: ProbeResult }[] = [];
+        await forEachConcurrent(
+          dimlessAvailable,
+          PROBE_CONCURRENCY,
+          async (f) => {
+            const probed = await probe(f.path, f.mediaType, signal);
+            if (signal.aborted) return;
+            if (probed.width == null && probed.height == null && probed.duration === undefined) return;
+            reprobed.push({ id: f.id, probed });
+          },
+          signal,
+        );
+        for (let i = 0; i < reprobed.length && !signal.aborted; i += INGEST_BATCH) {
+          const chunk = reprobed.slice(i, i + INGEST_BATCH);
+          await db.$transaction(
+            chunk.map(({ id, probed }) =>
+              db.file.update({
+                where: { id },
+                data: {
+                  width: probed.width,
+                  height: probed.height,
+                  duration: probed.duration,
+                },
+              }),
+            ),
+          );
         }
       }
     }
 
-    // Pass 3: update File.mtime = max mtime across current paths (touched files only)
-    progress.phase = "finalizing";
-    for (const fileId of touchedFiles) {
-      const rows = await db.filePath.findMany({ where: { fileId }, select: { mtime: true } });
-      if (rows.length === 0) continue;
-      const max = rows.reduce((m, r) => (r.mtime > m ? r.mtime : m), rows[0]!.mtime);
-      await db.file.update({ where: { id: fileId }, data: { mtime: max } });
+    // Pass 2.6: read EXIF (date taken, camera) for images indexed before it was
+    // recorded. Once per file (FileMeta.exifChecked), keyset-paged, resumable.
+    if (!signal.aborted) {
+      progress.phase = "reading photo metadata";
+      for (let after = ""; !signal.aborted;) {
+        const rows = await db.$queryRawUnsafe<{ id: string; width: number | null; height: number | null; path: string | null }[]>(
+          `SELECT f.id, f.width, f.height, (SELECT MIN(p.path) FROM FilePath p WHERE p.fileId = f.id) AS path
+           FROM File f LEFT JOIN FileMeta m ON m.fileId = f.id
+           WHERE f.mediaType = 'image' AND COALESCE(m.exifChecked, 0) = 0 AND f.id > ?
+           ORDER BY f.id LIMIT 200`,
+          after,
+        );
+        if (rows.length === 0 || signal.aborted) break;
+        after = rows[rows.length - 1]!.id;
+        const eligible = rows.filter((r): r is { id: string; width: number | null; height: number | null; path: string } =>
+          Boolean(r.path && !inUnavailable(r.path)),
+        );
+        if (eligible.length === 0) continue;
+        const probedPage: { r: (typeof eligible)[number]; probed: ProbeResult }[] = [];
+        await forEachConcurrent(
+          eligible,
+          PROBE_CONCURRENCY,
+          async (r) => {
+            const probed = await probe(r.path, "image", signal);
+            if (!signal.aborted) probedPage.push({ r, probed });
+          },
+          signal,
+        );
+        if (signal.aborted) break;
+        const dimUpdates: { id: string; width: number; height: number }[] = [];
+        const exifUpdates: { id: string; exif: ExifInfo }[] = [];
+        for (const { r, probed } of probedPage) {
+          if (probed.width != null && probed.height != null && (r.width !== probed.width || r.height !== probed.height)) {
+            dimUpdates.push({ id: r.id, width: probed.width, height: probed.height });
+          }
+          // Only mark exifChecked when sharp successfully read the image; transient
+          // read errors return `{}` without `exif` so they will be retried next scan.
+          if (probed.exif !== undefined) {
+            exifUpdates.push({ id: r.id, exif: probed.exif });
+          }
+        }
+        if (dimUpdates.length > 0 || exifUpdates.length > 0) {
+          await db.$transaction(
+            async (tx) => {
+              for (const u of dimUpdates) {
+                await tx.file.update({ where: { id: u.id }, data: { width: u.width, height: u.height } });
+              }
+              if (exifUpdates.length > 0) {
+                const placeholders = exifUpdates.map(() => "(?, ?, ?, 1)").join(",");
+                await tx.$executeRawUnsafe(
+                  `INSERT INTO FileMeta (fileId, takenAt, camera, exifChecked) VALUES ${placeholders}
+                   ON CONFLICT (fileId) DO UPDATE SET takenAt = excluded.takenAt, camera = excluded.camera, exifChecked = 1`,
+                  ...exifUpdates.flatMap((u) => [
+                    u.id,
+                    u.exif.takenAt ? u.exif.takenAt.getTime() : null,
+                    u.exif.camera ?? null,
+                  ]),
+                );
+              }
+            },
+            { timeout: 30_000 },
+          );
+        }
+      }
+    }
+
+    // Pass 3: update File.mtime = max mtime across current paths (only pre-existing
+    // files that gained/lost/repointed a path — runs even after cancel so already-committed
+    // path changes keep File.mtime accurate).
+    if (!signal.aborted) progress.phase = "finalizing";
+    if (touchedFiles.size > 0) {
+      const ids = [...touchedFiles];
+      for (let i = 0; i < ids.length; i += DELETE_CHUNK) {
+        const chunk = ids.slice(i, i + DELETE_CHUNK);
+        const placeholders = chunk.map(() => "?").join(",");
+        await db.$executeRawUnsafe(
+          `UPDATE File
+           SET mtime = (SELECT MAX(fp.mtime) FROM FilePath fp WHERE fp.fileId = File.id)
+           WHERE id IN (${placeholders})
+             AND EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = File.id)`,
+          ...chunk,
+        );
+      }
     }
 
     if (addedPaths.length > 0) {
-      progress.phase = "applying tag rules";
+      if (!signal.aborted) progress.phase = "applying tag rules";
       await applyFolderImplicationsForPaths(addedPaths);
     }
 
-    enqueueMissingThumbs();
-    await enqueueEmbeddings(); // no-op when ML disabled
+    if (thumbLeaseHeld) {
+      thumbLeaseHeld = false;
+      endThumbBatch();
+    }
+    if (!signal.aborted) {
+      void repairRotatedThumbs().catch((e) => console.error("[thumbs] orientation repair failed:", e));
+      await enqueueEmbeddings(); // no-op when ML disabled or thumbs still draining
+    }
   } finally {
+    if (thumbLeaseHeld) {
+      thumbLeaseHeld = false;
+      endThumbBatch();
+    }
+    if (scan.controller === controller) scan.controller = null;
     progress.running = false;
+    progress.cancelling = false;
     progress.phase = "";
   }
-}
-
-/**
- * Hash the file at `item.path`, then:
- * - hash unknown → create File (+probe) and attach path
- * - hash known → attach path to that File (repointing from the old File if content changed in place)
- */
-async function hashAndAttach(
-  item: { path: string; size: number; mtime: Date },
-  existingPath: { id: number; fileId: string } | null,
-  touched: Set<string>,
-  addedPaths: { fileId: string; path: string }[],
-) {
-  let hash: string;
-  try {
-    hash = await hashFile(item.path);
-  } catch {
-    return; // unreadable
-  }
-  const ext = path.extname(item.path).slice(1).toLowerCase();
-  const mediaType = mediaTypeForExt(ext);
-  if (!mediaType) return;
-
-  const existing = await db.file.findUnique({ where: { id: hash }, select: { id: true } });
-  if (!existing) {
-    const probed = await probe(item.path, mediaType);
-    await db.file.create({
-      data: {
-        id: hash,
-        size: BigInt(item.size),
-        mtime: item.mtime,
-        mediaType,
-        width: probed.width,
-        height: probed.height,
-        duration: "duration" in probed ? probed.duration : undefined,
-      },
-    });
-    if ("exif" in probed && probed.exif) await saveExif(hash, probed.exif);
-  }
-  touched.add(hash);
-
-  const pathData = { size: BigInt(item.size), mtime: item.mtime, fileId: hash };
-  if (existingPath !== null) {
-    await db.filePath.update({ where: { id: existingPath.id }, data: pathData });
-    if (existingPath.fileId !== hash) {
-      touched.add(existingPath.fileId); // old file lost a path
-      addedPaths.push({ fileId: hash, path: item.path });
-    }
-  } else {
-    await db.filePath.upsert({
-      where: { path: item.path },
-      create: { path: item.path, ...pathData },
-      update: pathData,
-    });
-    addedPaths.push({ fileId: hash, path: item.path });
-  }
-}
-
-function enqueueMissingThumbs() {
-  // New files get thumbs asynchronously; once the FIFO drains, retry embeddings
-  // for any that were skipped for lack of a thumbnail (without clobbering boot's dHash hook).
-  registerOnThumbDrain("embeddings", () => { void enqueueEmbeddings(); });
-  void catchUpMissingThumbs({ rerun: true }).catch((e) => console.error("[thumbs] catch-up failed:", e));
-  void repairRotatedThumbs().catch((e) => console.error("[thumbs] orientation repair failed:", e));
 }
 
 async function deleteFilesAndThumbs(ids: string[]): Promise<number> {

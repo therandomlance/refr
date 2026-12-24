@@ -1,6 +1,7 @@
 import "server-only";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
@@ -324,6 +325,7 @@ export async function isReady(): Promise<boolean> {
   // stored under the configured model's id.
   const ready = h?.status === "ready" && h.model === modelId;
   runtime.healthCache = { ready, t: now, model: modelId };
+  if (ready && h?.device) runtime.healthInfo = { device: h.device, model: h.model };
   if (ready && !runtime.stopping && config.get().ml.enabled) runtime.state = "ready";
   return ready;
 }
@@ -518,7 +520,61 @@ export async function bootMl() {
 // this process-wide worker flag (including the single-flight guard).
 const embedJob = globalForMl.refrEmbedJob ??= { running: false };
 
-/** Background: embed files lacking a current-model embedding, batches of 8 thumbnails. */
+type EmbedBatch = {
+  batchEnd: string;
+  withThumbs: { fileId: string }[];
+};
+
+async function fetchNextEmbedBatch(
+  modelId: string,
+  startCursor: string,
+  batchSize: number,
+): Promise<EmbedBatch | null> {
+  let cursor = startCursor;
+  for (;;) {
+    const batch = await db.$queryRawUnsafe<{ fileId: string }[]>(
+      `SELECT f.id AS fileId FROM File f
+       LEFT JOIN FileEmbedding fe ON fe.fileId = f.id AND fe.model = ?
+       WHERE fe.fileId IS NULL AND f.id > ?
+       ORDER BY f.id LIMIT ?`,
+      modelId,
+      cursor,
+      batchSize,
+    );
+    if (batch.length === 0) return null;
+    const batchEnd = batch[batch.length - 1]!.fileId;
+    const checked = await Promise.all(
+      batch.map(async (b) =>
+        (await fsp.access(thumbPath(b.fileId)).then(() => true, () => false)) ? b : null,
+      ),
+    );
+    const withThumbs = checked.filter((x): x is { fileId: string } => x !== null);
+    if (withThumbs.length > 0) return { batchEnd, withThumbs };
+    cursor = batchEnd;
+  }
+}
+
+async function writeEmbeddingBatch(
+  withThumbs: { fileId: string }[],
+  vectors: Float32Array[],
+  kept: number[],
+  modelId: string,
+): Promise<void> {
+  if (kept.length === 0) return;
+  await db.$transaction(
+    kept.map((idx, i) => {
+      const fileId = withThumbs[idx]!.fileId;
+      const bytes = vecToBytes(vectors[i]!);
+      return db.fileEmbedding.upsert({
+        where: { fileId },
+        create: { fileId, vector: bytes, model: modelId },
+        update: { vector: bytes, model: modelId },
+      });
+    }),
+  );
+}
+
+/** Background: embed files lacking a current-model embedding in pipelined batches. */
 export function enqueueEmbeddings(): Promise<void> {
   if (!config.get().ml.enabled || thumbStatus().running) return Promise.resolve();
   if (embedJob.running) {
@@ -544,52 +600,48 @@ export function enqueueEmbeddings(): Promise<void> {
           }
         }
         const modelId = currentModelId();
-        // ponytail: keyset-page by f.id so a run of thumbless files can't stall the
-        // queue — they're skipped (continue), not aborted. Next boot retries them
-        // once their thumbnails exist. Batch is small (8) so search requests
-        // interleave with embedding batches at the sidecar.
-        let cursor = "";
+        const batchSize = runtime.healthInfo.device === "cuda" ? 64 : 16;
+        // Keyset-page by f.id so thumbless files never stall the queue. Double-buffer:
+        // commit batch N and prefetch batch N+1 while the sidecar encodes batch N+1/N.
+        let current = await fetchNextEmbedBatch(modelId, "", batchSize);
+        let pendingWrite: Promise<void> = Promise.resolve();
         let retries = 0;
-        for (;;) {
-          if (!config.get().ml.enabled || !(await isReady()) || thumbStatus().running) return;
-          const batch = await db.$queryRawUnsafe<{ fileId: string }[]>(
-            `SELECT f.id AS fileId FROM File f
-             LEFT JOIN FileEmbedding fe ON fe.fileId = f.id AND fe.model = ?
-             WHERE fe.fileId IS NULL AND f.id > ?
-             ORDER BY f.id LIMIT 8`,
-            modelId,
-            cursor,
-          );
-          if (batch.length === 0) break;
-          const batchEnd = batch[batch.length - 1]!.fileId;
-          const withThumbs = batch.filter((b) => hasThumb(b.fileId));
-          if (withThumbs.length === 0) {
-            cursor = batchEnd;
-            continue;
-          }
-          try {
-            const { vectors, kept } = await embedImages(withThumbs.map((b) => thumbPath(b.fileId)));
-            for (let i = 0; i < kept.length; i++) {
-              const fileId = withThumbs[kept[i]!]!.fileId;
-              await db.fileEmbedding.upsert({
-                where: { fileId },
-                create: { fileId, vector: vecToBytes(vectors[i]!), model: modelId },
-                update: { vector: vecToBytes(vectors[i]!), model: modelId },
-              });
+        try {
+          while (current) {
+            if (!config.get().ml.enabled || !(await isReady()) || thumbStatus().running) return;
+            const batch = current;
+            const embedPromise = embedImages(batch.withThumbs.map((b) => thumbPath(b.fileId)));
+            // Wait for the prior batch's DB write before issuing the next SQLite read
+            // (Prisma uses connection_limit=1), overlapping both with sidecar inference.
+            const prefetchPromise = pendingWrite.then(() =>
+              fetchNextEmbedBatch(modelId, batch.batchEnd, batchSize),
+            );
+            try {
+              const { vectors, kept } = await embedPromise;
+              await pendingWrite;
+              pendingWrite = writeEmbeddingBatch(batch.withThumbs, vectors, kept, modelId);
+              current = await prefetchPromise;
+              retries = 0;
+            } catch (err) {
+              // Drain prefetch errors quietly so nothing triggers an unhandled rejection.
+              await prefetchPromise.catch(() => undefined);
+              await pendingWrite.catch(() => undefined);
+              pendingWrite = Promise.resolve();
+              const msg = err instanceof Error ? err.message : String(err);
+              if (retries < 1 && config.get().ml.enabled && !thumbStatus().running) {
+                retries++;
+                console.warn(`[ml] embedding batch failed (${msg}); retrying once…`);
+                await new Promise((r) => setTimeout(r, 1000));
+                continue;
+              }
+              console.error("[ml] embedding pass aborted:", msg);
+              return; // sidecar/DB hiccup — next scan/boot retries
             }
-            cursor = batchEnd;
-            retries = 0;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (retries < 1 && config.get().ml.enabled && !thumbStatus().running) {
-              retries++;
-              console.warn(`[ml] embedding batch failed (${msg}); retrying once…`);
-              await new Promise((r) => setTimeout(r, 1000));
-              continue;
-            }
-            console.error("[ml] embedding pass aborted:", msg);
-            return; // sidecar/DB hiccup — next scan/boot retries
           }
+        } finally {
+          await pendingWrite.catch((err) => {
+            console.error("[ml] embedding batch write failed:", err instanceof Error ? err.message : String(err));
+          });
         }
       } while (embedJob.rerun);
     } finally {
@@ -647,8 +699,24 @@ export async function embedText(texts: string[]): Promise<Float32Array[]> {
 async function embedImages(
   imagePaths: string[],
 ): Promise<{ vectors: Float32Array[]; kept: number[] }> {
-  const r = await post<{ vectors: number[][]; kept: number[] }>("/embed/image", { paths: imagePaths });
-  return { vectors: r.vectors.map((v) => Float32Array.from(v)), kept: r.kept };
+  const r = await post<{ vectors?: number[][]; vectorsB64?: string; dim?: number; kept: number[] }>(
+    "/embed/image",
+    { paths: imagePaths, encoding: "f32b64" },
+  );
+  if (typeof r.vectorsB64 === "string" && typeof r.dim === "number") {
+    if (r.dim <= 0 || r.kept.length === 0) return { vectors: [], kept: r.kept };
+    const buf = Buffer.from(r.vectorsB64, "base64");
+    const rowBytes = r.dim * 4;
+    const vectors: Float32Array[] = [];
+    for (let i = 0; i < r.kept.length; i++) {
+      const start = i * rowBytes;
+      const copy = new Uint8Array(rowBytes);
+      copy.set(buf.subarray(start, start + rowBytes));
+      vectors.push(new Float32Array(copy.buffer));
+    }
+    return { vectors, kept: r.kept };
+  }
+  return { vectors: (r.vectors ?? []).map((v) => Float32Array.from(v)), kept: r.kept };
 }
 
 export async function knn(

@@ -1,6 +1,9 @@
 import "server-only";
 import fsp from "node:fs/promises";
+import os from "node:os";
+import type sharp from "sharp";
 import { db } from "refr/server/db";
+import { mapConcurrent } from "refr/lib/concurrency";
 import { hexToOklab, hexToRgb, rgbToHex, rgbToOklab, type Rgb } from "refr/lib/color";
 import { thumbPath } from "./thumbs";
 
@@ -125,30 +128,51 @@ export function quantizeColors(pixels: Rgb[], k = SWATCHES_PER_FILE): DominantSw
     });
 }
 
+let sharpPromise: Promise<typeof sharp> | null = null;
+function getSharp() {
+  return (sharpPromise ??= import("sharp").then((m) => m.default));
+}
+
+const COLOR_CONCURRENCY = Math.max(2, Math.min(os.cpus().length, 8));
+
+/** Quantize a raw RGB buffer (e.g. from sharp `.raw().toBuffer()`) into dominant swatches. */
+export function quantizeFromRawRgb(
+  data: Uint8Array,
+  channels: number,
+  k = SWATCHES_PER_FILE,
+): DominantSwatch[] {
+  const pixels: Rgb[] = [];
+  for (let i = 0; i < data.length; i += channels) {
+    pixels.push([data[i]!, data[i + 1]!, data[i + 2]!]);
+  }
+  return quantizeColors(pixels, k);
+}
+
 /** Extract dominant OKLab swatches from an image/thumbnail file. */
 export async function colorsOfFile(file: string, k = SWATCHES_PER_FILE): Promise<DominantSwatch[]> {
-  const sharp = (await import("sharp")).default;
+  const sharp = await getSharp();
   const buf = await fsp.readFile(file);
   const { data, info } = await sharp(buf)
     .resize(64, 64, { fit: "inside" })
     .removeAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
-  const pixels: Rgb[] = [];
-  for (let i = 0; i < data.length; i += info.channels) {
-    pixels.push([data[i]!, data[i + 1]!, data[i + 2]!]);
-  }
-  return quantizeColors(pixels, k);
+  return quantizeFromRawRgb(data, info.channels, k);
 }
 
-/** Replace stored dominant colors for one file atomically. */
-export async function storeColors(fileId: string, swatches: DominantSwatch[]) {
-  if (swatches.length === 0) return;
-  await db.$transaction([
-    db.fileColor.deleteMany({ where: { fileId } }),
-    db.fileColor.createMany({
-      data: swatches.map((s) => ({
-        fileId,
+/** Replace stored dominant colors for many files in batched transactions. */
+export async function storeColorsBatch(
+  entries: readonly { fileId: string; swatches: DominantSwatch[] }[],
+) {
+  const nonEmpty = entries.filter((e) => e.swatches.length > 0);
+  if (nonEmpty.length === 0) return;
+  const CHUNK = 100;
+  for (let i = 0; i < nonEmpty.length; i += CHUNK) {
+    const batch = nonEmpty.slice(i, i + CHUNK);
+    const ids = batch.map((e) => e.fileId);
+    const rows = batch.flatMap((e) =>
+      e.swatches.map((s) => ({
+        fileId: e.fileId,
         rank: s.rank,
         hex: s.hex,
         l: s.l,
@@ -156,8 +180,18 @@ export async function storeColors(fileId: string, swatches: DominantSwatch[]) {
         b: s.b,
         weight: s.weight,
       })),
-    }),
-  ]);
+    );
+    await db.$transaction([
+      db.fileColor.deleteMany({ where: { fileId: { in: ids } } }),
+      db.fileColor.createMany({ data: rows }),
+    ]);
+  }
+}
+
+/** Replace stored dominant colors for one file atomically. */
+export async function storeColors(fileId: string, swatches: DominantSwatch[]) {
+  if (swatches.length === 0) return;
+  await storeColorsBatch([{ fileId, swatches }]);
 }
 
 type ColorWorker = { running: Promise<void> | null; done: number; total: number };
@@ -191,16 +225,22 @@ export function catchUpColors(): Promise<void> {
       );
       if (rows.length === 0) break;
       after = rows[rows.length - 1]!.id;
-      for (const { id } of rows) {
-        colorWorker.done++;
+      const computed = await mapConcurrent(rows, COLOR_CONCURRENCY, async ({ id }) => {
         const thumb = thumbPath(id);
-        if (!(await fsp.access(thumb).then(() => true, () => false))) continue;
-        try {
-          await storeColors(id, await colorsOfFile(thumb));
-        } catch {
-          // unreadable thumbnail — skip
+        let res: { fileId: string; swatches: DominantSwatch[] } | null = null;
+        if (await fsp.access(thumb).then(() => true, () => false)) {
+          try {
+            const swatches = await colorsOfFile(thumb);
+            if (swatches.length > 0) res = { fileId: id, swatches };
+          } catch {
+            // unreadable thumbnail — skip
+          }
         }
-      }
+        colorWorker.done++;
+        return res;
+      });
+      const valid = computed.filter((x): x is { fileId: string; swatches: DominantSwatch[] } => x !== null);
+      if (valid.length > 0) await storeColorsBatch(valid);
     }
   })().finally(() => {
     colorWorker.running = null;

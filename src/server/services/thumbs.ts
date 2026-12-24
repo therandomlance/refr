@@ -3,20 +3,35 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import type sharp from "sharp";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { paths } from "./dataDir";
 import { db } from "refr/server/db";
+import type { DominantSwatch } from "./colors";
 
 const execFileP = promisify(execFile);
+
+let sharpPromise: Promise<typeof sharp> | null = null;
+function getSharp() {
+  return (sharpPromise ??= import("sharp").then((m) => m.default));
+}
 
 export type ThumbJob = {
   fileId: string;
   mediaType: string;
   path: string;
+  /** Pre-probed video duration in seconds (avoids spawning ffprobe a second time). */
+  duration?: number | null;
   /** Regenerate even when a cached thumbnail already exists (and clear derived hashes/embeddings). */
   force?: boolean;
   onDone?: (ok: boolean) => void;
+};
+
+type DerivedMeta = {
+  fileId: string;
+  dhash?: bigint;
+  swatches?: DominantSwatch[];
 };
 
 type InFlightJob = {
@@ -41,6 +56,9 @@ type ThumbWorker = {
   processed: number;
   onDrain: (() => void) | null;
   drainHooks?: Map<string, () => void>;
+  pendingDerived?: DerivedMeta[];
+  flushing?: Promise<void> | null;
+  createdDirs?: Set<string>;
 };
 const globalForThumbs = globalThis as typeof globalThis & { refrThumbs?: ThumbWorker };
 const worker = globalForThumbs.refrThumbs ??= {
@@ -48,12 +66,18 @@ const worker = globalForThumbs.refrThumbs ??= {
   workers: 0, catchup: null, orientationRepair: null, rebuild: null,
   producers: 0, capacityWaiters: [], total: 0, processed: 0, onDrain: null,
   drainHooks: new Map<string, () => void>(),
+  pendingDerived: [],
+  flushing: null,
+  createdDirs: new Set<string>(),
 };
 const drainHooks: Map<string, () => void> = (worker.drainHooks ??= new Map<string, () => void>());
 const inFlight: Map<string, InFlightJob> = (worker.inFlight ??= new Map<string, InFlightJob>());
 const failedThumbs: Set<string> = (worker.failed ??= new Set<string>());
+const pendingDerived: DerivedMeta[] = (worker.pendingDerived ??= []);
+const createdDirs: Set<string> = (worker.createdDirs ??= new Set<string>());
 const { queue, active, capacityWaiters } = worker;
-const CONCURRENCY = 2;
+const CONCURRENCY = Math.max(2, Math.min(Math.max(2, os.cpus().length - 1), 6));
+const DERIVED_FLUSH_BATCH = 64;
 const PROBE_CONCURRENCY = 8;
 const MAX_PENDING = 256;
 const PAGE_SIZE = 100;
@@ -66,7 +90,13 @@ const ORIENTATION_FIX_SWEEP_DONE = "*";
 const ORIENTATION_FIX_CHECKPOINT_PAGES = 20;
 
 function isIdle(): boolean {
-  return worker.producers === 0 && queue.length === 0 && worker.workers === 0;
+  return (
+    worker.producers === 0 &&
+    queue.length === 0 &&
+    worker.workers === 0 &&
+    pendingDerived.length === 0 &&
+    worker.flushing == null
+  );
 }
 
 function resetCountersIfIdle() {
@@ -74,6 +104,18 @@ function resetCountersIfIdle() {
     worker.total = 0;
     worker.processed = 0;
   }
+}
+
+/** Hold a producer lease while streaming batches (e.g. from scanner Pass 2) so
+ *  drain hooks fire once after the entire batch finishes rather than mid-scan. */
+export function beginThumbBatch() {
+  resetCountersIfIdle();
+  worker.producers++;
+}
+
+export function endThumbBatch() {
+  worker.producers = Math.max(0, worker.producers - 1);
+  notifyDrain();
 }
 
 function chainOnDone(a?: (ok: boolean) => void, b?: (ok: boolean) => void): ((ok: boolean) => void) | undefined {
@@ -98,7 +140,17 @@ export function unregisterOnThumbDrain(key: string) {
 
 /** Process-wide queue progress, including work started by instrumentation. */
 export function thumbStatus() {
-  return { running: worker.producers > 0 || queue.length > 0 || worker.workers > 0, pending: queue.length + worker.workers, processed: worker.processed, total: worker.total };
+  return {
+    running:
+      worker.producers > 0 ||
+      queue.length > 0 ||
+      worker.workers > 0 ||
+      pendingDerived.length > 0 ||
+      worker.flushing != null,
+    pending: queue.length + worker.workers,
+    processed: worker.processed,
+    total: worker.total,
+  };
 }
 
 /** Single-flight, keyset-paged sweep; disk checks and production stay off request paths. */
@@ -123,7 +175,7 @@ export function catchUpMissingThumbs(opts?: { rerun?: boolean }): Promise<void> 
           ...(cursor ? { where: { id: { gt: cursor } } } : {}),
           orderBy: { id: "asc" },
           take: PAGE_SIZE,
-          select: { id: true, mediaType: true, paths: { select: { path: true } } },
+          select: { id: true, mediaType: true, duration: true, paths: { select: { path: true } } },
         });
         if (files.length === 0) break;
         cursor = files[files.length - 1]!.id;
@@ -132,7 +184,7 @@ export function catchUpMissingThumbs(opts?: { rerun?: boolean }): Promise<void> 
           if (await fsp.access(thumbPath(f.id)).then(() => true, () => false)) return null;
           const readable = await firstAccessiblePath(f.paths);
           if (!readable) return null;
-          return { fileId: f.id, mediaType: f.mediaType, path: readable };
+          return { fileId: f.id, mediaType: f.mediaType, path: readable, duration: f.duration };
         }));
         for (const job of missing) {
           if (!job) continue;
@@ -151,13 +203,63 @@ export function catchUpMissingThumbs(opts?: { rerun?: boolean }): Promise<void> 
   return worker.catchup;
 }
 
+function scheduleDerivedFlush() {
+  if (worker.flushing || pendingDerived.length === 0) return;
+  worker.flushing = (async () => {
+    try {
+      while (pendingDerived.length > 0) {
+        const batch = pendingDerived.splice(0, DERIVED_FLUSH_BATCH);
+        // Deduplicate by fileId (last write wins) and restrict to rows present in File
+        // so direct/test enqueueThumbs calls without DB rows never fail FK checks.
+        const byId = new Map<string, DerivedMeta>();
+        for (const item of batch) byId.set(item.fileId, item);
+        const ids = [...byId.keys()];
+        const existing = await db.file.findMany({
+          where: { id: { in: ids } },
+          select: { id: true },
+        });
+        if (existing.length === 0) continue;
+        const existingSet = new Set(existing.map((e) => e.id));
+        const dhashEntries: { fileId: string; hash: bigint }[] = [];
+        const colorEntries: { fileId: string; swatches: DominantSwatch[] }[] = [];
+        for (const [fileId, item] of byId) {
+          if (!existingSet.has(fileId)) continue;
+          if (item.dhash !== undefined) dhashEntries.push({ fileId, hash: item.dhash });
+          if (item.swatches && item.swatches.length > 0) colorEntries.push({ fileId, swatches: item.swatches });
+        }
+        if (dhashEntries.length > 0) {
+          const { storeHashes } = await import("./duplicates");
+          await storeHashes(dhashEntries);
+        }
+        if (colorEntries.length > 0) {
+          const { storeColorsBatch } = await import("./colors");
+          await storeColorsBatch(colorEntries);
+        }
+      }
+    } catch {
+      // Non-fatal: standalone catchUpDhash / catchUpColors will backfill anything missed.
+    }
+  })().finally(() => {
+    worker.flushing = null;
+    if (pendingDerived.length > 0 && (pendingDerived.length >= DERIVED_FLUSH_BATCH || (worker.producers === 0 && queue.length === 0 && worker.workers === 0))) {
+      scheduleDerivedFlush();
+    } else {
+      notifyDrain();
+    }
+  });
+}
+
 function notifyDrain() {
   if (!queue.length && !worker.workers) {
+    for (const resolve of capacityWaiters.splice(0)) resolve();
     if (worker.producers === 0) {
+      if (pendingDerived.length > 0 || worker.flushing != null) {
+        scheduleDerivedFlush();
+        return;
+      }
       worker.onDrain?.();
       for (const hook of [...drainHooks.values()]) hook();
     }
-    for (const resolve of capacityWaiters.splice(0)) resolve();
   }
 }
 
@@ -226,7 +328,7 @@ export function repairRotatedThumbs(): Promise<void> {
     let repaired = 0;
     let failed = 0;
     try {
-      const sharp = (await import("sharp")).default;
+      const sharp = await getSharp();
       const [cursorRow, pendingRow] = await Promise.all([
         db.meta.findUnique({ where: { key: ORIENTATION_FIX_CURSOR_KEY } }),
         db.meta.findUnique({ where: { key: ORIENTATION_FIX_PENDING_KEY } }),
@@ -390,14 +492,14 @@ export function rebuildAllThumbs(): Promise<void> {
   resetCountersIfIdle();
   worker.producers++;
   worker.rebuild = (async () => {
-    const sharp = (await import("sharp")).default;
+    const sharp = await getSharp();
     let cursor: string | undefined;
     for (;;) {
       const files = await db.file.findMany({
         ...(cursor ? { where: { id: { gt: cursor } } } : {}),
         orderBy: { id: "asc" },
         take: PAGE_SIZE,
-        select: { id: true, mediaType: true, width: true, height: true, paths: { select: { path: true } } },
+        select: { id: true, mediaType: true, width: true, height: true, duration: true, paths: { select: { path: true } } },
       });
       if (files.length === 0) break;
       cursor = files[files.length - 1]!.id;
@@ -417,7 +519,7 @@ export function rebuildAllThumbs(): Promise<void> {
           }
         }
         await waitForCapacity();
-        enqueueThumbs([{ fileId: f.id, mediaType: f.mediaType, path: readable, force: true }]);
+        enqueueThumbs([{ fileId: f.id, mediaType: f.mediaType, path: readable, duration: f.duration, force: true }]);
       }
       if (files.length < PAGE_SIZE) break;
     }
@@ -570,25 +672,48 @@ export async function purgeOrphanThumbs(): Promise<number> {
   return n;
 }
 
+async function ensureShardDir(fileId: string): Promise<string> {
+  const dir = shardDir(fileId);
+  if (!createdDirs.has(dir)) {
+    await fsp.mkdir(dir, { recursive: true });
+    createdDirs.add(dir);
+  }
+  return dir;
+}
+
 async function makeThumb(job: ThumbJob): Promise<boolean> {
   if (!job.force && hasThumb(job.fileId)) return true;
-  const sharp = (await import("sharp")).default;
+  const sharp = await getSharp();
   let input = job.path;
   let tmp: string | null = null;
+  const finalOut = thumbPath(job.fileId);
+  const tmpOut = finalOut + ".tmp";
   try {
     if (job.mediaType === "video") {
       tmp = path.join(os.tmpdir(), `refr-thumb-${job.fileId}.png`);
-      if (!(await extractFrame(job.path, tmp))) return false;
+      if (!(await extractFrame(job.path, tmp, job.duration))) return false;
       input = tmp;
     }
-    await fsp.mkdir(shardDir(job.fileId), { recursive: true });
-    await sharp(input)
-      .autoOrient()
-      .resize(512, 512, { fit: "inside", withoutEnlargement: true })
-      .webp({ quality: 80 })
-      .toFile(thumbPath(job.fileId) + ".tmp");
-    await fsp.rename(thumbPath(job.fileId) + ".tmp", thumbPath(job.fileId));
+    const dir = await ensureShardDir(job.fileId);
     if (job.force) {
+      const writeForced = () =>
+        sharp(input)
+          .autoOrient()
+          .resize(512, 512, { fit: "inside", withoutEnlargement: true })
+          .webp({ quality: 80, effort: 3 })
+          .toFile(tmpOut);
+      try {
+        await writeForced();
+      } catch (err) {
+        if (!fs.existsSync(dir)) {
+          createdDirs.delete(dir);
+          await ensureShardDir(job.fileId);
+          await writeForced();
+        } else {
+          throw err;
+        }
+      }
+      await fsp.rename(tmpOut, finalOut);
       // Derived dHash and embeddings were built from the old thumbnail; clear them
       // so the drain hooks recompute them from the regenerated file.
       await db.fileMeta.updateMany({ where: { fileId: job.fileId }, data: { dhash: null } }).catch(() => undefined);
@@ -596,35 +721,92 @@ async function makeThumb(job: ThumbJob): Promise<boolean> {
       await db.fileColor.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
       const { removeColorsFromIndex } = await import("./colors");
       removeColorsFromIndex([job.fileId]);
+      return true;
+    }
+
+    // Single-decode pass: produce WebP thumbnail + 9×8 grayscale dHash + 64×64 RGB colors
+    // from one decoded/resized sharp pipeline so post-scan passes don't re-decode every WebP.
+    const runSingleDecode = async () => {
+      const base = sharp(input)
+        .autoOrient()
+        .resize(512, 512, { fit: "inside", withoutEnlargement: true });
+      const webpWrite = base.clone().webp({ quality: 80, effort: 3 }).toFile(tmpOut);
+      const dhashRead =
+        job.mediaType === "image"
+          ? base.clone().grayscale().resize(9, 8, { fit: "fill" }).raw().toBuffer().catch(() => null)
+          : Promise.resolve(null);
+      const colorRead = base
+        .clone()
+        .resize(64, 64, { fit: "inside" })
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true })
+        .catch(() => null);
+      return Promise.all([webpWrite, dhashRead, colorRead]);
+    };
+
+    let dhashPx: Buffer | null;
+    let colorRaw: { data: Buffer; info: { channels: number } } | null;
+    try {
+      [, dhashPx, colorRaw] = await runSingleDecode();
+    } catch (err) {
+      if (!fs.existsSync(dir)) {
+        createdDirs.delete(dir);
+        await ensureShardDir(job.fileId);
+        [, dhashPx, colorRaw] = await runSingleDecode();
+      } else {
+        throw err;
+      }
+    }
+    await fsp.rename(tmpOut, finalOut);
+
+    const derived: DerivedMeta = { fileId: job.fileId };
+    if (dhashPx && dhashPx.length >= 72) {
+      const { dhashFromGrayscale9x8 } = await import("./duplicates");
+      derived.dhash = dhashFromGrayscale9x8(dhashPx);
+    }
+    if (colorRaw && colorRaw.data.length > 0) {
+      const { quantizeFromRawRgb } = await import("./colors");
+      const swatches = quantizeFromRawRgb(colorRaw.data, colorRaw.info.channels);
+      if (swatches.length > 0) derived.swatches = swatches;
+    }
+    if (derived.dhash !== undefined || derived.swatches) {
+      pendingDerived.push(derived);
+      if (pendingDerived.length >= DERIVED_FLUSH_BATCH) scheduleDerivedFlush();
     }
     return true;
   } catch {
-    await fsp.rm(thumbPath(job.fileId) + ".tmp", { force: true }).catch(() => undefined);
+    await fsp.rm(tmpOut, { force: true }).catch(() => undefined);
     return false;
   } finally {
     if (tmp) await fsp.rm(tmp, { force: true }).catch(() => undefined);
   }
 }
 
-async function extractFrame(videoPath: string, out: string): Promise<boolean> {
-  // seek to 10% of duration, fall back to 0
+async function extractFrame(videoPath: string, out: string, knownDuration?: number | null): Promise<boolean> {
+  // seek to 10% of duration (reuse pre-probed duration when available), fall back to 0
   let seek = "0";
-  try {
-    const { stdout } = await execFileP(
-      "ffprobe",
-      ["-v", "quiet", "-print_format", "json", "-show_format", videoPath],
-      { timeout: FFPROBE_TIMEOUT_MS },
-    );
-    const d = parseFloat((JSON.parse(stdout) as { format?: { duration?: string } }).format?.duration ?? "0");
-    if (Number.isFinite(d) && d > 0) seek = String(d * 0.1);
-  } catch {
-    /* ffprobe missing or timed out — try seek 0 */
+  if (knownDuration != null && Number.isFinite(knownDuration) && knownDuration > 0) {
+    seek = String(knownDuration * 0.1);
+  } else {
+    try {
+      const { stdout } = await execFileP(
+        "ffprobe",
+        ["-v", "quiet", "-print_format", "json", "-show_format", videoPath],
+        { timeout: FFPROBE_TIMEOUT_MS },
+      );
+      const d = parseFloat((JSON.parse(stdout) as { format?: { duration?: string } }).format?.duration ?? "0");
+      if (Number.isFinite(d) && d > 0) seek = String(d * 0.1);
+    } catch {
+      /* ffprobe missing or timed out — try seek 0 */
+    }
   }
+  const scaleFilter = "scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease";
   for (const ss of [seek, "0"]) {
     try {
       await execFileP(
         "ffmpeg",
-        ["-y", "-ss", ss, "-i", videoPath, "-frames:v", "1", out],
+        ["-y", "-ss", ss, "-i", videoPath, "-frames:v", "1", "-vf", scaleFilter, out],
         { timeout: FFMPEG_TIMEOUT_MS },
       );
       if (fs.existsSync(out) && fs.statSync(out).size > 0) return true;

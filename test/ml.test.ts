@@ -20,6 +20,8 @@ function vec(seed: number, dim = vecDim): number[] {
 
 let holdImages = false;
 let releaseImages: (() => void) | undefined;
+let binaryImages = false;
+let imageBatchSizes: number[] = [];
 let holdTexts = false;
 let releaseTexts: (() => void) | undefined;
 let textBatches = 0;
@@ -29,7 +31,7 @@ const stub = http.createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
   req.on("end", () => {
-    const parsed = JSON.parse(body || "{}") as { texts?: string[]; paths?: string[] };
+    const parsed = JSON.parse(body || "{}") as { texts?: string[]; paths?: string[]; encoding?: string };
     if (req.url === "/health") {
       res.end(JSON.stringify({ status: "ready", device: "cpu", model: mlModel() }));
     } else if (req.url === "/embed/text") {
@@ -39,7 +41,19 @@ const stub = http.createServer((req, res) => {
       else reply();
     } else if (req.url === "/embed/image") {
       const paths = parsed.paths ?? [];
-      const reply = () => res.end(JSON.stringify({ vectors: paths.map((p) => vec(p.length % 97)), kept: paths.map((_, i) => i) }));
+      imageBatchSizes.push(paths.length);
+      const reply = () => {
+        const vecs = paths.map((p) => vec(p.length % 97));
+        const kept = paths.map((_, i) => i);
+        if (binaryImages && parsed.encoding === "f32b64") {
+          const flat = new Float32Array(vecs.length * vecDim);
+          for (let i = 0; i < vecs.length; i++) flat.set(vecs[i]!, i * vecDim);
+          const b64 = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength).toString("base64");
+          res.end(JSON.stringify({ vectorsB64: b64, dim: vecDim, kept }));
+        } else {
+          res.end(JSON.stringify({ vectors: vecs, kept }));
+        }
+      };
       if (holdImages) releaseImages = reply;
       else reply();
     } else if (req.url === "/train") {
@@ -556,6 +570,41 @@ describe("ml (stub sidecar)", () => {
       await expect.poll(async () => (await ml.status()).embeddingRunning).toBe(false);
       await db.file.deleteMany({ where: { id } });
       fs.rmSync(thumb, { force: true });
+    }
+  });
+
+  it("decodes f32b64 responses and pipelines multi-batch embeddings", async () => {
+    const ids = Array.from({ length: 20 }, (_, i) => `ml-pipe-${String(i).padStart(2, "0")}`);
+    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    for (const id of ids) {
+      const tp = thumbPath(id);
+      fs.mkdirSync(path.dirname(tp), { recursive: true });
+      fs.writeFileSync(tp, "stub thumb");
+    }
+    binaryImages = true;
+    imageBatchSizes = [];
+    try {
+      await ml.enqueueEmbeddings();
+      const rows = await db.fileEmbedding.findMany({
+        where: { fileId: { in: ids }, model: mlModel() },
+        select: { fileId: true, vector: true },
+      });
+      expect(rows).toHaveLength(20);
+      // 20 files with CPU batch size 16 exercises multiple pipelined batches (> old batch size 8).
+      expect(imageBatchSizes.length).toBeGreaterThanOrEqual(2);
+      expect(Math.max(...imageBatchSizes)).toBeGreaterThan(8);
+      expect(Math.max(...imageBatchSizes)).toBeLessThanOrEqual(16);
+      // Verify binary float32 decoding matches the stub's exact vector values.
+      const sample = rows.find((r) => r.fileId === ids[0]!)!;
+      const decoded = new Float32Array(sample.vector.buffer, sample.vector.byteOffset, sample.vector.byteLength / 4);
+      const expected = vec(thumbPath(ids[0]!).length % 97);
+      expect(decoded.length).toBe(vecDim);
+      expect(decoded[0]).toBeCloseTo(expected[0]!, 5);
+      expect(decoded[123]).toBeCloseTo(expected[123]!, 5);
+    } finally {
+      binaryImages = false;
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      for (const id of ids) fs.rmSync(thumbPath(id), { force: true });
     }
   });
 });

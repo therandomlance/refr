@@ -4,7 +4,7 @@ import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import * as config from "refr/server/services/config";
 import { NAV_PAGE_IDS } from "refr/lib/nav";
 import * as auth from "refr/server/services/auth";
-import { scanNow, scanStatus } from "refr/server/services/scanner";
+import { cancelScan, scanNow, scanStatus } from "refr/server/services/scanner";
 import { thumbStatus } from "refr/server/services/thumbs";
 import { colorStatus } from "refr/server/services/colors";
 import { listSnapshots, snapshotDb } from "refr/server/services/backup";
@@ -69,6 +69,8 @@ export const settingsRouter = createTRPCRouter({
     void scanNow();
     return scanStatus();
   }),
+
+  cancelScan: protectedProcedure.mutation(() => cancelScan()),
 
   scanStatus: protectedProcedure.query(() => scanStatus()),
 

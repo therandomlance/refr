@@ -39,7 +39,6 @@ model FilePath {
     mtime  DateTime // stat at scan time — drift detection
     file   File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
-    @@index([fileId])
     @@index([fileId, path])
     @@index([path, fileId])
 }
@@ -129,9 +128,7 @@ model FileMeta {
     exifChecked Boolean   @default(false) // probed for EXIF (backfill runs once per file)
     file        File      @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
-    @@index([favorite])
     @@index([favorite, fileId])
-    @@index([duplicateOf])
     @@index([duplicateOf, dhash, fileId])
 }
 

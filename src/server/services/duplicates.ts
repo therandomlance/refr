@@ -1,6 +1,9 @@
 import "server-only";
 import fsp from "node:fs/promises";
+import os from "node:os";
+import type sharp from "sharp";
 import { db } from "refr/server/db";
+import { mapConcurrent } from "refr/lib/concurrency";
 import { setTags } from "./tags";
 import { thumbPath } from "./thumbs";
 
@@ -24,12 +27,15 @@ const MAX_BUCKET = 400;
 
 // ---------------------------------------------------------------- hashing
 
-/** dHash of an image file: 9×8 grayscale, each bit = left pixel brighter than its right neighbour. */
-export async function dhashOf(file: string): Promise<bigint> {
-  const sharp = (await import("sharp")).default;
-  // Pass bytes rather than a path so libvips's path cache never returns a
-  // pre-regeneration thumbnail after an atomic rename.
-  const px = await sharp(await fsp.readFile(file)).grayscale().resize(9, 8, { fit: "fill" }).raw().toBuffer();
+let sharpPromise: Promise<typeof sharp> | null = null;
+function getSharp() {
+  return (sharpPromise ??= import("sharp").then((m) => m.default));
+}
+
+const DHASH_CONCURRENCY = Math.max(2, Math.min(os.cpus().length, 8));
+
+/** Compute a 64-bit signed dHash from a 9×8 grayscale pixel buffer. */
+export function dhashFromGrayscale9x8(px: Uint8Array): bigint {
   let h = 0n;
   for (let r = 0; r < 8; r++) {
     for (let c = 0; c < 8; c++) {
@@ -37,6 +43,15 @@ export async function dhashOf(file: string): Promise<bigint> {
     }
   }
   return BigInt.asIntN(64, h); // stored as a signed SQLite INTEGER
+}
+
+/** dHash of an image file: 9×8 grayscale, each bit = left pixel brighter than its right neighbour. */
+export async function dhashOf(file: string): Promise<bigint> {
+  const sharp = await getSharp();
+  // Pass bytes rather than a path so libvips's path cache never returns a
+  // pre-regeneration thumbnail after an atomic rename.
+  const px = await sharp(await fsp.readFile(file)).grayscale().resize(9, 8, { fit: "fill" }).raw().toBuffer();
+  return dhashFromGrayscale9x8(px);
 }
 
 type HashWorker = { running: Promise<void> | null; done: number; total: number };
@@ -69,16 +84,21 @@ export function catchUpDhash(): Promise<void> {
       );
       if (rows.length === 0) break;
       after = rows[rows.length - 1]!.id;
-      for (const { id } of rows) {
-        hashWorker.done++;
+      const computed = await mapConcurrent(rows, DHASH_CONCURRENCY, async ({ id }) => {
         const thumb = thumbPath(id);
-        if (!(await fsp.access(thumb).then(() => true, () => false))) continue;
-        try {
-          await storeHash(id, await dhashOf(thumb));
-        } catch {
-          // unreadable thumbnail — leave unhashed
+        let res: { fileId: string; hash: bigint } | null = null;
+        if (await fsp.access(thumb).then(() => true, () => false)) {
+          try {
+            res = { fileId: id, hash: await dhashOf(thumb) };
+          } catch {
+            // unreadable thumbnail — leave unhashed
+          }
         }
-      }
+        hashWorker.done++;
+        return res;
+      });
+      const valid = computed.filter((x): x is { fileId: string; hash: bigint } => x !== null);
+      if (valid.length > 0) await storeHashes(valid);
     }
   })().finally(() => {
     hashWorker.running = null;
@@ -86,11 +106,22 @@ export function catchUpDhash(): Promise<void> {
   return hashWorker.running;
 }
 
+export async function storeHashes(entries: readonly { fileId: string; hash: bigint }[]) {
+  if (entries.length === 0) return;
+  const CHUNK = 250;
+  for (let i = 0; i < entries.length; i += CHUNK) {
+    const batch = entries.slice(i, i + CHUNK);
+    const placeholders = batch.map(() => "(?, ?)").join(",");
+    await db.$executeRawUnsafe(
+      `INSERT INTO FileMeta (fileId, dhash) VALUES ${placeholders}
+       ON CONFLICT (fileId) DO UPDATE SET dhash = excluded.dhash`,
+      ...batch.flatMap((e) => [e.fileId, e.hash]),
+    );
+  }
+}
+
 export async function storeHash(fileId: string, hash: bigint) {
-  await db.$executeRawUnsafe(
-    `INSERT INTO FileMeta (fileId, dhash) VALUES (?, ?) ON CONFLICT (fileId) DO UPDATE SET dhash = excluded.dhash`,
-    fileId, hash,
-  );
+  await storeHashes([{ fileId, hash }]);
 }
 
 // ---------------------------------------------------------------- pairs

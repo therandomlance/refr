@@ -594,6 +594,12 @@ function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onT
       void utils.settings.thumbStatus.invalidate();
     },
   });
+  const cancelScan = api.settings.cancelScan.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: () => {
+      void utils.settings.scanStatus.invalidate();
+    },
+  });
   const status = api.settings.scanStatus.useQuery(undefined, {
     refetchInterval: (q) => (q.state.data?.running ? 2000 : false),
   });
@@ -624,10 +630,19 @@ function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onT
           ))}
         </select>
       </label>
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <button className="btn" onClick={() => scanNow.mutate()} disabled={status.data?.running}>
           {status.data?.running ? "Scanning…" : "Scan now"}
         </button>
+        {status.data?.running && (
+          <button
+            className="btn danger"
+            onClick={() => cancelScan.mutate()}
+            disabled={cancelScan.isPending || status.data.cancelling}
+          >
+            {status.data.cancelling ? "Cancelling…" : "Cancel"}
+          </button>
+        )}
         {status.data?.running && (
           <span className="text-xs text-fg-subtle">
             {status.data.phase} — {status.data.processed}/{status.data.total || "?"}

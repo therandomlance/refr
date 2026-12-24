@@ -1,10 +1,11 @@
 import { describe, expect, it, beforeAll, vi } from "vitest";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { db } from "refr/server/db";
-import { scanNow, purgeOrphans, displayDims } from "refr/server/services/scanner";
+import { cancelScan, scanNow, scanStatus, purgeOrphans, displayDims } from "refr/server/services/scanner";
 import { executeList, pathPrefixWhere } from "refr/server/services/fileQuery";
 import * as config from "refr/server/services/config";
 import { setTags, forFiles } from "refr/server/services/tags";
@@ -164,6 +165,96 @@ describe("scanner", () => {
       read.mockRestore();
     }
     expect(other.scanStatus().running).toBe(false);
+  });
+
+  it("populates dhash and dominant colors inline during single-decode thumbnailing and deduplicates same-batch copies", async () => {
+    const sharp = (await import("sharp")).default;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "refr-scan-inline-"));
+    const subA = path.join(dir, "a");
+    const subB = path.join(dir, "b");
+    fs.mkdirSync(subA, { recursive: true });
+    fs.mkdirSync(subB, { recursive: true });
+    const img1 = path.join(subA, "red.png");
+    const img1Copy = path.join(subB, "red-copy.png");
+    const img2 = path.join(subB, "blue.jpg");
+    const libraries = config.get().libraries;
+    try {
+      const redBuf = await sharp(Buffer.from(
+        '<svg width="100" height="80"><rect width="100" height="80" fill="#dd2222"/><rect x="50" width="50" height="40" fill="#2244dd"/></svg>',
+      )).png().toBuffer();
+      const blueBuf = await sharp(Buffer.from(
+        '<svg width="90" height="60"><rect width="90" height="60" fill="#1188ee"/><rect y="30" width="90" height="30" fill="#22cc44"/></svg>',
+      )).jpeg().toBuffer();
+      const tOld = new Date("2023-01-01T00:00:00.000Z");
+      const tNew = new Date("2024-05-01T00:00:00.000Z");
+      fs.writeFileSync(img1, redBuf);
+      fs.writeFileSync(img1Copy, redBuf);
+      fs.writeFileSync(img2, blueBuf);
+      fs.utimesSync(img1, tOld, tOld);
+      fs.utimesSync(img1Copy, tNew, tNew);
+
+      const id1 = hashOf(img1);
+      const id2 = hashOf(img2);
+      config.patch({ libraries: [dir] });
+      await scanNow();
+      await vi.waitFor(() => expect(thumbStatus().running).toBe(false));
+
+      // Duplicate files in the same batch collapse onto one File row with max mtime and both paths.
+      const f1 = await db.file.findUnique({ where: { id: id1 }, include: { paths: true, meta: true, colors: true } });
+      expect(f1).not.toBeNull();
+      expect(f1!.mtime.getTime()).toBe(tNew.getTime());
+      expect(f1!.paths.map((p) => p.path).sort()).toEqual([img1, img1Copy].sort());
+      // Inline single-decode thumbnailing populates dHash + dominant colors without separate catch-up passes.
+      expect(f1!.meta?.dhash).not.toBeNull();
+      expect(f1!.colors.length).toBeGreaterThan(0);
+
+      const f2 = await db.file.findUnique({ where: { id: id2 }, include: { meta: true, colors: true } });
+      expect(f2?.meta?.dhash).not.toBeNull();
+      expect((f2?.colors.length ?? 0)).toBeGreaterThan(0);
+
+      await db.file.deleteMany({ where: { id: { in: [id1, id2] } } });
+      fs.rmSync(thumbPath(id1), { force: true });
+      fs.rmSync(thumbPath(id2), { force: true });
+    } finally {
+      config.patch({ libraries });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels an in-flight scan cleanly and allows subsequent scans to run", async () => {
+    expect(cancelScan()).toMatchObject({ running: false, cancelling: false });
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "refr-scan-cancel-"));
+    const file = path.join(dir, "never-indexed.jpg");
+    fs.writeFileSync(file, "should-not-index-when-cancelled");
+    const id = hashOf(file);
+    const libraries = config.get().libraries;
+    config.patch({ libraries: [dir] });
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const read = vi.spyOn(db.filePath, "findMany").mockReturnValueOnce(gate.then(() => []) as ReturnType<typeof db.filePath.findMany>);
+    try {
+      const run = scanNow();
+      await expect.poll(() => read.mock.calls.length).toBe(1);
+      const afterCancel = cancelScan();
+      expect(afterCancel).toMatchObject({ running: true, cancelling: true, phase: "cancelling" });
+      release();
+      await run;
+
+      expect(scanStatus()).toMatchObject({ running: false, cancelling: false });
+      expect(await db.file.findUnique({ where: { id } })).toBeNull();
+
+      // A follow-up scan runs normally after cancellation.
+      await scanNow();
+      expect(await db.file.findUnique({ where: { id } })).not.toBeNull();
+    } finally {
+      read.mockRestore();
+      config.patch({ libraries });
+      await db.file.deleteMany({ where: { id } });
+      fs.rmSync(thumbPath(id), { force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

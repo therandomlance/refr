@@ -149,6 +149,10 @@ export async function registerNode() {
     await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "FileMeta_duplicateOf_fileId_idx"`);
     await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "VisualClusterMember_clusterId_rank_idx"`);
     await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "File_mediaType_idx"`);
+    // mirrors prisma/migrations/20261224110000_drop_redundant_scan_indexes
+    await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "FilePath_fileId_idx"`);
+    await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "FileMeta_favorite_idx"`);
+    await db.$executeRawUnsafe(`DROP INDEX IF EXISTS "FileMeta_duplicateOf_idx"`);
   } catch (e) {
     console.error("[schema] perf_indexes fallback failed:", e instanceof Error ? e.message : e);
   }
