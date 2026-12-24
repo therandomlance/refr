@@ -9,7 +9,7 @@ import { useViewerList } from "./viewer-store";
 import { TagInput } from "./tag-input";
 import { ConfirmDialog } from "./dialog";
 import { formatDuration } from "./media-grid";
-import { usePersistentBoolean } from "refr/lib/persistent-state";
+import { usePersistentBoolean, usePersistentStringSet } from "refr/lib/persistent-state";
 import { useTagEdit } from "./tag-actions";
 import { useActionFeedback } from "./action-feedback";
 import { copyText } from "refr/lib/clipboard";
@@ -57,7 +57,9 @@ export function Viewer({
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [studyMenuOpen, setStudyMenuOpen] = useState(false);
   const [uiHidden, setUiHidden] = useState(false);
-  const [collapsedSuggestRoots, setCollapsedSuggestRoots] = useState<Record<string, boolean>>({});
+  const [collapsedSuggestRoots, setCollapsedSuggestRoots] = usePersistentStringSet(
+    "refr:viewer-suggest-collapsed",
+  );
 
   const isPhone = useMediaQuery(NARROW_MEDIA_QUERY);
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
@@ -728,7 +730,7 @@ export function Viewer({
                 <div className="flex flex-col gap-3">
                   {groups.map((group) => {
                     const key = group.root ?? "__other__";
-                    const collapsed = Boolean(collapsedSuggestRoots[key]);
+                    const collapsed = collapsedSuggestRoots.has(key);
                     const label = group.root ?? "Other";
                     const renderChips = () => (
                       <div className="flex flex-wrap gap-1.5">
@@ -759,7 +761,12 @@ export function Viewer({
                           className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-fg-muted hover:text-fg"
                           aria-expanded={!collapsed}
                           onClick={() =>
-                            setCollapsedSuggestRoots((prev) => ({ ...prev, [key]: !prev[key] }))
+                            setCollapsedSuggestRoots((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(key)) next.delete(key);
+                              else next.add(key);
+                              return next;
+                            })
                           }
                         >
                           <Icon name={collapsed ? "right" : "down"} size={12} />
