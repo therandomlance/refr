@@ -47,7 +47,7 @@ function TagPath({ tag }: { tag: string }) {
 /**
  * Settings → Tags: many → one split-pane editor for implications
  * (`[triggers] ⇒ implied`) and aliases (`[shorthands] → target`).
- * Left column holds the many source items; right column selects the target tag.
+ * Left column selects the implied/target tag; right column lists its triggers/shorthands.
  */
 export function TagRulesEditor() {
   const utils = api.useUtils();
@@ -309,97 +309,7 @@ export function TagRulesEditor() {
       </div>
 
       <div className="tag-rules-split">
-        {/* Left column: MANY sources (triggers or shorthands) → right column's ONE target */}
-        <div className="tag-rules-sources">
-          <div className="tag-rules-pane-head">
-            <span className="tag-rules-pane-title">
-              {active ? (
-                <>
-                  <span className="text-fg-subtle" aria-hidden="true">{isImp ? "⇒" : "→"}</span>
-                  <TagPath tag={active.target} />
-                </>
-              ) : (
-                isImp ? "Triggers" : "Shorthands"
-              )}
-            </span>
-          </div>
-
-          {active ? (
-            <>
-              <form
-                className="tag-rules-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  submitSource(sourceDraft);
-                }}
-              >
-                <div ref={sourceInputWrapRef} className="tag-rules-form-field">
-                  {isImp ? (
-                    <TagInput
-                      key={`src-${tab}-${active.target}-${sourceGen}`}
-                      keepOnCommit
-                      placeholder="Add trigger tag…"
-                      onRawChange={setSourceDraft}
-                      onCommit={(raw, suggestion) => submitSource(raw, suggestion)}
-                    />
-                  ) : (
-                    <input
-                      className="input"
-                      placeholder="Add shorthand…"
-                      aria-label="Add shorthand"
-                      value={sourceDraft}
-                      onChange={(e) => setSourceDraft(e.target.value)}
-                    />
-                  )}
-                </div>
-                <button type="submit" className="btn sm" disabled={!sourceDraft.trim()}>
-                  Add
-                </button>
-              </form>
-
-              {activeProblems.length > 0 && (
-                <div role="alert" className="border-b border-line px-3 py-2 text-xs text-danger">
-                  {activeProblems.map((p) => <p key={p}>{p}</p>)}
-                </div>
-              )}
-
-              <div className="tag-rules-source-list scroll-thin">
-                {active.items.length > 0 ? (
-                  active.items.map((item) => (
-                    <div key={item} className="tag-rules-source-row">
-                      {isImp ? <TagPath tag={item} /> : <span className="tag-rules-code">{item}</span>}
-                      <button
-                        type="button"
-                        className="tag-rules-del"
-                        aria-label={`Remove ${item}`}
-                        title="Remove"
-                        onClick={() =>
-                          setPendingRemoval(
-                            isImp
-                              ? { kind: "implication-trigger", trigger: item, implied: active.target }
-                              : { kind: "alias-shorthand", from: item, target: active.target },
-                          )
-                        }
-                      >
-                        <Icon name="close" size={14} />
-                      </button>
-                    </div>
-                  ))
-                ) : (
-                  <p className="tag-rules-empty">
-                    {isImp ? "No trigger tags yet." : "No shorthands yet."}
-                  </p>
-                )}
-              </div>
-            </>
-          ) : (
-            <p className="tag-rules-empty">
-              {isImp ? "Add an implied tag to get started." : "Add a target tag to get started."}
-            </p>
-          )}
-        </div>
-
-        {/* Right column: ONE implied / target tag selector */}
+        {/* Left column: implied / target tag selector */}
         <div className="tag-rules-targets">
           <div className="tag-rules-pane-head">
             <span className="tag-rules-pane-title">
@@ -484,6 +394,89 @@ export function TagRulesEditor() {
               <p className="tag-rules-empty">{query ? "No matches." : "None yet."}</p>
             )}
           </div>
+        </div>
+
+        {/* Right column: triggers or shorthands for the selected tag */}
+        <div className="tag-rules-sources">
+          <div className="tag-rules-pane-head">
+            <span className="tag-rules-pane-title">
+              {active ? <TagPath tag={active.target} /> : isImp ? "Triggers" : "Shorthands"}
+            </span>
+          </div>
+
+          {active ? (
+            <>
+              <form
+                className="tag-rules-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitSource(sourceDraft);
+                }}
+              >
+                <div ref={sourceInputWrapRef} className="tag-rules-form-field">
+                  {isImp ? (
+                    <TagInput
+                      key={`src-${tab}-${active.target}-${sourceGen}`}
+                      keepOnCommit
+                      placeholder="Add trigger tag…"
+                      onRawChange={setSourceDraft}
+                      onCommit={(raw, suggestion) => submitSource(raw, suggestion)}
+                    />
+                  ) : (
+                    <input
+                      className="input"
+                      placeholder="Add shorthand…"
+                      aria-label="Add shorthand"
+                      value={sourceDraft}
+                      onChange={(e) => setSourceDraft(e.target.value)}
+                    />
+                  )}
+                </div>
+                <button type="submit" className="btn sm" disabled={!sourceDraft.trim()}>
+                  Add
+                </button>
+              </form>
+
+              {activeProblems.length > 0 && (
+                <div role="alert" className="border-b border-line px-3 py-2 text-xs text-danger">
+                  {activeProblems.map((p) => <p key={p}>{p}</p>)}
+                </div>
+              )}
+
+              <div className="tag-rules-source-list scroll-thin">
+                {active.items.length > 0 ? (
+                  active.items.map((item) => (
+                    <div key={item} className="tag-rules-source-row">
+                      {isImp ? <TagPath tag={item} /> : <span className="tag-rules-code">{item}</span>}
+                      <button
+                        type="button"
+                        className="tag-rules-del"
+                        aria-label={`Remove ${item}`}
+                        title="Remove"
+                        onClick={() =>
+                          setPendingRemoval(
+                            isImp
+                              ? { kind: "implication-trigger", trigger: item, implied: active.target }
+                              : { kind: "alias-shorthand", from: item, target: active.target },
+                          )
+                        }
+                      >
+                        <Icon name="close" size={14} />
+                      </button>
+                    </div>
+                  ))
+                ) : (
+                  <p className="tag-rules-empty">
+                    {isImp ? "No trigger tags yet." : "No shorthands yet."}
+                  </p>
+                )}
+              </div>
+            </>
+          ) : (
+            <p className="tag-rules-empty">
+              {isImp ? "Add an implied tag to get started." : "Add a target tag to get started."}
+            </p>
+          )}
         </div>
       </div>
 
