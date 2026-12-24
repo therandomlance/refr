@@ -8,7 +8,19 @@ import { makeToken, resolveTagAliases } from "refr/server/services/search";
 import { searchRouter } from "refr/server/api/routers/search";
 import { mainTimelineWhere } from "refr/server/services/fileQuery";
 import * as config from "refr/server/services/config";
-import { expandImplications, resolveAlias, sanitizeRules, validateRules, type TagRules } from "refr/lib/tag-rules";
+import {
+  addImplication,
+  expandImplications,
+  groupAliasesByTarget,
+  groupImplicationsByImplied,
+  removeAliasTarget,
+  removeImplication,
+  removeImpliedTarget,
+  resolveAlias,
+  sanitizeRules,
+  validateRules,
+  type TagRules,
+} from "refr/lib/tag-rules";
 
 // tag-rules.json is global to the shared test data dir: every test here leaves
 // it removed so other suites' setTags calls see no rules.
@@ -53,6 +65,40 @@ describe("tag rules (pure)", () => {
     );
     expect(out.map((t) => t.tag)).toEqual(["reference/figure/arms", "fig*", "tagged:no", "suggest:reference/figure"]);
     expect(out[0]!.negate).toBe(true);
+  });
+
+  it("groups and mutates implications and aliases as many → one", () => {
+    let r = rules({
+      aliases: { fig: "reference/figure", f: "reference/figure", bg: "env/bg" },
+      implications: {
+        "artwork/fanart/zootopia": ["artwork/furry"],
+        "artwork/fanart/beastars": ["artwork/furry", "medium/manga"],
+      },
+    });
+    expect(groupImplicationsByImplied(r.implications)).toEqual([
+      { implied: "artwork/furry", triggers: ["artwork/fanart/beastars", "artwork/fanart/zootopia"] },
+      { implied: "medium/manga", triggers: ["artwork/fanart/beastars"] },
+    ]);
+    expect(groupAliasesByTarget(r.aliases)).toEqual([
+      { target: "env/bg", shorthands: ["bg"] },
+      { target: "reference/figure", shorthands: ["f", "fig"] },
+    ]);
+
+    r = addImplication(r, "artwork/fanart/bna", "artwork/furry");
+    expect(groupImplicationsByImplied(r.implications)[0]!.triggers).toEqual([
+      "artwork/fanart/beastars",
+      "artwork/fanart/bna",
+      "artwork/fanart/zootopia",
+    ]);
+
+    r = removeImplication(r, "artwork/fanart/zootopia", "artwork/furry");
+    expect(r.implications["artwork/fanart/zootopia"]).toBeUndefined();
+
+    r = removeImpliedTarget(r, "artwork/furry");
+    expect(r.implications).toEqual({ "artwork/fanart/beastars": ["medium/manga"] });
+
+    r = removeAliasTarget(r, "reference/figure");
+    expect(r.aliases).toEqual({ bg: "env/bg" });
   });
 });
 

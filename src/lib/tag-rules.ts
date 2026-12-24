@@ -113,3 +113,77 @@ export function rewriteRuleTags(rules: TagRules, map: (name: string) => string):
   }
   return sanitizeRules({ aliases, implications });
 }
+
+/** Group implications as many triggers → one implied tag, sorted alphabetically. */
+export function groupImplicationsByImplied(
+  implications: Record<string, string[]>,
+): { implied: string; triggers: string[] }[] {
+  const byImplied = new Map<string, string[]>();
+  for (const [trigger, list] of Object.entries(implications)) {
+    for (const implied of list) {
+      const group = byImplied.get(implied);
+      if (group) group.push(trigger);
+      else byImplied.set(implied, [trigger]);
+    }
+  }
+  return [...byImplied.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([implied, triggers]) => ({
+      implied,
+      triggers: triggers.sort((a, b) => a.localeCompare(b)),
+    }));
+}
+
+/** Group aliases as many shorthands → one target tag, sorted alphabetically. */
+export function groupAliasesByTarget(
+  aliases: Record<string, string>,
+): { target: string; shorthands: string[] }[] {
+  const byTarget = new Map<string, string[]>();
+  for (const [from, to] of Object.entries(aliases)) {
+    const group = byTarget.get(to);
+    if (group) group.push(from);
+    else byTarget.set(to, [from]);
+  }
+  return [...byTarget.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([target, shorthands]) => ({
+      target,
+      shorthands: shorthands.sort((a, b) => a.localeCompare(b)),
+    }));
+}
+
+export function addImplication(rules: TagRules, trigger: string, implied: string): TagRules {
+  const t = normalize(trigger);
+  const i = normalize(implied);
+  if (!t || !i) return rules;
+  const current = rules.implications[t] ?? [];
+  if (current.includes(i)) return rules;
+  return { ...rules, implications: { ...rules.implications, [t]: [...current, i] } };
+}
+
+export function removeImplication(rules: TagRules, trigger: string, implied: string): TagRules {
+  const current = rules.implications[trigger];
+  if (!current) return rules;
+  const nextList = current.filter((x) => x !== implied);
+  const next = { ...rules.implications };
+  if (nextList.length === 0) delete next[trigger];
+  else next[trigger] = nextList;
+  return { ...rules, implications: next };
+}
+
+export function removeImpliedTarget(rules: TagRules, implied: string): TagRules {
+  const next: Record<string, string[]> = {};
+  for (const [trigger, list] of Object.entries(rules.implications)) {
+    const kept = list.filter((x) => x !== implied);
+    if (kept.length > 0) next[trigger] = kept;
+  }
+  return { ...rules, implications: next };
+}
+
+export function removeAliasTarget(rules: TagRules, target: string): TagRules {
+  const next: Record<string, string> = {};
+  for (const [from, to] of Object.entries(rules.aliases)) {
+    if (to !== target) next[from] = to;
+  }
+  return { ...rules, aliases: next };
+}
