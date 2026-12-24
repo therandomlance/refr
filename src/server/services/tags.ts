@@ -99,13 +99,16 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
         });
       }
     }
+    const removedNames: string[] = [];
     for (const name of remove) {
       const n = normalize(name);
       if (!presentNames.has(n)) continue;
       await tx.fileTag.deleteMany({
         where: { fileId: { in: fileIds }, tag: { name: n } },
       });
+      removedNames.push(n);
     }
+    if (removedNames.length > 0) await pruneUnusedTags(tx, removedNames);
     const after = await namesFor(tx, fileIds);
     return [...before].flatMap(([fileId, tags]) => {
       const next = after.get(fileId)!;
@@ -127,18 +130,41 @@ export async function undoTags(changes: TagChange[]): Promise<void> {
         throw new TagUndoConflict(`Cannot undo tag change for ${change.fileId}: its tags have changed since the operation.`);
       }
     }
+    const removedNames: string[] = [];
     for (const change of changes) {
+      const beforeSet = new Set(change.before);
+      for (const name of change.after) {
+        if (!beforeSet.has(name)) removedNames.push(name);
+      }
       await tx.fileTag.deleteMany({ where: { fileId: change.fileId } });
       for (const name of change.before) {
         const tag = await tx.tag.upsert({ where: { name }, create: { name }, update: {} });
         await tx.fileTag.create({ data: { fileId: change.fileId, tagId: tag.id } });
       }
     }
+    if (removedNames.length > 0) await pruneUnusedTags(tx, removedNames);
   });
   await invalidateTagsForChanges(changes.map((c) => ({ fileId: c.fileId, before: c.after, after: c.before })));
 }
 
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => "\\" + c);
+
+/** Delete Tag rows (cascading TagVector/TagClassifier) once no file carries
+ *  them directly or through a descendant, so removed typos don't linger. */
+async function pruneUnusedTags(tx: Prisma.TransactionClient, names: Iterable<string>) {
+  const candidates = [...new Set([...names].flatMap((n) => ancestors(n)))];
+  for (const name of candidates) {
+    const rows = await tx.$queryRawUnsafe<{ hit: number }[]>(
+      `SELECT 1 AS hit FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+       WHERE t.name = ? OR t.name LIKE ? ESCAPE '\\' LIMIT 1`,
+      name,
+      escapeLike(name) + "/%",
+    );
+    if (rows.length === 0) {
+      await tx.tag.deleteMany({ where: { name } });
+    }
+  }
+}
 
 /** ✕ suggestion denials are keyed by tag *name* (any tree node, Tag row or
  *  not), so tag renames/merges must carry them along. `rewrite` maps an old

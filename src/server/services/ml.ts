@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { db } from "refr/server/db";
-import { forFiles } from "./tags";
+import { forFiles, tree } from "./tags";
 import * as config from "./config";
 import { paths } from "./dataDir";
 import { thumbPath, hasThumb, thumbStatus } from "./thumbs";
@@ -1214,16 +1214,22 @@ type MatrixRow = { name: string; vector: Float32Array; bias?: number };
 
 async function tagMatrix(): Promise<MatrixRow[]> {
   const modelId = currentModelId();
+  // Only suggest tags currently attached to at least one file (directly or via a
+  // descendant) so orphaned Tag rows from removed typos / deleted files never surface.
+  const active = new Set((await tree()).map((t) => t.name));
+  if (active.size === 0) return [];
   const include = { tag: { select: { name: true } } };
   const rows = new Map<number, MatrixRow>();
   for (const r of await db.tagVector.findMany({ where: { model: vectorParams(modelId).key }, include })) {
-    rows.set(r.tagId, { name: r.tag.name, vector: toVec(r.vector) });
+    if (active.has(r.tag.name)) rows.set(r.tagId, { name: r.tag.name, vector: toVec(r.vector) });
   }
   if (classifierEnabled()) {
     const trained = await db.tagClassifier.findMany({
       where: { variant: classifierVariant(), model: modelId, weights: { not: null }, bias: { not: null } }, include,
     });
-    for (const r of trained) rows.set(r.tagId, { name: r.tag.name, vector: toVec(r.weights!), bias: r.bias! });
+    for (const r of trained) {
+      if (active.has(r.tag.name)) rows.set(r.tagId, { name: r.tag.name, vector: toVec(r.weights!), bias: r.bias! });
+    }
   }
   // ponytail: partial suggestions until the next query; add completion-driven refetch if live refresh matters.
   void enqueueTagVectors();

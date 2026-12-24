@@ -96,6 +96,35 @@ describe("tags", () => {
     expect(await tagNamesOf("t1")).toEqual(before);
     expect(await tagNamesOf("t2")).toContain("later");
   });
+
+  it("prunes unused Tag rows on remove and undo, while keeping parent rows with active descendants", async () => {
+    const id = "prune-tag-file";
+    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    try {
+      // removing the last file link deletes the Tag row
+      await setTags([id], ["typo/mistake"], []);
+      expect(await db.tag.findUnique({ where: { name: "typo/mistake" } })).not.toBeNull();
+      await setTags([id], [], ["typo/mistake"]);
+      expect(await db.tag.findUnique({ where: { name: "typo/mistake" } })).toBeNull();
+
+      // undoing a newly added typo tag also prunes it
+      const { changes } = await setTags([id], ["typo/undone"], []);
+      expect(await db.tag.findUnique({ where: { name: "typo/undone" } })).not.toBeNull();
+      await undoTags(changes);
+      expect(await db.tag.findUnique({ where: { name: "typo/undone" } })).toBeNull();
+
+      // parent Tag row stays alive as long as a descendant still has files
+      await setTags([id], ["keepparent"], []);
+      await setTags([id], ["keepparent/child"], []);
+      expect(await db.tag.findUnique({ where: { name: "keepparent" } })).not.toBeNull();
+      await setTags([id], [], ["keepparent/child"]);
+      expect(await db.tag.findUnique({ where: { name: "keepparent/child" } })).toBeNull();
+      expect(await db.tag.findUnique({ where: { name: "keepparent" } })).toBeNull();
+    } finally {
+      await db.file.deleteMany({ where: { id } });
+      await db.tag.deleteMany({ where: { name: { in: ["typo/mistake", "typo/undone", "keepparent", "keepparent/child"] } } });
+    }
+  });
 });
 
 describe("tag tree concurrent loads", () => {

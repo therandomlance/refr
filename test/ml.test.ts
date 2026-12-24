@@ -180,8 +180,9 @@ describe("ml (stub sidecar)", () => {
     expect(out.every((s) => s.tag !== "mltag" && s.tag !== "other")).toBe(true);
   });
 
-  it("suggestTagGroupsForFile groups suggestions by top-level tag with per-group limits", async () => {
+  it("suggestTagGroupsForFile groups suggestions by top-level tag with per-group limits and skips unused tags", async () => {
     const id = "grp-img";
+    const otherId = "grp-img-other";
     const names = [
       "grp-art",
       "grp-art/a",
@@ -191,14 +192,24 @@ describe("ml (stub sidecar)", () => {
       "grp-ref/hand",
       "grp-flat",
     ];
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    const orphanName = "grp-typo/deleted";
+    await db.file.createMany({
+      data: [
+        { id, size: 1, mtime: new Date(), mediaType: "image" },
+        { id: otherId, size: 1, mtime: new Date(), mediaType: "image" },
+      ],
+    });
     await db.fileEmbedding.create({
       data: { fileId: id, vector: Buffer.from(new Float32Array(vec(11)).buffer), model: mlModel() },
     });
     try {
       await setTags([id], ["grp-ref/pose"], []);
+      await setTags([otherId], names, []);
+      // simulate a leftover orphaned Tag + TagVector with 0 files
+      const orphan = await db.tag.upsert({ where: { name: orphanName }, create: { name: orphanName }, update: {} });
+      await ml.tagVector(orphan.id);
       for (const name of names) {
-        const tag = await db.tag.upsert({ where: { name }, create: { name }, update: {} });
+        const tag = await db.tag.findUniqueOrThrow({ where: { name } });
         await ml.tagVector(tag.id);
       }
       const groups = await ml.suggestTagGroupsForFile(id, 2);
@@ -212,13 +223,14 @@ describe("ml (stub sidecar)", () => {
       expect(ref!.tags.map((t) => t.tag)).toEqual(["grp-ref/hand"]);
       expect(flat).toBeDefined();
       expect(flat!.tags.some((t) => t.tag === "grp-flat")).toBe(true);
+      expect(groups.some((g) => g.root === "grp-typo" || g.tags.some((t) => t.tag === orphanName))).toBe(false);
       // named roots sorted alphabetically, null ("Other") last
       const roots = groups.map((g) => g.root);
       expect(roots.indexOf("grp-art")).toBeLessThan(roots.indexOf("grp-ref"));
       expect(roots[roots.length - 1]).toBeNull();
     } finally {
-      await db.file.deleteMany({ where: { id } });
-      await db.tag.deleteMany({ where: { name: { in: names } } });
+      await db.file.deleteMany({ where: { id: { in: [id, otherId] } } });
+      await db.tag.deleteMany({ where: { name: { in: [...names, orphanName] } } });
     }
   });
 
@@ -456,10 +468,16 @@ describe("ml (stub sidecar)", () => {
     config.patch({ ml: { model: "ViT-B-32" } });
     const model = mlModel();
     const id = "ml-dim-512";
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    const otherId = "ml-dim-512-other";
+    await db.file.createMany({
+      data: [
+        { id, size: 1, mtime: new Date(), mediaType: "image" },
+        { id: otherId, size: 1, mtime: new Date(), mediaType: "image" },
+      ],
+    });
     await db.fileEmbedding.create({ data: { fileId: id, vector: Buffer.from(new Float32Array(vec(13, 512)).buffer), model } });
     await setTags([id], ["dim512a"], []);
-    await db.tag.create({ data: { name: "dim512b" } });
+    await setTags([otherId], ["dim512b"], []);
     try {
       const tv = await ml.tagVectorByName("dim512a");
       expect(tv).not.toBeNull();
@@ -472,7 +490,7 @@ describe("ml (stub sidecar)", () => {
     } finally {
       vecDim = 768;
       config.patch({ ml: { model: prevModel } });
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { id: { in: [id, otherId] } } });
       await db.tag.deleteMany({ where: { name: { in: ["dim512a", "dim512b"] } } });
     }
   });
