@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined }));
+const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
 // Capture the rendered control to exercise its async handler without a DOM dependency.
 vi.mock("react/jsx-dev-runtime", async (original) => {
   const runtime = await original<typeof import("react/jsx-dev-runtime")>();
@@ -23,10 +23,20 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("refr/app/_components/viewer", () => ({ Viewer: () => null }));
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: ({ count }: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 300, size: 300 })),
-    getTotalSize: () => count * 300, measureElement: vi.fn(),
-  }),
+  useVirtualizer: ({ count, estimateSize }: { count: number; estimateSize?: (index: number) => number }) => {
+    state.rowSizes = Array.from({ length: count }, (_, index) => estimateSize?.(index) ?? 300);
+    let start = 0;
+    const items = state.rowSizes.map((size, index) => {
+      const item = { index, key: index, start, size };
+      start += size;
+      return item;
+    });
+    return {
+      getVirtualItems: () => items,
+      getTotalSize: () => start,
+      measureElement: vi.fn(),
+    };
+  },
 }));
 vi.mock("refr/trpc/react", () => {
   const file = { id: "ui1", mediaType: "image", width: 100, height: 100, duration: null, mtime: 0, tags: ["reference/pose"] };
@@ -148,7 +158,8 @@ it.each(["search", "ids"] as const)("keeps the existing select-all behavior outs
 it("renders separate keyboard controls and distinguishes failed queries from empty lists", () => {
   const props = { source: { kind: "ids" as const, ids: ["ui1"] }, selection: new Set<string>(), onSelectionChange: vi.fn(), onContextMenu: vi.fn() };
   const grid = renderToStaticMarkup(createElement(MediaGrid, props));
-  expect(grid).toContain("padding:3px 0 7px"); // 10px between images, matching horizontal padding + gap
+  expect(state.rowSizes).toEqual([310]); // 300px row + 10px between images, matching horizontal padding + gap
+  expect(grid).toContain("padding:0 3px;transform:translate3d(0px, 3px, 0)");
   for (const name of ["Open image 1", "Select image 1", "Actions for image 1"]) expect(grid).toContain(`aria-label="${name}"`);
   expect(grid).not.toMatch(/<button[^>]*>(?:(?!<\/button>)[\s\S])*<button/);
   const tree = renderToStaticMarkup(createElement(Tree, {
@@ -181,6 +192,21 @@ it("hides reviewed thumbnails and restores their original layout on undo", () =>
   expect(hidden).not.toContain('aria-label="Open image 1"');
   const restored = renderToStaticMarkup(createElement(MediaGrid, { ...props, hiddenIds: new Set<string>() }));
   expect(restored).toBe(shown);
+
+  // Hiding the first tile shifts surviving flat tiles left via transform without nesting row wrappers
+  state.extraFiles = true;
+  try {
+    const multiProps = { source: { kind: "ids" as const, ids: ["ui1", "ui2", "ui3"] }, selection: new Set<string>(), onSelectionChange: vi.fn() };
+    const beforeHide = renderToStaticMarkup(createElement(MediaGrid, multiProps));
+    const afterHide = renderToStaticMarkup(createElement(MediaGrid, { ...multiProps, hiddenIds: new Set(["ui1"]) }));
+    expect(beforeHide).toContain('transform:translate3d(310px, 3px, 0)');
+    expect(afterHide).toContain('transform:translate3d(0px, 3px, 0)');
+    expect(afterHide).not.toContain('data-file-id="ui1"');
+    expect(afterHide).toContain('data-file-id="ui2"');
+    expect(afterHide).toContain('data-file-id="ui3"');
+  } finally {
+    state.extraFiles = false;
+  }
 });
 
 it.each(["ids", "search"] as const)("shifts fixed-height thumbnails and restores them on undo (%s)", (kind) => {

@@ -17,10 +17,17 @@ export function usePersistentBoolean(
       if (stored !== null) setValue(stored === "1");
     } catch { /* storage unavailable */ }
   }, [key]);
-  useEffect(() => {
-    try { localStorage.setItem(key, value ? "1" : "0"); } catch { /* ignore */ }
-  }, [key, value]);
-  return [value, setValue] as const;
+  const update = useCallback(
+    (v: boolean | ((prev: boolean) => boolean)) => {
+      setValue((prev) => {
+        const next = typeof v === "function" ? v(prev) : v;
+        try { localStorage.setItem(key, next ? "1" : "0"); } catch { /* ignore */ }
+        return next;
+      });
+    },
+    [key],
+  );
+  return [value, update] as const;
 }
 
 /** A number that persists across reloads in localStorage (same contract as
@@ -39,10 +46,14 @@ export function usePersistentNumber(
       if (Number.isFinite(stored) && stored >= min && stored <= max) setValue(stored);
     } catch { /* storage unavailable */ }
   }, [key, min, max]);
-  useEffect(() => {
-    try { localStorage.setItem(key, String(value)); } catch { /* ignore */ }
-  }, [key, value]);
-  return [value, setValue] as const;
+  const update = useCallback(
+    (next: number) => {
+      setValue(next);
+      try { localStorage.setItem(key, String(next)); } catch { /* ignore */ }
+    },
+    [key],
+  );
+  return [value, update] as const;
 }
 
 /** A string enum/value that persists across reloads in localStorage (SSR-safe).

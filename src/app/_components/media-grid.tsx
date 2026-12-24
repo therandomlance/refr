@@ -508,20 +508,24 @@ export function MediaGrid({
     });
   }, [visibleItems, effectiveLayout, isSquare, isNarrow, timelineMode, timelineLayout, width, rowH, tileGap, sort, grouping, source.kind]);
 
-  // vertical: assign each item to the shortest column
+  // vertical: assign each item to the shortest column, kept as one flat list
+  // keyed by file id so hiding/removing a tile shifts survivors across columns
+  // via transform without unmounting their <img> elements.
   const colWidth = Math.round(rowH * 1.3);
   const colCount = Math.max(1, Math.floor((width - 36) / (colWidth + tileGap)));
-  const columns = useMemo(() => {
-    if (effectiveLayout !== "vertical") return [];
+  const masonry = useMemo(() => {
+    if (effectiveLayout !== "vertical") {
+      return { items: [] as { file: FileSummary; left: number; top: number; height: number }[], height: 0 };
+    }
     const heights = new Array<number>(colCount).fill(0);
-    const cols: { file: FileSummary; top: number; height: number }[][] = Array.from({ length: colCount }, () => []);
+    const positioned: { file: FileSummary; left: number; top: number; height: number }[] = [];
     for (const f of visibleItems) {
       const c = heights.indexOf(Math.min(...heights));
       const h = colWidth / aspectOf(f);
-      cols[c]!.push({ file: f, top: heights[c]!, height: h });
+      positioned.push({ file: f, left: c * (colWidth + tileGap), top: heights[c]!, height: h });
       heights[c]! += h + tileGap;
     }
-    return cols;
+    return { items: positioned, height: Math.max(0, ...heights) };
   }, [visibleItems, effectiveLayout, colCount, colWidth, tileGap]);
 
   // ---------------- virtualization
@@ -1337,8 +1341,47 @@ export function MediaGrid({
         )}
         {effectiveLayout !== "vertical" && rows.length > 0 && (
           <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
-            {rowVirtualizer.getVirtualItems().map((vr) => {
+            {rowVirtualizer.getVirtualItems().flatMap((vr) => {
               const row = rows[vr.index]!;
+              if (row.type === "tiles") {
+                // Render tiles as flat direct children keyed by file id so hiding a
+                // tile shifts surviving thumbnails (including across row wraps) via
+                // transform without unmounting/reloading their <img> elements.
+                const avail = isSquare ? width - squareEdgePad(isNarrow) : width - 36;
+                const y = vr.start - headerHeight + pad;
+                const groups = chunkGroups(row.files, row.groupSizes);
+                const groupGap = row.groupSizes ? PACK_GAP : tileGap;
+                let x = 0;
+                const out: React.ReactNode[] = [];
+                for (let gi = 0; gi < groups.length; gi++) {
+                  const gf = groups[gi]!;
+                  if (gi > 0) x += groupGap;
+                  for (let fi = 0; fi < gf.length; fi++) {
+                    const f = gf[fi]!;
+                    if (fi > 0) x += tileGap;
+                    const w = tileWidth(f, row.height, avail, isSquare, isNarrow);
+                    const left = x;
+                    x += w;
+                    out.push(
+                      <div
+                        key={`tile:${f.id}`}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: w,
+                          height: row.height,
+                          padding: `0 ${pad}px`,
+                          transform: `translate3d(${left}px, ${y}px, 0)`,
+                        }}
+                      >
+                        {renderTileSized(f)}
+                      </div>,
+                    );
+                  }
+                }
+                return out;
+              }
               return (
                 <div
                   key={vr.key}
@@ -1351,7 +1394,6 @@ export function MediaGrid({
                     width: "100%",
                     transform: `translateY(${vr.start - headerHeight}px)`,
                     height: timelineMode ? vr.size : undefined,
-                    padding: row.type === "tiles" ? `${pad}px 0 ${pad + tileGap}px` : undefined,
                   }}
                 >
                   {row.type === "placeholder" ? (
@@ -1363,7 +1405,7 @@ export function MediaGrid({
                         </> : "Loading images…"}
                       </div>
                     </div>
-                  ) : row.type === "header" ? (
+                  ) : (
                     <div className="ghead" style={{ gap: PACK_GAP }}>
                       {row.segs.map((s, i) => (
                         <div key={i} className="gseg" style={s.width ? { width: s.width, flex: "none" } : undefined}>
@@ -1381,18 +1423,6 @@ export function MediaGrid({
                         </div>
                       ))}
                     </div>
-                  ) : (
-                    <div className="flex" style={{ gap: row.groupSizes ? PACK_GAP : tileGap, height: row.height }}>
-                      {chunkGroups(row.files, row.groupSizes).map((gf, gi) => (
-                        <div key={gi} className="flex" style={{ gap: tileGap }}>
-                          {gf.map((f) => (
-                            <div key={f.id} style={{ width: tileWidth(f, row.height, isSquare ? width - squareEdgePad(isNarrow) : width - 36, isSquare, isNarrow), height: row.height, padding: `0 ${pad}px`, flex: "none" }}>
-                              {renderTileSized(f)}
-                            </div>
-                          ))}
-                        </div>
-                      ))}
-                    </div>
                   )}
                 </div>
               );
@@ -1400,10 +1430,30 @@ export function MediaGrid({
           </div>
         )}
         {effectiveLayout === "vertical" && (
-          <div className="flex" style={{ gap: tileGap }}>
-            {columns.map((col, ci) => (
-              <ColumnView key={ci} col={col} width={colWidth} gap={tileGap} scrollRef={scrollRef} renderTileSized={renderTileSized} />
-            ))}
+          <div style={{ height: masonry.height, position: "relative" }}>
+            {(() => {
+              const overscanPx = Math.max(1200, rowH * 6);
+              const minY = Math.max(0, scrollTop - headerHeight - overscanPx);
+              const maxY = scrollTop - headerHeight + (viewportHeight || 1000) + overscanPx;
+              return masonry.items
+                .filter((c) => c.top + c.height >= minY && c.top <= maxY)
+                .map((c) => (
+                  <div
+                    key={`tile:${c.file.id}`}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: colWidth,
+                      height: c.height,
+                      padding: PAD,
+                      transform: `translate3d(${c.left}px, ${c.top}px, 0)`,
+                    }}
+                  >
+                    {renderTileSized(c.file)}
+                  </div>
+                ));
+            })()}
           </div>
         )}
         {!timelineMode && items.length > 0 && activeQuery.isFetching && <p role="status" className="state-message">Loading images…</p>}
@@ -1467,41 +1517,6 @@ function TileTags({ id, tags, context, leafOnly }: { id: string; tags?: string[]
   return (
     <div className="tile-tags">
       {badges.map((b) => <span key={b.full} className="tile-tag" title={b.full}>{b.label}</span>)}
-    </div>
-  );
-}
-
-function ColumnView({
-  col,
-  width,
-  gap,
-  scrollRef,
-  renderTileSized,
-}: {
-  col: { file: FileSummary; top: number; height: number }[];
-  width: number;
-  gap: number;
-  scrollRef: React.RefObject<HTMLDivElement | null>;
-  renderTileSized: (f: FileSummary) => React.ReactNode;
-}) {
-  const total = col.reduce((m, c) => Math.max(m, c.top + c.height), 0);
-  const v = useVirtualizer({
-    count: col.length,
-    getItemKey: (i) => col[i]!.file.id,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: (i) => col[i]!.height + gap,
-    overscan: 6,
-  });
-  return (
-    <div style={{ width, flex: "none", height: total, position: "relative" }}>
-      {v.getVirtualItems().map((vi) => {
-        const c = col[vi.index]!;
-        return (
-          <div key={c.file.id} style={{ position: "absolute", top: c.top, left: 0, width, height: c.height, padding: PAD }}>
-            {renderTileSized(c.file)}
-          </div>
-        );
-      })}
     </div>
   );
 }

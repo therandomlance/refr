@@ -16,6 +16,7 @@ import { useSuggestionActions } from "refr/app/_components/tag-actions";
 import { Icon } from "refr/app/_components/icon";
 import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
+import { usePersistentBoolean } from "refr/lib/persistent-state";
 import type { SavedNode } from "refr/lib/saved-searches";
 import { thumbUrl } from "refr/lib/thumbs";
 import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
@@ -87,7 +88,7 @@ export default function SearchPage() {
   }, [mobileChrome, colorPickerOpen]);
   // name of the saved search loaded via "Edit search" — Update overwrites it
   const [editingSaved, setEditingSaved] = useState<string | null>(null);
-  const [hideReviewed, setHideReviewed] = useState(false);
+  const [hideReviewed, setHideReviewed] = usePersistentBoolean("refr:search:hide-reviewed", () => false);
   const fileMenu = useFileContextMenu(selection, setSelection);
   // Deferred chip editing: clicking a chip keeps `tokens` untouched (so the grid
   // does NOT re-query until the edit is committed) and replaces the chip in-place
