@@ -57,6 +57,7 @@ export function Viewer({
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [studyMenuOpen, setStudyMenuOpen] = useState(false);
   const [uiHidden, setUiHidden] = useState(false);
+  const [collapsedSuggestRoots, setCollapsedSuggestRoots] = useState<Record<string, boolean>>({});
 
   const isPhone = useMediaQuery(NARROW_MEDIA_QUERY);
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
@@ -189,7 +190,7 @@ export function Viewer({
   const mlStatus = api.ml.ready.useQuery();
 
   const tagsQ = api.tags.forFiles.useQuery({ fileIds: [currentId] });
-  const suggestedQ = api.ml.suggestTagsForFile.useQuery(
+  const suggestedQ = api.ml.suggestTagGroupsForFile.useQuery(
     { fileId: currentId },
     { enabled: mlStatus.data?.state === "ready" },
   );
@@ -718,21 +719,63 @@ export function Viewer({
               </span>
             ))}
           </div>
-          {mlStatus.data?.state === "ready" && (suggestedQ.data?.length ?? 0) > 0 && (
-            <>
-              <h3>Suggested</h3>
-              {(suggestedQ.data ?? []).map((s) => (
-                <button type="button"
-                  key={s.tag}
-                  className="chip cursor-pointer border border-dashed border-line-strong"
-                  onClick={() => setTags.mutate({ fileIds: [currentId], add: [s.tag], remove: [] })}
-                  disabled={setTags.isPending}
-                >
-                  + {s.tag}
-                </button>
-              ))}
-            </>
-          )}
+          {mlStatus.data?.state === "ready" && (suggestedQ.data?.length ?? 0) > 0 && (() => {
+            const groups = suggestedQ.data!;
+            const flatOnly = groups.length === 1 && groups[0]!.root === null;
+            return (
+              <>
+                <h3>Suggested</h3>
+                <div className="flex flex-col gap-3">
+                  {groups.map((group) => {
+                    const key = group.root ?? "__other__";
+                    const collapsed = Boolean(collapsedSuggestRoots[key]);
+                    const label = group.root ?? "Other";
+                    const renderChips = () => (
+                      <div className="flex flex-wrap gap-1.5">
+                        {group.tags.map((s) => {
+                          const short = group.root && s.tag.startsWith(`${group.root}/`)
+                            ? s.tag.slice(group.root.length + 1)
+                            : s.tag;
+                          return (
+                            <button
+                              type="button"
+                              key={s.tag}
+                              title={s.tag}
+                              className="chip max-w-full cursor-pointer border border-dashed border-line-strong pr-2.5 transition-colors hover:border-accent hover:bg-accent-soft"
+                              onClick={() => setTags.mutate({ fileIds: [currentId], add: [s.tag], remove: [] })}
+                              disabled={setTags.isPending}
+                            >
+                              <span className="truncate">+ {short}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                    if (flatOnly) return <div key={key}>{renderChips()}</div>;
+                    return (
+                      <div key={key} className="rounded-md border border-line bg-surface-2/50 p-2">
+                        <button
+                          type="button"
+                          className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-fg-muted hover:text-fg"
+                          aria-expanded={!collapsed}
+                          onClick={() =>
+                            setCollapsedSuggestRoots((prev) => ({ ...prev, [key]: !prev[key] }))
+                          }
+                        >
+                          <Icon name={collapsed ? "right" : "down"} size={12} />
+                          <span className="min-w-0 flex-1 truncate">{label}</span>
+                          <span className="text-[11px] font-normal tabular-nums text-fg-subtle">
+                            {group.tags.length}
+                          </span>
+                        </button>
+                        {!collapsed && <div className="mt-2">{renderChips()}</div>}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            );
+          })()}
           {(visualGroupsQ.data?.length ?? 0) > 0 && (() => {
             const primary = visualGroupsQ.data![0]!;
             const ancestors = visualGroupsQ.data!.slice(1);

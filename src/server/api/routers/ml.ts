@@ -36,6 +36,10 @@ export const mlRouter = createTRPCRouter({
     .input(z.object({ fileId: z.string() }))
     .query(({ input }) => ml.suggestTagsForFile(input.fileId)),
 
+  suggestTagGroupsForFile: protectedProcedure
+    .input(z.object({ fileId: z.string(), perGroup: z.number().int().min(1).max(20).optional() }))
+    .query(({ input }) => ml.suggestTagGroupsForFile(input.fileId, input.perGroup)),
+
   suggestTagsForFiles: protectedProcedure
     .input(z.object({ fileIds: z.array(z.string()).min(1).max(500) }))
     .query(({ input }) => ml.suggestTagsForFiles(input.fileIds)),

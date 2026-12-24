@@ -1230,11 +1230,11 @@ async function tagMatrix(): Promise<MatrixRow[]> {
   return [...rows.values()];
 }
 
-/** Top 5 tags for image vector `v`, minus excluded names. Centroid rows score by
- *  cosine; classifier rows by probability, which isn't on the same scale — so
- *  classifier "yes" (p ≥ 0.5) ranks first, then centroid-only tags (too few
+/** Rank tag matrix rows for image vector `v`, minus excluded names. Centroid rows
+ *  score by cosine; classifier rows by probability, which isn't on the same scale
+ *  — so classifier "yes" (p ≥ 0.5) ranks first, then centroid-only tags (too few
  *  images for a classifier), then classifier "no". Scores are per-kind. */
-function scoreTags(v: Float32Array, matrix: MatrixRow[], excludeNames: Set<string>): { tag: string; score: number }[] {
+function scoreTags(v: Float32Array, matrix: MatrixRow[], excludeNames: Set<string>, limit = 5): { tag: string; score: number }[] {
   const yes: { tag: string; score: number }[] = [];
   const centroid: { tag: string; score: number }[] = [];
   const no: { tag: string; score: number }[] = [];
@@ -1248,14 +1248,59 @@ function scoreTags(v: Float32Array, matrix: MatrixRow[], excludeNames: Set<strin
     }
   }
   const desc = (a: { score: number }, b: { score: number }) => b.score - a.score;
-  return [...yes.sort(desc), ...centroid.sort(desc), ...no.sort(desc)].slice(0, 5);
+  return [...yes.sort(desc), ...centroid.sort(desc), ...no.sort(desc)].slice(0, limit);
 }
 
-/** Suggested tags for a file: file vector vs TagVector matrix, top 5. */
-export async function suggestTagsForFile(fileId: string): Promise<{ tag: string; score: number }[]> {
-  if (!(await isReady())) return [];
-  const v = await fileVector(fileId);
-  if (!v) return [];
+export type SuggestedTagGroup = {
+  /** Top-level tag name, or null for standalone top-level tags with no children. */
+  root: string | null;
+  tags: { tag: string; score: number }[];
+};
+
+/** Score tags grouped into subsections by top-level tag (alphabetical, flat tags last). */
+function scoreTagsByRoot(
+  v: Float32Array,
+  matrix: MatrixRow[],
+  excludeNames: Set<string>,
+  perGroup = 5,
+): SuggestedTagGroup[] {
+  const hierarchicalRoots = new Set<string>();
+  for (const r of matrix) {
+    const slash = r.name.indexOf("/");
+    if (slash > 0) hierarchicalRoots.add(r.name.slice(0, slash));
+  }
+
+  const buckets = new Map<string | null, MatrixRow[]>();
+  for (const r of matrix) {
+    if (excludeNames.has(r.name)) continue;
+    const slash = r.name.indexOf("/");
+    const root = slash > 0
+      ? r.name.slice(0, slash)
+      : hierarchicalRoots.has(r.name)
+        ? r.name
+        : null;
+    let bucket = buckets.get(root);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(root, bucket);
+    }
+    bucket.push(r);
+  }
+
+  const groups: SuggestedTagGroup[] = [];
+  for (const [root, rows] of buckets) {
+    const tags = scoreTags(v, rows, excludeNames, perGroup);
+    if (tags.length > 0) groups.push({ root, tags });
+  }
+  groups.sort((a, b) => {
+    if (a.root === null) return 1;
+    if (b.root === null) return -1;
+    return a.root.localeCompare(b.root);
+  });
+  return groups;
+}
+
+async function excludedTagsForFile(fileId: string): Promise<Set<string>> {
   const existing = await db.fileTag.findMany({
     where: { fileId },
     select: { tag: { select: { name: true } } },
@@ -1265,7 +1310,23 @@ export async function suggestTagsForFile(fileId: string): Promise<{ tag: string;
   for (const e of existing) {
     for (const a of ancestors(e.tag.name)) excludeNames.add(a);
   }
-  return scoreTags(v, await tagMatrix(), excludeNames);
+  return excludeNames;
+}
+
+/** Suggested tags for a file: file vector vs TagVector matrix, top 5. */
+export async function suggestTagsForFile(fileId: string): Promise<{ tag: string; score: number }[]> {
+  if (!(await isReady())) return [];
+  const v = await fileVector(fileId);
+  if (!v) return [];
+  return scoreTags(v, await tagMatrix(), await excludedTagsForFile(fileId));
+}
+
+/** Suggested tags for a file split into subsections by top-level tag. */
+export async function suggestTagGroupsForFile(fileId: string, perGroup = 5): Promise<SuggestedTagGroup[]> {
+  if (!(await isReady())) return [];
+  const v = await fileVector(fileId);
+  if (!v) return [];
+  return scoreTagsByRoot(v, await tagMatrix(), await excludedTagsForFile(fileId), perGroup);
 }
 
 /** Suggested tags for a multi-selection: centroid of the selected files'

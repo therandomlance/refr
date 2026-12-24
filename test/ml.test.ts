@@ -180,6 +180,48 @@ describe("ml (stub sidecar)", () => {
     expect(out.every((s) => s.tag !== "mltag" && s.tag !== "other")).toBe(true);
   });
 
+  it("suggestTagGroupsForFile groups suggestions by top-level tag with per-group limits", async () => {
+    const id = "grp-img";
+    const names = [
+      "grp-art",
+      "grp-art/a",
+      "grp-art/b",
+      "grp-art/c",
+      "grp-ref/pose",
+      "grp-ref/hand",
+      "grp-flat",
+    ];
+    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.fileEmbedding.create({
+      data: { fileId: id, vector: Buffer.from(new Float32Array(vec(11)).buffer), model: mlModel() },
+    });
+    try {
+      await setTags([id], ["grp-ref/pose"], []);
+      for (const name of names) {
+        const tag = await db.tag.upsert({ where: { name }, create: { name }, update: {} });
+        await ml.tagVector(tag.id);
+      }
+      const groups = await ml.suggestTagGroupsForFile(id, 2);
+      const art = groups.find((g) => g.root === "grp-art");
+      const ref = groups.find((g) => g.root === "grp-ref");
+      const flat = groups.find((g) => g.root === null);
+      expect(art).toBeDefined();
+      expect(art!.tags).toHaveLength(2);
+      expect(art!.tags.every((t) => t.tag === "grp-art" || t.tag.startsWith("grp-art/"))).toBe(true);
+      expect(ref).toBeDefined();
+      expect(ref!.tags.map((t) => t.tag)).toEqual(["grp-ref/hand"]);
+      expect(flat).toBeDefined();
+      expect(flat!.tags.some((t) => t.tag === "grp-flat")).toBe(true);
+      // named roots sorted alphabetically, null ("Other") last
+      const roots = groups.map((g) => g.root);
+      expect(roots.indexOf("grp-art")).toBeLessThan(roots.indexOf("grp-ref"));
+      expect(roots[roots.length - 1]).toBeNull();
+    } finally {
+      await db.file.deleteMany({ where: { id } });
+      await db.tag.deleteMany({ where: { name: { in: names } } });
+    }
+  });
+
   it("semantic search over-fetches knn pages and filters by tag set", async () => {
     const evens = Array.from({ length: 600 }, (_, i) => `mlf${i}`).filter(
       (id) => Number(id.slice(3)) % 2 === 0,
