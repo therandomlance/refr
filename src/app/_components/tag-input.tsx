@@ -315,7 +315,7 @@ export function TagInput({
             else if (action.kind === "fill") fillKeyword(action.prefix);
             else if (action.kind === "pick") choose(action.name);
           } else if (e.key === "Escape") {
-            if (dropdownVisible) setOpen(false);
+            if (dropdownVisible) { e.stopPropagation(); setOpen(false); }
             else onEscape?.();
           }
         }}

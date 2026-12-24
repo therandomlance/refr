@@ -406,6 +406,48 @@ describe("ml (stub sidecar)", () => {
     expect(await ml.suggestTagsForFiles(["vs0"])).toEqual([]);
   });
 
+  it("suggestTagGroupsForFiles groups selection centroid suggestions by root and excludes selection-wide tags", async () => {
+    const ids = ["grpsel-1", "grpsel-2", "grpsel-other"];
+    const names = ["gs-art/a", "gs-art/b", "gs-art/c", "gs-pose/sit", "gs-pose/stand", "gs-flat"];
+    await db.file.createMany({
+      data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })),
+    });
+    await db.fileEmbedding.createMany({
+      data: [
+        { fileId: "grpsel-1", vector: Buffer.from(new Float32Array(vec(21)).buffer), model: mlModel() },
+        { fileId: "grpsel-2", vector: Buffer.from(new Float32Array(vec(22)).buffer), model: mlModel() },
+        { fileId: "grpsel-other", vector: Buffer.from(new Float32Array(vec(21)).buffer), model: mlModel() },
+      ],
+    });
+    try {
+      // gs-pose/sit sits on BOTH selected files → excluded; gs-pose/stand only on grpsel-1 → still suggested
+      await setTags(["grpsel-1", "grpsel-2"], ["gs-pose/sit"], []);
+      await setTags(["grpsel-1"], ["gs-pose/stand"], []);
+      await setTags(["grpsel-other"], names, []);
+      for (const name of names) {
+        const tag = await db.tag.findUniqueOrThrow({ where: { name } });
+        await ml.tagVector(tag.id);
+      }
+      const groups = await ml.suggestTagGroupsForFiles(["grpsel-1", "grpsel-2"], 2);
+      const art = groups.find((g) => g.root === "gs-art");
+      const pose = groups.find((g) => g.root === "gs-pose");
+      const flat = groups.find((g) => g.root === null);
+      expect(art).toBeDefined();
+      expect(art!.tags).toHaveLength(2);
+      expect(pose).toBeDefined();
+      expect(pose!.tags.map((t) => t.tag)).toEqual(["gs-pose/stand"]);
+      expect(flat).toBeDefined();
+      expect(flat!.tags.some((t) => t.tag === "gs-flat")).toBe(true);
+      const roots = groups.map((g) => g.root);
+      expect(roots.indexOf("gs-art")).toBeLessThan(roots.indexOf("gs-pose"));
+      expect(roots[roots.length - 1]).toBeNull();
+      expect(await ml.suggestTagGroupsForFiles(["vs0"])).toEqual([]);
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: { in: names } } });
+    }
+  });
+
   it("serves cached suggestions without waiting for a shared background repair", async () => {
     await ml.enqueueTagVectors();
     vi.resetModules();

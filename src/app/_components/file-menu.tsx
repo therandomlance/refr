@@ -180,15 +180,16 @@ export function useFileContextMenu(
       )}
       {prompt && (
         <TagPromptDialog
-          title={prompt.mode === "add" ? "Add tag" : "Remove tag"}
-          label={`Tag to ${prompt.mode} ${prompt.fileIds.length > 1 ? `on ${prompt.fileIds.length} files` : ""}`}
+          title={prompt.mode === "add" ? "Add tags" : "Remove tags"}
+          label={`Tags to ${prompt.mode}${prompt.fileIds.length > 1 ? ` on ${prompt.fileIds.length} files` : ""}`}
+          confirmLabel={prompt.mode === "add" ? "Add" : "Remove"}
           suggestFor={prompt.mode === "add" ? prompt.fileIds : undefined}
-          onSubmit={(tag) => {
-            if (prompt.mode === "add") tagAdded.current = true;
+          onSubmit={(tags) => {
+            if (prompt.mode === "add" && tags.length > 0) tagAdded.current = true;
             setTags.mutate({
               fileIds: prompt.fileIds,
-              add: prompt.mode === "add" ? [tag] : [],
-              remove: prompt.mode === "remove" ? [tag] : [],
+              add: prompt.mode === "add" ? tags : [],
+              remove: prompt.mode === "remove" ? tags : [],
             });
           }}
           onClose={() => {

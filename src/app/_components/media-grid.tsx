@@ -1478,15 +1478,16 @@ export function MediaGrid({
       )}
       {tagPrompt && (
         <TagPromptDialog
-          title={tagPrompt === "add" ? "Add tag" : "Remove tag"}
-          label={`Tag to ${tagPrompt} on ${selection.size} file${selection.size === 1 ? "" : "s"}`}
+          title={tagPrompt === "add" ? "Add tags" : "Remove tags"}
+          label={`Tags to ${tagPrompt} on ${selection.size} file${selection.size === 1 ? "" : "s"}`}
+          confirmLabel={tagPrompt === "add" ? "Add" : "Remove"}
           suggestFor={tagPrompt === "add" ? [...selection] : undefined}
-          onSubmit={(tag) => {
-            if (tagPrompt === "add") tagAdded.current = true;
+          onSubmit={(tags) => {
+            if (tagPrompt === "add" && tags.length > 0) tagAdded.current = true;
             setTags.mutate({
               fileIds: [...selection],
-              add: tagPrompt === "add" ? [tag] : [],
-              remove: tagPrompt === "remove" ? [tag] : [],
+              add: tagPrompt === "add" ? tags : [],
+              remove: tagPrompt === "remove" ? tags : [],
             });
           }}
           onClose={() => {

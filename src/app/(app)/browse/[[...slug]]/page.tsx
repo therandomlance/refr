@@ -1175,15 +1175,15 @@ export default function BrowsePage() {
           title={`Tag ${visualTitleFor(visualTagTarget)}`}
           label={
             visualTagTarget === selectedVisualId && untaggedOnly
-              ? "Tag to add to untagged images in this group"
-              : "Tag to add to all images in this group"
+              ? "Tags to add to untagged images in this group"
+              : "Tags to add to all images in this group"
           }
           suggestFor={visualPreviewFor(visualTagTarget)}
-          onSubmit={(tag) =>
+          onSubmit={(tags) =>
             tagGroupM.mutate({
               clusterId: visualTagTarget,
               untaggedOnly: visualTagTarget === selectedVisualId ? untaggedOnly : false,
-              add: [tag],
+              add: tags,
               remove: [],
             })
           }

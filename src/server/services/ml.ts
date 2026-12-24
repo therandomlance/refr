@@ -1335,15 +1335,14 @@ export async function suggestTagGroupsForFile(fileId: string, perGroup = 5): Pro
   return scoreTagsByRoot(v, await tagMatrix(), await excludedTagsForFile(fileId), perGroup);
 }
 
-/** Suggested tags for a multi-selection: centroid of the selected files'
- *  embeddings vs the tag matrix (§13.7, single-file logic reused). Excludes
- *  tags the WHOLE selection already carries + their ancestors. */
-export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: string; score: number }[]> {
-  if (!(await isReady()) || fileIds.length === 0) return [];
+async function selectionCentroidAndExclusions(
+  fileIds: string[],
+): Promise<{ v: Float32Array; excludeNames: Set<string> } | null> {
+  if (!(await isReady()) || fileIds.length === 0) return null;
   const rows = await loadEmbeddingsForFiles(fileIds, currentModelId());
-  if (rows.length === 0) return [];
+  if (rows.length === 0) return null;
   const dim = rows[0]!.vector.length / 4;
-  if (dim <= 0) return [];
+  if (dim <= 0) return null;
   const v = new Float32Array(dim);
   let matched = 0;
   for (const r of rows) {
@@ -1352,7 +1351,7 @@ export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: str
     for (let i = 0; i < dim; i++) v[i]! += sv[i]!;
     matched++;
   }
-  if (matched === 0) return [];
+  if (matched === 0) return null;
   for (let i = 0; i < dim; i++) v[i]! /= matched;
   // forFiles = intersection of tags across the selection — those are no-ops to add
   const existing = await forFiles(fileIds);
@@ -1360,7 +1359,26 @@ export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: str
   for (const name of existing) {
     for (const a of ancestors(name)) excludeNames.add(a);
   }
-  return scoreTags(normalize(v), await tagMatrix(), excludeNames);
+  return { v: normalize(v), excludeNames };
+}
+
+/** Suggested tags for a multi-selection: centroid of the selected files'
+ *  embeddings vs the tag matrix (§13.7, single-file logic reused). Excludes
+ *  tags the WHOLE selection already carries + their ancestors. */
+export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: string; score: number }[]> {
+  const ctx = await selectionCentroidAndExclusions(fileIds);
+  if (!ctx) return [];
+  return scoreTags(ctx.v, await tagMatrix(), ctx.excludeNames);
+}
+
+/** Suggested tags for a multi-selection split into subsections by top-level tag. */
+export async function suggestTagGroupsForFiles(
+  fileIds: string[],
+  perGroup = 5,
+): Promise<SuggestedTagGroup[]> {
+  const ctx = await selectionCentroidAndExclusions(fileIds);
+  if (!ctx) return [];
+  return scoreTagsByRoot(ctx.v, await tagMatrix(), ctx.excludeNames, perGroup);
 }
 
 export async function reembedAll() {

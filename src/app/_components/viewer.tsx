@@ -8,8 +8,9 @@ import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
 import { useViewerList } from "./viewer-store";
 import { TagInput } from "./tag-input";
 import { ConfirmDialog } from "./dialog";
+import { SuggestedTagGroups } from "./suggested-tag-groups";
 import { formatDuration } from "./media-grid";
-import { usePersistentBoolean, usePersistentStringSet } from "refr/lib/persistent-state";
+import { usePersistentBoolean } from "refr/lib/persistent-state";
 import { useTagEdit } from "./tag-actions";
 import { useActionFeedback } from "./action-feedback";
 import { copyText } from "refr/lib/clipboard";
@@ -57,9 +58,6 @@ export function Viewer({
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [studyMenuOpen, setStudyMenuOpen] = useState(false);
   const [uiHidden, setUiHidden] = useState(false);
-  const [collapsedSuggestRoots, setCollapsedSuggestRoots] = usePersistentStringSet(
-    "refr:viewer-suggest-collapsed",
-  );
 
   const isPhone = useMediaQuery(NARROW_MEDIA_QUERY);
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
@@ -721,68 +719,14 @@ export function Viewer({
               </span>
             ))}
           </div>
-          {mlStatus.data?.state === "ready" && (suggestedQ.data?.length ?? 0) > 0 && (() => {
-            const groups = suggestedQ.data!;
-            const flatOnly = groups.length === 1 && groups[0]!.root === null;
-            return (
-              <>
-                <h3>Suggested</h3>
-                <div className="flex flex-col gap-3">
-                  {groups.map((group) => {
-                    const key = group.root ?? "__other__";
-                    const collapsed = collapsedSuggestRoots.has(key);
-                    const label = group.root ?? "Other";
-                    const renderChips = () => (
-                      <div className="flex flex-wrap gap-1.5">
-                        {group.tags.map((s) => {
-                          const short = group.root && s.tag.startsWith(`${group.root}/`)
-                            ? s.tag.slice(group.root.length + 1)
-                            : s.tag;
-                          return (
-                            <button
-                              type="button"
-                              key={s.tag}
-                              title={s.tag}
-                              className="chip max-w-full cursor-pointer border border-dashed border-line-strong pr-2.5 transition-colors hover:border-accent hover:bg-accent-soft"
-                              onClick={() => setTags.mutate({ fileIds: [currentId], add: [s.tag], remove: [] })}
-                              disabled={setTags.isPending}
-                            >
-                              <span className="truncate">+ {short}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    );
-                    if (flatOnly) return <div key={key}>{renderChips()}</div>;
-                    return (
-                      <div key={key} className="rounded-md border border-line bg-surface-2/50 p-2">
-                        <button
-                          type="button"
-                          className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-fg-muted hover:text-fg"
-                          aria-expanded={!collapsed}
-                          onClick={() =>
-                            setCollapsedSuggestRoots((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(key)) next.delete(key);
-                              else next.add(key);
-                              return next;
-                            })
-                          }
-                        >
-                          <Icon name={collapsed ? "right" : "down"} size={12} />
-                          <span className="min-w-0 flex-1 truncate">{label}</span>
-                          <span className="text-[11px] font-normal tabular-nums text-fg-subtle">
-                            {group.tags.length}
-                          </span>
-                        </button>
-                        {!collapsed && <div className="mt-2">{renderChips()}</div>}
-                      </div>
-                    );
-                  })}
-                </div>
-              </>
-            );
-          })()}
+          {mlStatus.data?.state === "ready" && (suggestedQ.data?.length ?? 0) > 0 && (
+            <SuggestedTagGroups
+              groups={suggestedQ.data!}
+              heading={<h3>Suggested</h3>}
+              onPick={(tag) => setTags.mutate({ fileIds: [currentId], add: [tag], remove: [] })}
+              disabled={setTags.isPending}
+            />
+          )}
           {(visualGroupsQ.data?.length ?? 0) > 0 && (() => {
             const primary = visualGroupsQ.data![0]!;
             const ancestors = visualGroupsQ.data!.slice(1);

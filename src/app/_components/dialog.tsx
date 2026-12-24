@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
+import { appendStagedTag, collectPendingTags, excludedSuggestionSet } from "refr/lib/tag-prompt";
+import { Icon } from "./icon";
+import { SuggestedTagGroups } from "./suggested-tag-groups";
 import { TagInput } from "./tag-input";
 
 export function Dialog({
@@ -141,42 +144,156 @@ export function PromptDialog({
 export function TagPromptDialog({
   title,
   label,
+  confirmLabel = "Add",
   onSubmit,
   onClose,
   suggestFor,
 }: {
   title: string;
   label: string;
-  onSubmit: (value: string) => void;
+  /** Verb for the confirmation button (e.g. "Add" or "Remove"). */
+  confirmLabel?: string;
+  onSubmit: (tags: string[]) => void;
   onClose: () => void;
-  /** file ids of the selection — shows clickable tag suggestions (viewer-style) */
+  /** file ids of the selection — shows sectioned clickable tag suggestions (viewer-style) */
   suggestFor?: string[];
 }) {
-  const mlStatus = api.ml.ready.useQuery();
-  const suggestedQ = api.ml.suggestTagsForFiles.useQuery(
+  const [staged, setStaged] = useState<string[]>([]);
+  const [draft, setDraft] = useState("");
+  const [confirmClose, setConfirmClose] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  const mlStatus = api.ml.ready.useQuery(undefined, { enabled: !!suggestFor?.length });
+  const suggestedQ = api.ml.suggestTagGroupsForFiles.useQuery(
     { fileIds: suggestFor ?? [] },
     { enabled: !!suggestFor?.length && mlStatus.data?.state === "ready" },
   );
+
+  const pendingTags = useMemo(() => collectPendingTags(staged, draft), [staged, draft]);
+  const excludedSuggestions = useMemo(() => excludedSuggestionSet(staged), [staged]);
+
+  const keepDialogFocus = () => {
+    if (typeof requestAnimationFrame !== "function") return;
+    requestAnimationFrame(() => {
+      const dialog = bodyRef.current?.closest<HTMLElement>("[role='dialog']");
+      if (dialog && !dialog.contains(document.activeElement)) {
+        dialog.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  const stageTag = (raw: string) => {
+    setStaged((prev) => appendStagedTag(prev, raw));
+    keepDialogFocus();
+  };
+
+  const removeStaged = (tag: string) => {
+    setStaged((prev) => prev.filter((t) => t !== tag));
+    keepDialogFocus();
+  };
+
+  const confirm = () => {
+    if (pendingTags.length === 0) return;
+    setConfirmClose(false);
+    onSubmit(pendingTags);
+    onClose();
+  };
+
+  const discard = () => {
+    setConfirmClose(false);
+    onClose();
+  };
+
+  const requestClose = () => {
+    if (pendingTags.length === 0) onClose();
+    else setConfirmClose(true);
+  };
+
+  const actionLabel = pendingTags.length > 0
+    ? `${confirmLabel} ${pendingTags.length} tag${pendingTags.length === 1 ? "" : "s"}`
+    : `${confirmLabel} tags`;
+
   return (
-    <Dialog title={title} onClose={onClose}>
-      {suggestedQ.data && suggestedQ.data.length > 0 && (
-        <div className="mb-3 flex flex-wrap gap-1">
-          {suggestedQ.data.map((s) => (
-            <button type="button"
-              key={s.tag}
-              className="chip cursor-pointer border border-dashed border-line-strong"
-              onClick={() => {
-                onSubmit(s.tag);
-                onClose();
-              }}
-            >
-              + {s.tag}
+    <>
+      <Dialog title={title} onClose={requestClose} wide={480}>
+        <div
+          ref={bodyRef}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && pendingTags.length > 0) {
+              e.preventDefault();
+              confirm();
+            }
+          }}
+        >
+          <label className="mb-1 block text-xs text-fg-subtle">{label}</label>
+          <TagInput
+            autoFocus
+            placeholder={
+              confirmLabel === "Remove"
+                ? "Type tag to remove and press Enter…"
+                : "Type tag to add and press Enter…"
+            }
+            onRawChange={setDraft}
+            onCommit={stageTag}
+          />
+          {staged.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-1.5" aria-label="Queued tags">
+              {staged.map((t) => (
+                <span key={t} className="chip">
+                  {t}
+                  <button
+                    type="button"
+                    className="x"
+                    aria-label={`Remove queued tag ${t}`}
+                    onClick={() => removeStaged(t)}
+                  >
+                    <Icon name="close" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {suggestedQ.data && suggestedQ.data.length > 0 && (
+            <SuggestedTagGroups
+              groups={suggestedQ.data}
+              excludeTags={excludedSuggestions}
+              heading={
+                <div className="mb-2 mt-4 text-xs font-medium uppercase tracking-wide text-fg-subtle">
+                  Suggested
+                </div>
+              }
+              className="max-h-[42dvh] overflow-y-auto pr-0.5"
+              onPick={stageTag}
+            />
+          )}
+          <div className="mt-4 flex items-center justify-end gap-2">
+            <button type="button" className="btn" onClick={discard}>Cancel</button>
+            <button type="button" className="btn primary" disabled={pendingTags.length === 0} onClick={confirm}>
+              {actionLabel}
             </button>
-          ))}
+          </div>
         </div>
+      </Dialog>
+      {confirmClose && (
+        <Dialog
+          title={`${confirmLabel} ${pendingTags.length} tag${pendingTags.length === 1 ? "" : "s"}?`}
+          onClose={() => setConfirmClose(false)}
+        >
+          <p className="mb-2 text-sm text-fg-muted">
+            You have {pendingTags.length} tag{pendingTags.length === 1 ? "" : "s"} queued. Apply before closing?
+          </p>
+          <div className="mb-4 flex flex-wrap gap-1.5">
+            {pendingTags.map((t) => (
+              <span key={t} className="chip">{t}</span>
+            ))}
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" className="btn" onClick={() => setConfirmClose(false)}>Keep editing</button>
+            <button type="button" className="btn" onClick={discard}>Discard</button>
+            <button type="button" className="btn primary" onClick={confirm}>{actionLabel}</button>
+          </div>
+        </Dialog>
       )}
-      <label className="mb-1 block text-xs text-fg-subtle">{label}</label>
-      <TagInput autoFocus onCommit={(value) => { onSubmit(value); onClose(); }} />
-    </Dialog>
+    </>
   );
 }

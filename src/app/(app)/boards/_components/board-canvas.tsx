@@ -1370,14 +1370,15 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
       )}
       {tagPrompt && (
         <TagPromptDialog
-          title={tagPrompt.mode === "add" ? `Add tag to ${tagPrompt.fileIds.length} image${tagPrompt.fileIds.length === 1 ? "" : "s"}` : `Remove tag from ${tagPrompt.fileIds.length} image${tagPrompt.fileIds.length === 1 ? "" : "s"}`}
-          label={tagPrompt.mode === "add" ? "Add" : "Remove"}
-          suggestFor={tagPrompt.mode === "remove" ? tagPrompt.fileIds : undefined}
-          onSubmit={(tag) => {
+          title={tagPrompt.mode === "add" ? `Add tags to ${tagPrompt.fileIds.length} image${tagPrompt.fileIds.length === 1 ? "" : "s"}` : `Remove tags from ${tagPrompt.fileIds.length} image${tagPrompt.fileIds.length === 1 ? "" : "s"}`}
+          label={tagPrompt.mode === "add" ? "Tags to add" : "Tags to remove"}
+          confirmLabel={tagPrompt.mode === "add" ? "Add" : "Remove"}
+          suggestFor={tagPrompt.mode === "add" ? tagPrompt.fileIds : undefined}
+          onSubmit={(tags) => {
             tagEdit.mutate({
               fileIds: tagPrompt.fileIds,
-              add: tagPrompt.mode === "add" ? [tag] : [],
-              remove: tagPrompt.mode === "remove" ? [tag] : [],
+              add: tagPrompt.mode === "add" ? tags : [],
+              remove: tagPrompt.mode === "remove" ? tags : [],
             });
           }}
           onClose={() => setTagPrompt(null)}
