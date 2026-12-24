@@ -2,21 +2,33 @@ import { ancestors, isUnder, normalize } from "./tag-names";
 
 /**
  * Tag aliases and implications (Hydrus-style), stored as `data/tag-rules.json`.
- * Pure + client-safe: the server applies them in `setTags` and search, the
- * Tagging → Rules tab validates edits with the same functions.
+ * Pure + client-safe: the server applies them in `setTags`, scanning, and search,
+ * and Settings → Tags validates edits with the same functions.
  *
  * - alias `from → to`: typing/searching `from` (or `from/...`) means `to` (or `to/...`).
  * - implication `tag ⇒ [implied]`: adding `tag` (or any descendant) also adds
  *   `implied`, transitively.
+ * - folderImplication `folder ⇒ [implied]`: files in `folder` (or a subfolder)
+ *   get `implied` (and its transitive implications) on scan and backfill.
  *
  * Tags hidden from the main timeline live in config (`timelineExclude`), not here.
  */
 export type TagRules = {
   aliases: Record<string, string>;
   implications: Record<string, string[]>;
+  folderImplications: Record<string, string[]>;
 };
 
-export const EMPTY_RULES: TagRules = { aliases: {}, implications: {} };
+export const EMPTY_RULES: TagRules = { aliases: {}, implications: {}, folderImplications: {} };
+
+/** Normalize a folder rule path: strip optional `path:` prefix, collapse slashes, drop trailing `/`.
+ *  Preserves case so case-sensitive filesystems match accurately. */
+export function normalizeFolderPath(raw: string): string {
+  const trimmed = raw.trim().replace(/^path:/i, "").trim();
+  if (!trimmed) return "";
+  const collapsed = trimmed.replace(/\/+/g, "/");
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
+}
 
 /** Rewrite `name` through the alias whose source is the longest prefix of it. One hop. */
 export function resolveAlias(rules: TagRules, name: string): string {
@@ -49,15 +61,15 @@ export function expandImplications(rules: TagRules, names: string[]): string[] {
 }
 
 /** Normalize names, drop empty/self/duplicate entries. Never throws. */
-export function sanitizeRules(rules: TagRules): TagRules {
+export function sanitizeRules(rules: Partial<TagRules>): TagRules {
   const aliases: Record<string, string> = {};
-  for (const [f, t] of Object.entries(rules.aliases)) {
+  for (const [f, t] of Object.entries(rules.aliases ?? {})) {
     const from = normalize(f);
     const to = normalize(t);
     if (from && to && from !== to) aliases[from] = to;
   }
   const implications: Record<string, string[]> = {};
-  for (const [k, vs] of Object.entries(rules.implications)) {
+  for (const [k, vs] of Object.entries(rules.implications ?? {})) {
     const key = normalize(k);
     if (!key) continue;
     const list = [...new Set([...(implications[key] ?? []), ...vs.map(normalize)])]
@@ -65,7 +77,16 @@ export function sanitizeRules(rules: TagRules): TagRules {
       .sort();
     if (list.length) implications[key] = list;
   }
-  return { aliases, implications };
+  const folderImplications: Record<string, string[]> = {};
+  for (const [f, vs] of Object.entries(rules.folderImplications ?? {})) {
+    const folder = normalizeFolderPath(f);
+    if (!folder) continue;
+    const list = [...new Set([...(folderImplications[folder] ?? []), ...vs.map(normalize)])]
+      .filter(Boolean)
+      .sort();
+    if (list.length) folderImplications[folder] = list;
+  }
+  return { aliases, implications, folderImplications };
 }
 
 /** Problems that make a rule set ambiguous or loop. Empty = valid. Expects sanitized rules. */
@@ -84,6 +105,13 @@ export function validateRules(rules: TagRules): string[] {
     }
     if (reachesUnder(rules, implied, tag)) errors.push(`Implications starting at "${tag}" loop back to it.`);
   }
+  for (const [folder, implied] of Object.entries(rules.folderImplications ?? {})) {
+    for (const t of implied) {
+      if (resolveAlias(rules, t) !== t) {
+        errors.push(`Folder "${folder}" implies "${t}", which is an alias. Use "${resolveAlias(rules, t)}".`);
+      }
+    }
+  }
   return [...new Set(errors)];
 }
 
@@ -101,9 +129,9 @@ function reachesUnder(rules: TagRules, start: string[], root: string): boolean {
   return false;
 }
 
-/** Rewrite every tag reference (alias targets, implication keys and values).
- *  `map` returns the new name, or the input unchanged. Alias *sources* are
- *  typed shorthands, not tags, so they're left alone. */
+/** Rewrite every tag reference (alias targets, implication keys and values,
+ *  folder-implication values). `map` returns the new name, or the input unchanged.
+ *  Alias *sources* and folder paths aren't tags, so they're left alone. */
 export function rewriteRuleTags(rules: TagRules, map: (name: string) => string): TagRules {
   const aliases = Object.fromEntries(Object.entries(rules.aliases).map(([f, t]) => [f, map(t)]));
   const implications: Record<string, string[]> = {};
@@ -111,7 +139,40 @@ export function rewriteRuleTags(rules: TagRules, map: (name: string) => string):
     const key = map(k);
     implications[key] = [...(implications[key] ?? []), ...vs.map(map)];
   }
-  return sanitizeRules({ aliases, implications });
+  const folderImplications: Record<string, string[]> = {};
+  for (const [folder, vs] of Object.entries(rules.folderImplications ?? {})) {
+    folderImplications[folder] = [...(folderImplications[folder] ?? []), ...vs.map(map)];
+  }
+  return sanitizeRules({ aliases, implications, folderImplications });
+}
+
+/** Group tag + folder implications as many triggers → one implied tag, sorted alphabetically. */
+export function groupAllImplicationsByImplied(
+  implications: Record<string, string[]>,
+  folderImplications: Record<string, string[]> = {},
+): { implied: string; triggers: string[]; folders: string[] }[] {
+  const byImplied = new Map<string, { triggers: string[]; folders: string[] }>();
+  const ensure = (implied: string) => {
+    let group = byImplied.get(implied);
+    if (!group) {
+      group = { triggers: [], folders: [] };
+      byImplied.set(implied, group);
+    }
+    return group;
+  };
+  for (const [trigger, list] of Object.entries(implications)) {
+    for (const implied of list) ensure(implied).triggers.push(trigger);
+  }
+  for (const [folder, list] of Object.entries(folderImplications)) {
+    for (const implied of list) ensure(implied).folders.push(folder);
+  }
+  return [...byImplied.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([implied, { triggers, folders }]) => ({
+      implied,
+      triggers: triggers.sort((a, b) => a.localeCompare(b)),
+      folders: folders.sort((a, b) => a.localeCompare(b)),
+    }));
 }
 
 /** Group implications as many triggers → one implied tag, sorted alphabetically. */
@@ -171,13 +232,37 @@ export function removeImplication(rules: TagRules, trigger: string, implied: str
   return { ...rules, implications: next };
 }
 
+export function addFolderImplication(rules: TagRules, folder: string, implied: string): TagRules {
+  const f = normalizeFolderPath(folder);
+  const i = normalize(implied);
+  if (!f || !i) return rules;
+  const current = rules.folderImplications[f] ?? [];
+  if (current.includes(i)) return rules;
+  return { ...rules, folderImplications: { ...rules.folderImplications, [f]: [...current, i] } };
+}
+
+export function removeFolderImplication(rules: TagRules, folder: string, implied: string): TagRules {
+  const current = rules.folderImplications[folder];
+  if (!current) return rules;
+  const nextList = current.filter((x) => x !== implied);
+  const next = { ...rules.folderImplications };
+  if (nextList.length === 0) delete next[folder];
+  else next[folder] = nextList;
+  return { ...rules, folderImplications: next };
+}
+
 export function removeImpliedTarget(rules: TagRules, implied: string): TagRules {
-  const next: Record<string, string[]> = {};
+  const nextImp: Record<string, string[]> = {};
   for (const [trigger, list] of Object.entries(rules.implications)) {
     const kept = list.filter((x) => x !== implied);
-    if (kept.length > 0) next[trigger] = kept;
+    if (kept.length > 0) nextImp[trigger] = kept;
   }
-  return { ...rules, implications: next };
+  const nextFolders: Record<string, string[]> = {};
+  for (const [folder, list] of Object.entries(rules.folderImplications ?? {})) {
+    const kept = list.filter((x) => x !== implied);
+    if (kept.length > 0) nextFolders[folder] = kept;
+  }
+  return { ...rules, implications: nextImp, folderImplications: nextFolders };
 }
 
 export function removeAliasTarget(rules: TagRules, target: string): TagRules {

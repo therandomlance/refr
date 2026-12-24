@@ -110,7 +110,7 @@ export default function SettingsPage() {
         </div>
 
         <div className="settings-group" id="tags"><h2>Tags</h2>
-          <TagRulesEditor />
+          <TagRulesEditor aliases={s.libraries.flatMap((l) => (l.alias ? [l.alias.toLowerCase()] : []))} />
         </div>
 
         <div className="settings-group" id="workspace"><h2>Workspace</h2>

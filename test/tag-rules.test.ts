@@ -1,19 +1,26 @@
 import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { db } from "refr/server/db";
 import { paths } from "refr/server/services/dataDir";
 import { getRules, migrateTimelineHidden, saveRules, TagRulesInvalid } from "refr/server/services/tagRules";
 import { applyRulesToExisting, merge, rename, searchTags, setTags } from "refr/server/services/tags";
+import { scanNow } from "refr/server/services/scanner";
 import { makeToken, resolveTagAliases } from "refr/server/services/search";
 import { searchRouter } from "refr/server/api/routers/search";
 import { mainTimelineWhere } from "refr/server/services/fileQuery";
 import * as config from "refr/server/services/config";
 import {
+  addFolderImplication,
   addImplication,
   expandImplications,
   groupAliasesByTarget,
+  groupAllImplicationsByImplied,
   groupImplicationsByImplied,
+  normalizeFolderPath,
   removeAliasTarget,
+  removeFolderImplication,
   removeImplication,
   removeImpliedTarget,
   resolveAlias,
@@ -32,7 +39,7 @@ async function tagsOf(fileId: string): Promise<string[]> {
   return rows.map((r) => r.tag.name).sort();
 }
 
-const rules = (r: Partial<TagRules>): TagRules => sanitizeRules({ aliases: {}, implications: {}, ...r });
+const rules = (r: Partial<TagRules>): TagRules => sanitizeRules({ aliases: {}, implications: {}, folderImplications: {}, ...r });
 
 describe("tag rules (pure)", () => {
   it("resolves aliases by longest prefix, one hop", () => {
@@ -99,6 +106,44 @@ describe("tag rules (pure)", () => {
 
     r = removeAliasTarget(r, "reference/figure");
     expect(r.aliases).toEqual({ bg: "env/bg" });
+  });
+
+  it("normalizes, validates, groups, and mutates folder implications", () => {
+    expect(normalizeFolderPath(" path:refs/Poses/// ")).toBe("refs/Poses");
+    expect(normalizeFolderPath("/mnt/art/hands/")).toBe("/mnt/art/hands");
+
+    expect(
+      validateRules(rules({ aliases: { fig: "reference/figure" }, folderImplications: { "refs/poses": ["fig"] } })),
+    ).not.toEqual([]);
+    expect(
+      validateRules(rules({ aliases: { fig: "reference/figure" }, folderImplications: { "refs/poses": ["reference/figure"] } })),
+    ).toEqual([]);
+
+    let r = rules({
+      implications: { "pose/dynamic": ["reference/figure"] },
+      folderImplications: {
+        "refs/figure/": ["reference/figure"],
+        "refs/hands": ["study/hands"],
+      },
+    });
+    expect(groupAllImplicationsByImplied(r.implications, r.folderImplications)).toEqual([
+      { implied: "reference/figure", triggers: ["pose/dynamic"], folders: ["refs/figure"] },
+      { implied: "study/hands", triggers: [], folders: ["refs/hands"] },
+    ]);
+
+    r = addFolderImplication(r, "photos/life-drawing/", "reference/figure");
+    expect(groupAllImplicationsByImplied(r.implications, r.folderImplications)[0]!.folders).toEqual([
+      "photos/life-drawing",
+      "refs/figure",
+    ]);
+
+    r = removeFolderImplication(r, "refs/figure", "reference/figure");
+    expect(r.folderImplications["refs/figure"]).toBeUndefined();
+
+    // removeImpliedTarget removes both tag and folder triggers for that implied tag
+    r = removeImpliedTarget(r, "reference/figure");
+    expect(r.implications).toEqual({});
+    expect(r.folderImplications).toEqual({ "refs/hands": ["study/hands"] });
   });
 });
 
@@ -197,8 +242,91 @@ describe("tag rules (applied)", () => {
     fs.writeFileSync(paths.tagRules, JSON.stringify({ aliases: { trx: "try" }, implications: {}, timelineHidden: ["TRold"] }));
     migrateTimelineHidden();
     expect(config.get().timelineExclude.tags).toEqual(["trkeep", "trold"]);
-    expect(JSON.parse(fs.readFileSync(paths.tagRules, "utf8"))).toEqual({ aliases: { trx: "try" }, implications: {} });
+    expect(JSON.parse(fs.readFileSync(paths.tagRules, "utf8"))).toEqual({
+      aliases: { trx: "try" },
+      implications: {},
+      folderImplications: {},
+    });
     migrateTimelineHidden(); // idempotent
     expect(config.get().timelineExclude.tags).toEqual(["trkeep", "trold"]);
+  });
+
+  it("applies folder implications on scan, on backfill, and across tag renames", async () => {
+    const libDir = "/tmp/refr-vitest-folder-imp";
+    const previousLibs = config.get().libraries;
+    onTestFinished(() => {
+      clearRules();
+      config.patch({ libraries: previousLibs });
+      fs.rmSync(libDir, { recursive: true, force: true });
+    });
+
+    fs.rmSync(libDir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(libDir, "poses/dynamic"), { recursive: true });
+    fs.mkdirSync(path.join(libDir, "poses2"), { recursive: true });
+    fs.mkdirSync(path.join(libDir, "hands"), { recursive: true });
+
+    const p1 = path.join(libDir, "poses/a.jpg");
+    const p2 = path.join(libDir, "poses/dynamic/b.jpg");
+    const pSibling = path.join(libDir, "poses2/c.jpg");
+    const pHand = path.join(libDir, "hands/d.jpg");
+    fs.writeFileSync(p1, "folder-imp-a");
+    fs.writeFileSync(p2, "folder-imp-b");
+    fs.writeFileSync(pSibling, "folder-imp-c");
+    fs.writeFileSync(pHand, "folder-imp-d");
+    const sha = (p: string) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+    const id1 = sha(p1);
+    const id2 = sha(p2);
+    const idSibling = sha(pSibling);
+    const idHand = sha(pHand);
+
+    config.patch({ libraries: [...previousLibs, { path: libDir, alias: "fimp" }] });
+    saveRules(rules({
+      implications: { "trfolder/pose": ["trfolder/study"] },
+      folderImplications: {
+        "fimp/poses": ["trfolder/pose"],
+      },
+    }));
+
+    // Scan auto-applies folder implications (including subfolders + transitive tag implications)
+    // without matching sibling prefix folders (`poses2`)
+    await scanNow();
+    expect(await tagsOf(id1)).toEqual(["trfolder/pose", "trfolder/study"]);
+    expect(await tagsOf(id2)).toEqual(["trfolder/pose", "trfolder/study"]);
+    expect(await tagsOf(idSibling)).toEqual([]);
+    expect(await tagsOf(idHand)).toEqual([]);
+
+    // Manual untagging is respected on subsequent scans for already-known files
+    await setTags([id1], [], ["trfolder/pose"]);
+    expect(await tagsOf(id1)).toEqual(["trfolder/study"]);
+    await scanNow();
+    expect(await tagsOf(id1)).toEqual(["trfolder/study"]);
+
+    // Adding a folder rule later + Apply to existing files backfills existing files,
+    // skips files already carrying a descendant tag, and works with absolute paths too
+    await setTags([idHand], ["trfolder/hands/left"], []);
+    const pHand2 = path.join(libDir, "hands/e.jpg");
+    fs.writeFileSync(pHand2, "folder-imp-e");
+    const idHand2 = sha(pHand2);
+    await scanNow(); // scanned before the hands rule exists
+    expect(await tagsOf(idHand2)).toEqual([]);
+
+    saveRules(rules({
+      implications: { "trfolder/pose": ["trfolder/study"] },
+      folderImplications: {
+        "fimp/poses": ["trfolder/pose"],
+        [path.join(libDir, "hands")]: ["trfolder/hands"],
+      },
+    }));
+    const backfilled = await applyRulesToExisting();
+    expect(backfilled.changedFiles).toBeGreaterThanOrEqual(2); // id1 (re-backfilled) and idHand2
+    expect(await tagsOf(idHand2)).toEqual(["trfolder/hands"]);
+    // idHand already had trfolder/hands/left — should not gain redundant parent trfolder/hands
+    expect(await tagsOf(idHand)).toEqual(["trfolder/hands/left"]);
+    // idempotent
+    expect(await applyRulesToExisting()).toEqual({ renamedTags: 0, changedFiles: 0 });
+
+    // Tag rename rewrites folderImplications targets too
+    await rename("trfolder/hands", "trfolder/anatomy/hands");
+    expect(getRules().folderImplications[path.join(libDir, "hands")]).toEqual(["trfolder/anatomy/hands"]);
   });
 });

@@ -9,11 +9,14 @@ import { TagInput } from "refr/app/_components/tag-input";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
 import { normalize } from "refr/lib/tag-names";
 import {
+  addFolderImplication,
   addImplication,
   EMPTY_RULES,
   groupAliasesByTarget,
-  groupImplicationsByImplied,
+  groupAllImplicationsByImplied,
+  normalizeFolderPath,
   removeAliasTarget,
+  removeFolderImplication,
   removeImplication,
   removeImpliedTarget,
   sanitizeRules,
@@ -22,20 +25,22 @@ import {
 } from "refr/lib/tag-rules";
 
 type Section = "implications" | "aliases";
+type TriggerKind = "tag" | "folder";
 
 type PendingRemoval =
   | { kind: "implication-trigger"; trigger: string; implied: string }
+  | { kind: "implication-folder"; folder: string; implied: string }
   | { kind: "implication-target"; implied: string; count: number }
   | { kind: "alias-shorthand"; from: string; target: string }
   | { kind: "alias-target"; target: string; count: number };
 
-function splitTag(tag: string): { ns: string; leaf: string } {
-  const i = tag.lastIndexOf("/");
-  return i === -1 ? { ns: "", leaf: tag } : { ns: tag.slice(0, i + 1), leaf: tag.slice(i + 1) };
+function splitPath(value: string): { ns: string; leaf: string } {
+  const i = value.lastIndexOf("/");
+  return i === -1 ? { ns: "", leaf: value } : { ns: value.slice(0, i + 1), leaf: value.slice(i + 1) };
 }
 
 function TagPath({ tag }: { tag: string }) {
-  const { ns, leaf } = splitTag(tag);
+  const { ns, leaf } = splitPath(tag);
   return (
     <span className="tag-rules-path">
       {ns && <span className="ns">{ns}</span>}
@@ -44,12 +49,22 @@ function TagPath({ tag }: { tag: string }) {
   );
 }
 
+function FolderPath({ folder }: { folder: string }) {
+  const { ns, leaf } = splitPath(folder);
+  return (
+    <span className="tag-rules-folder-path">
+      {ns && <span className="ns">{ns}</span>}
+      <span className="leaf">{leaf}</span>
+    </span>
+  );
+}
+
 /**
  * Settings → Tags: many → one split-pane editor for implications
- * (`[triggers] ⇒ implied`) and aliases (`[shorthands] → target`).
+ * (`[tag & folder triggers] ⇒ implied`) and aliases (`[shorthands] → target`).
  * Left column selects the implied/target tag; right column lists its triggers/shorthands.
  */
-export function TagRulesEditor() {
+export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
   const utils = api.useUtils();
   const notify = useActionFeedback();
   const rulesQ = api.tagRules.get.useQuery();
@@ -76,6 +91,7 @@ export function TagRulesEditor() {
   });
 
   const [tab, setTab] = useState<Section>("implications");
+  const [triggerKind, setTriggerKind] = useState<TriggerKind>("tag");
   const [query, setQuery] = useState("");
   const [selectedByTab, setSelectedByTab] = useState<Record<Section, string | null>>({
     implications: null,
@@ -86,6 +102,7 @@ export function TagRulesEditor() {
   const [addingTarget, setAddingTarget] = useState(false);
   const [sourceDraft, setSourceDraft] = useState("");
   const [sourceGen, setSourceGen] = useState(0);
+  const [sourceSeed, setSourceSeed] = useState<{ text: string; key: number; open?: boolean; focus?: boolean } | null>(null);
   const [problems, setProblems] = useState<{ section: Section; list: string[] } | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(null);
   const [confirmApply, setConfirmApply] = useState(false);
@@ -98,18 +115,32 @@ export function TagRulesEditor() {
 
   const rules = rulesQ.data ?? EMPTY_RULES;
   const isImp = tab === "implications";
+  const unresolvedFolder = (p: string) => !p.startsWith("/") && !aliases.includes(p.split("/")[0]!.toLowerCase());
 
-  const impGroupsAll = useMemo(() => groupImplicationsByImplied(rules.implications), [rules.implications]);
+  const impGroupsAll = useMemo(
+    () => groupAllImplicationsByImplied(rules.implications, rules.folderImplications),
+    [rules.implications, rules.folderImplications],
+  );
   const aliasGroupsAll = useMemo(() => groupAliasesByTarget(rules.aliases), [rules.aliases]);
 
   const groups = useMemo(() => {
     const base = isImp
-      ? impGroupsAll.map(({ implied, triggers }) => ({ target: implied, items: triggers, totalCount: triggers.length }))
-      : aliasGroupsAll.map(({ target, shorthands }) => ({ target, items: shorthands, totalCount: shorthands.length }));
+      ? impGroupsAll.map(({ implied, triggers, folders }) => ({
+          target: implied,
+          items: triggers,
+          folders,
+          totalCount: triggers.length + folders.length,
+        }))
+      : aliasGroupsAll.map(({ target, shorthands }) => ({
+          target,
+          items: shorthands,
+          folders: [] as string[],
+          totalCount: shorthands.length,
+        }));
 
     const merged =
       draftTarget?.section === tab && !base.some((g) => g.target === draftTarget.tag)
-        ? [...base, { target: draftTarget.tag, items: [], totalCount: 0 }].sort((a, b) => a.target.localeCompare(b.target))
+        ? [...base, { target: draftTarget.tag, items: [], folders: [], totalCount: 0 }].sort((a, b) => a.target.localeCompare(b.target))
         : base;
 
     const q = query.trim().toLowerCase();
@@ -118,10 +149,16 @@ export function TagRulesEditor() {
       .map((g) => {
         const targetHit = g.target.toLowerCase().includes(q);
         const itemHits = g.items.filter((item) => item.toLowerCase().includes(q));
-        if (!targetHit && itemHits.length === 0) return null;
-        return { target: g.target, items: targetHit ? g.items : itemHits, totalCount: g.totalCount };
+        const folderHits = g.folders.filter((folder) => folder.toLowerCase().includes(q));
+        if (!targetHit && itemHits.length === 0 && folderHits.length === 0) return null;
+        return {
+          target: g.target,
+          items: targetHit ? g.items : itemHits,
+          folders: targetHit ? g.folders : folderHits,
+          totalCount: g.totalCount,
+        };
       })
-      .filter((g): g is { target: string; items: string[]; totalCount: number } => g !== null);
+      .filter((g): g is { target: string; items: string[]; folders: string[]; totalCount: number } => g !== null);
   }, [isImp, impGroupsAll, aliasGroupsAll, draftTarget, tab, query]);
 
   const preferred = selectedByTab[tab];
@@ -157,8 +194,22 @@ export function TagRulesEditor() {
     setAddingTarget(false);
     setDraftTarget(null);
     setSourceDraft("");
+    setSourceSeed(null);
     setSourceGen((g) => g + 1);
     setProblems(null);
+  };
+
+  const switchTriggerKind = (next: TriggerKind) => {
+    if (next === triggerKind) {
+      focusSourceInput();
+      return;
+    }
+    setTriggerKind(next);
+    setSourceDraft("");
+    setSourceSeed(null);
+    setSourceGen((g) => g + 1);
+    setProblems(null);
+    focusSourceInput();
   };
 
   const addNewTarget = (raw: string, suggestion?: string) => {
@@ -177,6 +228,31 @@ export function TagRulesEditor() {
 
   const submitSource = (rawValue: string, suggestion?: string) => {
     if (!active) return;
+
+    if (isImp && triggerKind === "folder") {
+      const folder = normalizeFolderPath(suggestion ?? rawValue);
+      if (!folder) return;
+      if ((rules.folderImplications[folder] ?? []).includes(active.target)) {
+        setProblems(null);
+        setSourceDraft("");
+        setSourceSeed(null);
+        setSourceGen((g) => g + 1);
+        focusSourceInput();
+        return;
+      }
+      const next = addFolderImplication(rules, folder, active.target);
+      if (!commit(next, tab)) return;
+      setUnapplied(true);
+      setSourceDraft("");
+      setSourceSeed(null);
+      setSourceGen((g) => g + 1);
+      if (draftTarget?.section === tab && draftTarget.tag === active.target) {
+        setDraftTarget(null);
+      }
+      focusSourceInput();
+      return;
+    }
+
     const item = normalize(suggestion ?? rawValue);
     if (!item) return;
 
@@ -194,6 +270,7 @@ export function TagRulesEditor() {
     if (alreadyPresent) {
       setProblems(null);
       setSourceDraft("");
+      setSourceSeed(null);
       setSourceGen((g) => g + 1);
       focusSourceInput();
       return;
@@ -206,6 +283,7 @@ export function TagRulesEditor() {
     if (!commit(next, tab)) return;
     setUnapplied(true);
     setSourceDraft("");
+    setSourceSeed(null);
     setSourceGen((g) => g + 1);
     if (draftTarget?.section === tab && draftTarget.tag === active.target) {
       setDraftTarget(null);
@@ -219,6 +297,14 @@ export function TagRulesEditor() {
         removeImplication(rules, r.trigger, r.implied),
         "implications",
         `${r.trigger} no longer implies ${r.implied}.`,
+      );
+      return;
+    }
+    if (r.kind === "implication-folder") {
+      removeSaved(
+        removeFolderImplication(rules, r.folder, r.implied),
+        "implications",
+        `${r.folder} no longer implies ${r.implied}.`,
       );
       return;
     }
@@ -259,6 +345,17 @@ export function TagRulesEditor() {
   const hasAnyRules = aliasTotal > 0 || impGroupsAll.length > 0;
   const activeProblems = problems?.section === tab ? problems.list : [];
 
+  const paneMeta = active
+    ? isImp
+      ? [
+          active.folders.length > 0 ? `${active.folders.length} folder${active.folders.length === 1 ? "" : "s"}` : "",
+          active.items.length > 0 ? `${active.items.length} tag${active.items.length === 1 ? "" : "s"}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : `${active.items.length} shorthand${active.items.length === 1 ? "" : "s"}`
+    : "";
+
   return (
     <div className="flex flex-col gap-3">
       <div className="tag-rules-toolbar">
@@ -292,7 +389,7 @@ export function TagRulesEditor() {
             className="input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter…"
+            placeholder={isImp ? "Filter tags or folders…" : "Filter…"}
             aria-label="Filter tag rules"
           />
           {query && (
@@ -317,7 +414,7 @@ export function TagRulesEditor() {
               <Hint
                 text={
                   isImp
-                    ? "When a file gets any trigger tag (or a tag beneath it), it also gets the implied tag, transitively. Files that already carry the implied tag or one of its children are left alone."
+                    ? "When a file gets any trigger tag (or a tag beneath it), or is scanned inside a trigger folder (or a subfolder), it also gets the implied tag, transitively. Files that already carry the implied tag or one of its children are left alone."
                     : "Typing a shorthand while tagging or searching swaps it for the target tag. Also works as a prefix: fig/arms becomes reference/figure/arms."
                 }
               />
@@ -357,7 +454,7 @@ export function TagRulesEditor() {
           <div className="tag-rules-target-list scroll-thin">
             {groups.length > 0 ? (
               groups.map(({ target, totalCount }) => {
-                const { ns, leaf } = splitTag(target);
+                const { ns, leaf } = splitPath(target);
                 const selected = active?.target === target;
                 return (
                   <div key={target} className={`tag-rules-target-row ${selected ? "sel" : ""}`}>
@@ -396,30 +493,69 @@ export function TagRulesEditor() {
           </div>
         </div>
 
-        {/* Right column: triggers or shorthands for the selected tag */}
+        {/* Right column: triggers (tags + folders) or shorthands for the selected tag */}
         <div className="tag-rules-sources">
           <div className="tag-rules-pane-head">
             <span className="tag-rules-pane-title">
               {active ? <TagPath tag={active.target} /> : isImp ? "Triggers" : "Shorthands"}
             </span>
+            {paneMeta && <span className="tag-rules-pane-meta">{paneMeta}</span>}
           </div>
 
           {active ? (
             <>
               <form
-                className="tag-rules-form"
+                className={`tag-rules-form ${isImp ? "has-kind-toggle" : ""}`}
                 onSubmit={(e) => {
                   e.preventDefault();
                   submitSource(sourceDraft);
                 }}
               >
+                {isImp && (
+                  <div className="seg seg-sm" role="group" aria-label="Trigger type">
+                    <button
+                      type="button"
+                      className={triggerKind === "tag" ? "on" : ""}
+                      aria-pressed={triggerKind === "tag"}
+                      title="Trigger when a file gets a tag"
+                      onClick={() => switchTriggerKind("tag")}
+                    >
+                      <Icon name="tag" size={12} />
+                      Tag
+                    </button>
+                    <button
+                      type="button"
+                      className={triggerKind === "folder" ? "on" : ""}
+                      aria-pressed={triggerKind === "folder"}
+                      title="Trigger for files inside a folder"
+                      onClick={() => switchTriggerKind("folder")}
+                    >
+                      <Icon name="folder" size={12} />
+                      Folder
+                    </button>
+                  </div>
+                )}
+
                 <div ref={sourceInputWrapRef} className="tag-rules-form-field">
                   {isImp ? (
                     <TagInput
-                      key={`src-${tab}-${active.target}-${sourceGen}`}
+                      key={`src-${tab}-${triggerKind}-${active.target}-${sourceGen}`}
                       keepOnCommit
-                      placeholder="Add trigger tag…"
-                      onRawChange={setSourceDraft}
+                      pathsOnly={triggerKind === "folder"}
+                      seed={sourceSeed}
+                      placeholder={triggerKind === "folder" ? "alias, alias/folder or /path…" : "Add trigger tag…"}
+                      onRawChange={(raw) => {
+                        if (triggerKind === "tag" && raw.toLowerCase().startsWith("path:")) {
+                          const rest = raw.slice(5);
+                          const nextKey = sourceGen + 1;
+                          setTriggerKind("folder");
+                          setSourceDraft(rest);
+                          setSourceSeed({ text: rest, key: nextKey, open: true, focus: true });
+                          setSourceGen(nextKey);
+                          return;
+                        }
+                        setSourceDraft(raw);
+                      }}
                       onCommit={(raw, suggestion) => submitSource(raw, suggestion)}
                     />
                   ) : (
@@ -444,21 +580,95 @@ export function TagRulesEditor() {
               )}
 
               <div className="tag-rules-source-list scroll-thin">
-                {active.items.length > 0 ? (
+                {isImp ? (
+                  active.folders.length > 0 || active.items.length > 0 ? (
+                    <>
+                      {active.folders.length > 0 && (
+                        <>
+                          <div className="tag-rules-subhead">
+                            <Icon name="folder" size={12} />
+                            <span>Folders</span>
+                            <span className="tag-rules-subhead-count">{active.folders.length}</span>
+                          </div>
+                          {active.folders.map((folder) => (
+                            <div key={`folder:${folder}`} className="tag-rules-source-row">
+                              <div className="tag-rules-source-main">
+                                <span className="tag-rules-kind-icon folder" title="Folder trigger (includes subfolders)">
+                                  <Icon name="folder" size={14} />
+                                </span>
+                                <FolderPath folder={folder} />
+                                {unresolvedFolder(folder) && (
+                                  <span
+                                    className="tag-rules-warn"
+                                    title="No library has this alias, so this rule won't match any files"
+                                  >
+                                    No such library
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className="tag-rules-del"
+                                aria-label={`Remove folder ${folder}`}
+                                title="Remove"
+                                onClick={() =>
+                                  setPendingRemoval({ kind: "implication-folder", folder, implied: active.target })
+                                }
+                              >
+                                <Icon name="close" size={14} />
+                              </button>
+                            </div>
+                          ))}
+                        </>
+                      )}
+
+                      {active.items.length > 0 && (
+                        <>
+                          {active.folders.length > 0 && (
+                            <div className="tag-rules-subhead">
+                              <Icon name="tag" size={12} />
+                              <span>Tags</span>
+                              <span className="tag-rules-subhead-count">{active.items.length}</span>
+                            </div>
+                          )}
+                          {active.items.map((item) => (
+                            <div key={`tag:${item}`} className="tag-rules-source-row">
+                              <div className="tag-rules-source-main">
+                                <span className="tag-rules-kind-icon tag" title="Tag trigger">
+                                  <Icon name="tag" size={13} />
+                                </span>
+                                <TagPath tag={item} />
+                              </div>
+                              <button
+                                type="button"
+                                className="tag-rules-del"
+                                aria-label={`Remove ${item}`}
+                                title="Remove"
+                                onClick={() =>
+                                  setPendingRemoval({ kind: "implication-trigger", trigger: item, implied: active.target })
+                                }
+                              >
+                                <Icon name="close" size={14} />
+                              </button>
+                            </div>
+                          ))}
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <p className="tag-rules-empty">No tag or folder triggers yet.</p>
+                  )
+                ) : active.items.length > 0 ? (
                   active.items.map((item) => (
                     <div key={item} className="tag-rules-source-row">
-                      {isImp ? <TagPath tag={item} /> : <span className="tag-rules-code">{item}</span>}
+                      <span className="tag-rules-code">{item}</span>
                       <button
                         type="button"
                         className="tag-rules-del"
                         aria-label={`Remove ${item}`}
                         title="Remove"
                         onClick={() =>
-                          setPendingRemoval(
-                            isImp
-                              ? { kind: "implication-trigger", trigger: item, implied: active.target }
-                              : { kind: "alias-shorthand", from: item, target: active.target },
-                          )
+                          setPendingRemoval({ kind: "alias-shorthand", from: item, target: active.target })
                         }
                       >
                         <Icon name="close" size={14} />
@@ -466,9 +676,7 @@ export function TagRulesEditor() {
                     </div>
                   ))
                 ) : (
-                  <p className="tag-rules-empty">
-                    {isImp ? "No trigger tags yet." : "No shorthands yet."}
-                  </p>
+                  <p className="tag-rules-empty">No shorthands yet.</p>
                 )}
               </div>
             </>
@@ -481,7 +689,7 @@ export function TagRulesEditor() {
       </div>
 
       <div className="tag-rules-footer">
-        <Hint text="Apply current rules to previously added tags." />
+        <Hint text="Apply current aliases, tag implications, and folder implications to existing files." />
         <button
           type="button"
           className={`btn ${unapplied ? "primary" : ""}`}
@@ -497,15 +705,19 @@ export function TagRulesEditor() {
           title={
             pendingRemoval.kind === "implication-trigger"
               ? "Remove implication?"
-              : pendingRemoval.kind === "implication-target"
-                ? "Remove implied tag?"
-                : pendingRemoval.kind === "alias-shorthand"
-                  ? "Remove alias?"
-                  : "Remove aliases?"
+              : pendingRemoval.kind === "implication-folder"
+                ? "Remove folder implication?"
+                : pendingRemoval.kind === "implication-target"
+                  ? "Remove implied tag?"
+                  : pendingRemoval.kind === "alias-shorthand"
+                    ? "Remove alias?"
+                    : "Remove aliases?"
           }
           body={
             pendingRemoval.kind === "implication-trigger" ? (
               <>Remove implication <b>{pendingRemoval.trigger}</b> ⇒ <b>{pendingRemoval.implied}</b>?</>
+            ) : pendingRemoval.kind === "implication-folder" ? (
+              <>Remove folder implication <code>{pendingRemoval.folder}</code> ⇒ <b>{pendingRemoval.implied}</b>?</>
             ) : pendingRemoval.kind === "implication-target" ? (
               pendingRemoval.count === 0 ? (
                 <>Remove <b>{pendingRemoval.implied}</b>?</>
@@ -535,7 +747,7 @@ export function TagRulesEditor() {
         <Dialog title="Apply rules to existing files?" onClose={() => setConfirmApply(false)}>
           <p className="text-sm text-fg-muted">
             Tags named like an alias are renamed to its target across the whole library, and implied tags are added to
-            every file carrying a rule&apos;s tag. Library files themselves are never changed.
+            every file matching a tag or folder implication. Library files themselves are never changed.
           </p>
           <div className="mt-4 flex justify-end gap-2">
             <button className="btn" onClick={() => setConfirmApply(false)}>Cancel</button>

@@ -10,6 +10,7 @@ import { parseExif, type ExifInfo } from "./exif";
 import * as config from "./config";
 import { catchUpMissingThumbs, deleteThumb, registerOnThumbDrain, repairRotatedThumbs } from "./thumbs";
 import { enqueueEmbeddings } from "./ml";
+import { applyFolderImplicationsForPaths } from "./tags";
 
 const execFileP = promisify(execFile);
 const FFPROBE_TIMEOUT_MS = 30_000;
@@ -154,6 +155,7 @@ async function runScan() {
   progress.total = 0;
   progress.phase = "scanning";
   const touchedFiles = new Set<string>();
+  const addedPaths: { fileId: string; path: string }[] = [];
   try {
     const allLibraries = config.libraryRoots();
     // A missing/unreadable/empty root is far more likely an unmounted share
@@ -199,7 +201,7 @@ async function runScan() {
     for (const [fpId, entry] of rehashQueue) {
       const st = await fsp.stat(entry.path).catch(() => null);
       if (!st) continue;
-      await hashAndAttach({ path: entry.path, size: st.size, mtime: st.mtime }, { id: fpId, fileId: entry.fileId }, touchedFiles);
+      await hashAndAttach({ path: entry.path, size: st.size, mtime: st.mtime }, { id: fpId, fileId: entry.fileId }, touchedFiles, addedPaths);
       progress.processed++;
     }
 
@@ -211,7 +213,7 @@ async function runScan() {
         if (knownPaths.has(filePath)) continue; // already statted during reconciliation
         const st = await fsp.stat(filePath).catch(() => null);
         if (!st) continue; // vanished between readdir and stat
-        await hashAndAttach({ path: filePath, size: st.size, mtime: st.mtime }, null, touchedFiles);
+        await hashAndAttach({ path: filePath, size: st.size, mtime: st.mtime }, null, touchedFiles, addedPaths);
         progress.processed++;
       }
     }
@@ -275,6 +277,11 @@ async function runScan() {
       await db.file.update({ where: { id: fileId }, data: { mtime: max } });
     }
 
+    if (addedPaths.length > 0) {
+      progress.phase = "applying tag rules";
+      await applyFolderImplicationsForPaths(addedPaths);
+    }
+
     enqueueMissingThumbs();
     await enqueueEmbeddings(); // no-op when ML disabled
   } finally {
@@ -292,6 +299,7 @@ async function hashAndAttach(
   item: { path: string; size: number; mtime: Date },
   existingPath: { id: number; fileId: string } | null,
   touched: Set<string>,
+  addedPaths: { fileId: string; path: string }[],
 ) {
   let hash: string;
   try {
@@ -324,13 +332,17 @@ async function hashAndAttach(
   const pathData = { size: BigInt(item.size), mtime: item.mtime, fileId: hash };
   if (existingPath !== null) {
     await db.filePath.update({ where: { id: existingPath.id }, data: pathData });
-    if (existingPath.fileId !== hash) touched.add(existingPath.fileId); // old file lost a path
+    if (existingPath.fileId !== hash) {
+      touched.add(existingPath.fileId); // old file lost a path
+      addedPaths.push({ fileId: hash, path: item.path });
+    }
   } else {
     await db.filePath.upsert({
       where: { path: item.path },
       create: { path: item.path, ...pathData },
       update: pathData,
     });
+    addedPaths.push({ fileId: hash, path: item.path });
   }
 }
 

@@ -12,6 +12,7 @@ import * as config from "./config";
 const rulesSchema = z.object({
   aliases: z.record(z.string(), z.string()).default({}),
   implications: z.record(z.string(), z.array(z.string())).default({}),
+  folderImplications: z.record(z.string(), z.array(z.string())).default({}),
 });
 
 /** Tag rules once held `timelineHidden`; move those tags into config's

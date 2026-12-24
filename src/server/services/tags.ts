@@ -1,11 +1,13 @@
 import "server-only";
+import path from "node:path";
 import { db } from "refr/server/db";
 import type { Prisma } from "../../../generated/prisma";
 import { invalidateTagVectors, invalidateAllTagVectors } from "./ml";
 
 import { ancestors, isUnder, normalize } from "refr/lib/tag-names";
 import { matchTier } from "refr/lib/match";
-import { expandImplications, resolveAlias, rewriteRuleTags } from "refr/lib/tag-rules";
+import { expandImplications, resolveAlias, rewriteRuleTags, type TagRules } from "refr/lib/tag-rules";
+import { resolveAliasedPath } from "refr/lib/timeline";
 import { getRules, updateRules } from "./tagRules";
 import * as config from "./config";
 
@@ -394,11 +396,60 @@ export async function forFiles(fileIds: string[]): Promise<string[]> {
   return tags.map((t) => t.name).sort();
 }
 
+function resolveFolderRuleDir(folder: string, aliases: Record<string, string>): string | null {
+  if (folder.startsWith("/")) return path.resolve(folder);
+  const slash = folder.indexOf("/");
+  const head = (slash === -1 ? folder : folder.slice(0, slash)).toLowerCase();
+  const root = aliases[head];
+  if (!root) return null;
+  const resolved = resolveAliasedPath(folder, aliases);
+  if (resolved === null) return null;
+  const abs = path.resolve(resolved);
+  const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return abs === root || abs.startsWith(rootPrefix) ? abs : null;
+}
+
+function resolvedFolderRules(rules: TagRules): { prefix: string; implied: string[] }[] {
+  const entries = Object.entries(rules.folderImplications);
+  if (entries.length === 0) return [];
+  const aliases = config.libraryAliases();
+  const out: { prefix: string; implied: string[] }[] = [];
+  for (const [folder, direct] of entries) {
+    const dir = resolveFolderRuleDir(folder, aliases);
+    if (!dir) continue;
+    const all = [...new Set([...direct, ...expandImplications(rules, direct)])];
+    const implied = all.filter((t) => !all.some((other) => other !== t && isUnder(other, t)));
+    if (implied.length === 0) continue;
+    const prefix = dir.endsWith(path.sep) ? dir : dir + path.sep;
+    out.push({ prefix, implied });
+  }
+  // Apply deeper folders before shallower ones so redundant ancestor inserts are skipped.
+  return out.sort((a, b) => b.prefix.length - a.prefix.length);
+}
+
+/** Apply folder implications (and their transitive tag implications) to newly
+ *  discovered or re-attached file paths during scanning. */
+export async function applyFolderImplicationsForPaths(
+  entries: { fileId: string; path: string }[],
+): Promise<number> {
+  if (entries.length === 0) return 0;
+  const folderRules = resolvedFolderRules(getRules());
+  if (folderRules.length === 0) return 0;
+  const changed = new Set<string>();
+  for (const { prefix, implied } of folderRules) {
+    const matching = entries.filter((e) => e.path.startsWith(prefix)).map((e) => e.fileId);
+    if (matching.length === 0) continue;
+    const { changes } = await applyTags(matching, [], [], implied);
+    for (const c of changes) changed.add(c.fileId);
+  }
+  return changed.size;
+}
+
 /**
  * Apply the current tag rules to files tagged before the rules existed:
  * existing tags named by an alias source are renamed to the alias target (with
- * descendants), then every implication is backfilled onto files carrying its
- * tag or a descendant. Returns how many tags were renamed and files changed.
+ * descendants), then every tag implication and folder implication is backfilled
+ * onto matching files. Returns how many tags were renamed and files changed.
  */
 export async function applyRulesToExisting(): Promise<{ renamedTags: number; changedFiles: number }> {
   let renamedTags = 0;
@@ -422,6 +473,22 @@ export async function applyRulesToExisting(): Promise<{ renamedTags: number; cha
       );
       if (rows.length === 0) break;
       after = rows[rows.length - 1]!.id;
+      const { changes } = await applyTags(rows.map((r) => r.id), [], [], implied);
+      for (const c of changes) changed.add(c.fileId);
+    }
+  }
+  for (const { prefix, implied } of resolvedFolderRules(rules)) {
+    const hi = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    let after = "";
+    for (;;) {
+      const rows = await db.$queryRawUnsafe<{ path: string; id: string }[]>(
+        `SELECT fp.path, fp.fileId AS id FROM FilePath fp
+         WHERE fp.path >= ? AND fp.path < ? AND fp.path > ?
+         ORDER BY fp.path LIMIT 400`,
+        prefix, hi, after,
+      );
+      if (rows.length === 0) break;
+      after = rows[rows.length - 1]!.path;
       const { changes } = await applyTags(rows.map((r) => r.id), [], [], implied);
       for (const c of changes) changed.add(c.fileId);
     }
