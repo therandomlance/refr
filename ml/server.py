@@ -478,7 +478,8 @@ class SuggestImagesReq(BaseModel):
 
 
 class SuggestTagsReq(BaseModel):
-    vector: list[float]
+    vector: list[float] | None = None
+    vectors: list[list[float]] | None = None
     excludeNames: list[str] = []
     limit: int = 5
     perGroup: int | None = None
@@ -511,7 +512,8 @@ def suggest_images(req: SuggestImagesReq):
 def suggest_tags(req: SuggestTagsReq):
     mat, _ids, _index, mat_stamp, mem, _mem_stamp = current_full_snapshot()
     return engine.suggest_tags(
-        vector=np.asarray(req.vector, dtype=np.float32),
+        vector=np.asarray(req.vector, dtype=np.float32) if req.vector is not None else None,
+        vectors=np.asarray(req.vectors, dtype=np.float32) if req.vectors is not None else None,
         mat=mat,
         mat_stamp=mat_stamp,
         mem=mem,

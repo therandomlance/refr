@@ -1423,14 +1423,17 @@ async function excludedTagsForFile(fileId: string): Promise<Set<string>> {
 }
 
 async function trySuggestTagsShared(
-  v: Float32Array,
+  input: Float32Array | Float32Array[],
   excludeNames: Set<string>,
   limit: number,
 ): Promise<{ tag: string; score: number }[] | null> {
   if (!(await isReady())) return null;
   try {
+    const vecPayload = Array.isArray(input)
+      ? (input.length === 1 ? { vector: Array.from(input[0]!) } : { vectors: input.map((v) => Array.from(v)) })
+      : { vector: Array.from(input) };
     const r = await post<{ ready: boolean; tags?: { tag: string; score: number }[] }>("/suggest/tags", {
-      vector: Array.from(v),
+      ...vecPayload,
       excludeNames: [...excludeNames],
       limit,
     });
@@ -1441,14 +1444,17 @@ async function trySuggestTagsShared(
 }
 
 async function trySuggestTagGroupsShared(
-  v: Float32Array,
+  input: Float32Array | Float32Array[],
   excludeNames: Set<string>,
   perGroup: number,
 ): Promise<SuggestedTagGroup[] | null> {
   if (!(await isReady())) return null;
   try {
+    const vecPayload = Array.isArray(input)
+      ? (input.length === 1 ? { vector: Array.from(input[0]!) } : { vectors: input.map((v) => Array.from(v)) })
+      : { vector: Array.from(input) };
     const r = await post<{ ready: boolean; groups?: SuggestedTagGroup[] }>("/suggest/tags", {
-      vector: Array.from(v),
+      ...vecPayload,
       excludeNames: [...excludeNames],
       perGroup,
     });
@@ -1490,49 +1496,49 @@ function sampleIds(ids: string[], max: number): string[] {
   return out;
 }
 
-async function selectionCentroidAndExclusions(
+async function selectionEmbeddingsAndExclusions(
   fileIds: string[],
-): Promise<{ v: Float32Array; excludeNames: Set<string> } | null> {
+): Promise<{ vectors: Float32Array[]; centroid: Float32Array; excludeNames: Set<string> } | null> {
   if (!config.get().ml.enabled || fileIds.length === 0) return null;
   const unique = [...new Set(fileIds)];
   if (unique.length === 1) {
     const v = await fileVector(unique[0]!);
     if (!v) return null;
-    return { v, excludeNames: await excludedTagsForFile(unique[0]!) };
+    return { vectors: [v], centroid: v, excludeNames: await excludedTagsForFile(unique[0]!) };
   }
   const embedIds = sampleIds(unique, MAX_CENTROID_EMBEDDINGS);
   const rows = await loadEmbeddingsForFiles(embedIds, currentModelId());
   if (rows.length === 0) return null;
   const dim = rows[0]!.vector.length / 4;
   if (dim <= 0) return null;
-  const v = new Float32Array(dim);
-  let matched = 0;
+  const vectors: Float32Array[] = [];
+  const sum = new Float32Array(dim);
   for (const r of rows) {
-    const sv = toVec(r.vector);
+    const sv = toVecCopy(r.vector);
     if (sv.length !== dim) continue;
-    for (let i = 0; i < dim; i++) v[i]! += sv[i]!;
-    matched++;
+    vectors.push(sv);
+    for (let i = 0; i < dim; i++) sum[i]! += sv[i]!;
   }
-  if (matched === 0) return null;
-  for (let i = 0; i < dim; i++) v[i]! /= matched;
+  if (vectors.length === 0) return null;
+  for (let i = 0; i < dim; i++) sum[i]! /= vectors.length;
   // forFiles = intersection of tags across the selection — those are no-ops to add
   const existing = await forFiles(unique);
   const excludeNames = new Set<string>();
   for (const name of existing) {
     for (const a of ancestors(name)) excludeNames.add(a);
   }
-  return { v: normalize(v), excludeNames };
+  return { vectors, centroid: normalize(sum), excludeNames };
 }
 
-/** Suggested tags for a multi-selection: centroid of the selected files'
- *  embeddings vs the tag matrix (§13.7, single-file logic reused). Excludes
- *  tags the WHOLE selection already carries + their ancestors. */
+/** Suggested tags for a multi-selection: averages predicted tag probabilities
+ *  across up to 64 sampled files through the shared model (falling back to the
+ *  centroid against TagVector while warming). Excludes tags already on every file. */
 export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: string; score: number }[]> {
-  const ctx = await selectionCentroidAndExclusions(fileIds);
+  const ctx = await selectionEmbeddingsAndExclusions(fileIds);
   if (!ctx) return [];
-  const shared = await trySuggestTagsShared(ctx.v, ctx.excludeNames, 5);
+  const shared = await trySuggestTagsShared(ctx.vectors, ctx.excludeNames, 5);
   if (shared) return shared;
-  return scoreTags(ctx.v, await tagMatrix(), ctx.excludeNames);
+  return scoreTags(ctx.centroid, await tagMatrix(), ctx.excludeNames);
 }
 
 /** Suggested tags for a multi-selection split into subsections by top-level tag. */
@@ -1540,11 +1546,11 @@ export async function suggestTagGroupsForFiles(
   fileIds: string[],
   perGroup = 5,
 ): Promise<SuggestedTagGroup[]> {
-  const ctx = await selectionCentroidAndExclusions(fileIds);
+  const ctx = await selectionEmbeddingsAndExclusions(fileIds);
   if (!ctx) return [];
-  const shared = await trySuggestTagGroupsShared(ctx.v, ctx.excludeNames, perGroup);
+  const shared = await trySuggestTagGroupsShared(ctx.vectors, ctx.excludeNames, perGroup);
   if (shared) return shared;
-  return scoreTagsByRoot(ctx.v, await tagMatrix(), ctx.excludeNames, perGroup);
+  return scoreTagsByRoot(ctx.centroid, await tagMatrix(), ctx.excludeNames, perGroup);
 }
 
 export async function reembedAll() {

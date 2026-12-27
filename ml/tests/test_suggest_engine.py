@@ -198,6 +198,21 @@ class SuggestEngineTest(unittest.TestCase):
             art_group = next(g for g in t_grp["groups"] if g["root"] == "art")
             self.assertEqual(art_group["tags"][0]["tag"], "art/alpha")
 
+            # Multi-selection probability averaging: mixed art/alpha + ref/gamma selection surfaces BOTH!
+            t_multi = engine.suggest_tags(
+                vectors=np.stack([X[25], X[65]]),
+                mat=X,
+                mat_stamp=stamp,
+                mem=mem,
+                get_snapshot=snap_fn,
+                exclude_names=set(),
+                limit=5,
+            )
+            self.assertTrue(t_multi["ready"])
+            multi_names = {t["tag"] for t in t_multi["tags"][:4]}
+            self.assertIn("art/alpha", multi_names)
+            self.assertIn("ref/gamma", multi_names)
+
             # Reloading persisted Shared MTL from disk works without retraining
             engine2 = suggest_engine.SuggestionEngine(model_id, "cpu", shared_path, None)
             self.assertTrue(engine2.mtl.status()["ready"])

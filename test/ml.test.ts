@@ -27,7 +27,7 @@ let releaseTexts: (() => void) | undefined;
 let textBatches = 0;
 let lastKnn: { vector: number[]; excludeIds?: string[] } | undefined;
 let lastSuggestImages: { tag: string; mode: string; k: number; skip: number; excludeTag?: string; excludeIds?: string[]; denyIds?: string[]; includeIds?: string[] } | undefined;
-let lastSuggestTags: { vector: number[]; excludeNames: string[]; limit?: number; perGroup?: number } | undefined;
+let lastSuggestTags: { vector?: number[]; vectors?: number[][]; excludeNames: string[]; limit?: number; perGroup?: number } | undefined;
 let sharedSuggestReady = false;
 let sharedWarmCount = 0;
 const stub = http.createServer((req, res) => {
@@ -631,9 +631,18 @@ describe("ml (stub sidecar)", () => {
 
   it("supports Option 2b ('local') and Option 3 ('graph') suggestion modes end-to-end with fallback", async () => {
     const id = "ml-shared-mode-file";
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
-    await db.fileEmbedding.create({
-      data: { fileId: id, vector: Buffer.from(new Float32Array(vec(19)).buffer), model: mlModel() },
+    const id2 = "ml-shared-mode-file-2";
+    await db.file.createMany({
+      data: [
+        { id, size: 1, mtime: new Date(), mediaType: "image" },
+        { id: id2, size: 1, mtime: new Date(), mediaType: "image" },
+      ],
+    });
+    await db.fileEmbedding.createMany({
+      data: [
+        { fileId: id, vector: Buffer.from(new Float32Array(vec(19)).buffer), model: mlModel() },
+        { fileId: id2, vector: Buffer.from(new Float32Array(vec(23)).buffer), model: mlModel() },
+      ],
     });
     await setTags([id], ["mlshared/a"], []);
     await ml.excludeSuggestion("mlshared/a", "ml1");
@@ -655,8 +664,16 @@ describe("ml (stub sidecar)", () => {
       sharedSuggestReady = true;
       const tags = await ml.suggestTagsForFile(id);
       expect(tags[0]).toEqual({ tag: "shared/hit", score: 0.94 });
+      expect(lastSuggestTags?.vector?.length).toBe(768);
       const groups = await ml.suggestTagGroupsForFile(id, 3);
       expect(groups[0]?.root).toBe("shared");
+
+      // Multi-selection sends individual file vectors (not a single smeared centroid)
+      lastSuggestTags = undefined;
+      const multiTags = await ml.suggestTagsForFiles([id, id2]);
+      expect(multiTags[0]).toEqual({ tag: "shared/hit", score: 0.94 });
+      expect(lastSuggestTags!.vectors?.length).toBe(2);
+      expect(lastSuggestTags!.vector).toBeUndefined();
 
       // When shared model is still warming up ({ ready: false }), gracefully falls back to tagMatrix
       sharedSuggestReady = false;
@@ -681,7 +698,7 @@ describe("ml (stub sidecar)", () => {
       sharedSuggestReady = false;
       config.patch({ ml: { tagModel: "local" } });
       await ml.restoreSuggestion("mlshared/a", "ml1");
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { id: { in: [id, id2] } } });
       await db.tag.deleteMany({ where: { name: "mlshared/a" } });
     }
   });

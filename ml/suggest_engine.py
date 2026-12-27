@@ -783,17 +783,22 @@ class SharedMTLManager:
         return out
 
     def score_tags_for_vector(self, vec: np.ndarray, geom: GeometrySnapshot) -> dict[str, float]:
-        """Return {tag: probability} for one image (or selection centroid) vector in <1 ms."""
+        """Return {tag: probability} for one image vector in <1 ms."""
+        return self.score_tags_for_vectors(vec[None, :], geom)
+
+    def score_tags_for_vectors(self, vecs: np.ndarray, geom: GeometrySnapshot) -> dict[str, float]:
+        """Return {tag: mean probability} across one or more image vectors in a single batched pass."""
         with self._lock:
             net = self._net
             tags = self._tags
-        if net is None or not tags:
+        if net is None or not tags or vecs.shape[0] == 0:
             return {}
-        zm = geom.transform_mtl(vec[None, :])
+        zm = geom.transform_mtl(vecs)
         with torch.inference_mode():
-            logits = net(torch.from_numpy(zm))[0].numpy()
+            logits = net(torch.from_numpy(zm)).numpy()
         probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
-        return {t: float(probs[i]) for i, t in enumerate(tags)}
+        mean_probs = probs.mean(axis=0)
+        return {t: float(mean_probs[i]) for i, t in enumerate(tags)}
 
 
 # ------------------------------------------------------------------ Option 2b: Stage-2 Local Polish
@@ -1159,7 +1164,8 @@ class SuggestionEngine:
     def suggest_tags(
         self,
         *,
-        vector: np.ndarray,
+        vector: np.ndarray | None = None,
+        vectors: np.ndarray | None = None,
         mat: np.ndarray,
         mat_stamp: Any,
         mem: Any,
@@ -1168,17 +1174,28 @@ class SuggestionEngine:
         limit: int = 5,
         per_group: int | None = None,
     ) -> dict[str, Any]:
-        """Score active tags for one file (or selection centroid) vector using Shared MTL.
+        """Score active tags for one file vector or a batch of selected file vectors
+        (averaging predicted tag probabilities across the selection) using Shared MTL.
         Returns {ready: bool, tags?: [...], groups?: [...]}."""
         if mat is None or len(mat) == 0:
             return {"ready": False}
         self.mtl.ensure_warm_async(get_snapshot, self.geom_cache)
         geom = self.geom_cache.get(mat, mat_stamp)
-        v = unit_vec(np.asarray(vector, dtype=np.float32))
-        if v.ndim != 1 or v.shape[0] != geom.d:
+
+        if vectors is not None:
+            V = np.asarray(vectors, dtype=np.float32)
+            if V.ndim != 2 or V.shape[0] == 0 or V.shape[1] != geom.d:
+                return {"ready": False}
+            V = unit_rows(V)
+        elif vector is not None:
+            v = unit_vec(np.asarray(vector, dtype=np.float32))
+            if v.ndim != 1 or v.shape[0] != geom.d:
+                return {"ready": False}
+            V = v[None, :]
+        else:
             return {"ready": False}
 
-        probs = self.mtl.score_tags_for_vector(v, geom)
+        probs = self.mtl.score_tags_for_vectors(V, geom)
         if not probs:
             return {"ready": False}
 
