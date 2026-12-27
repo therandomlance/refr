@@ -59,7 +59,7 @@ type MlRuntime = {
   child: ChildProcess | null;
   bootstrapChild?: ChildProcess | null;
   port?: number | null;
-  healthInfo: { device?: string; model?: string };
+  healthInfo: { device?: string; model?: string; embedBatchSize?: number };
   healthCache: { ready: boolean; t: number; model: string } | null;
   restarts: number;
   stopping: boolean;
@@ -170,7 +170,7 @@ async function tagStats(): Promise<MlStatus["tags"]> {
   const [total, vectors, shared] = await Promise.all([
     db.tag.count(),
     db.tagVector.count({ where: { model: vectorParams(modelId).key } }),
-    fetchSharedStatus(),
+    fetchSharedStatus(!embedJob.running),
   ]);
   return {
     total,
@@ -308,7 +308,7 @@ async function waitReady(timeoutMs = 600_000): Promise<boolean> {
     if (runtime.stopping || !config.get().ml.enabled) return false;
     // model check: a dying predecessor (other model) can still answer /health
     if (h?.status === "ready" && h.model === currentModelId()) {
-      runtime.healthInfo = { device: h.device, model: h.model };
+      runtime.healthInfo = { device: h.device, model: h.model, embedBatchSize: h.embedBatchSize };
       return true;
     }
     await new Promise((r) => setTimeout(r, 2000));
@@ -316,12 +316,12 @@ async function waitReady(timeoutMs = 600_000): Promise<boolean> {
   return false;
 }
 
-async function health(): Promise<{ status: string; device?: string; model?: string } | null> {
+async function health(): Promise<{ status: string; device?: string; model?: string; embedBatchSize?: number } | null> {
   try {
     const res = await fetch(`http://127.0.0.1:${config.get().ml.port}/health`, {
       signal: AbortSignal.timeout(3000),
     });
-    return (await res.json()) as { status: string; device?: string; model?: string };
+    return (await res.json()) as { status: string; device?: string; model?: string; embedBatchSize?: number };
   } catch {
     return null;
   }
@@ -345,7 +345,13 @@ export async function isReady(): Promise<boolean> {
   // stored under the configured model's id.
   const ready = h?.status === "ready" && h.model === modelId;
   runtime.healthCache = { ready, t: now, model: modelId };
-  if (ready && h?.device) runtime.healthInfo = { device: h.device, model: h.model };
+  if (ready && h) {
+    runtime.healthInfo = {
+      device: h.device ?? runtime.healthInfo.device,
+      model: h.model ?? runtime.healthInfo.model,
+      embedBatchSize: h.embedBatchSize,
+    };
+  }
   if (ready && !runtime.stopping && config.get().ml.enabled) runtime.state = "ready";
   return ready;
 }
@@ -426,7 +432,7 @@ async function startSidecar() {
       if (await probeSidecar()) {
         if (runtime.stopping || !config.get().ml.enabled) return;
         runtime.state = "ready";
-        runtime.healthInfo = { device: h.device, model: h.model };
+        runtime.healthInfo = { device: h.device, model: h.model, embedBatchSize: h.embedBatchSize };
         runtime.restarts = 0;
         log("reusing existing sidecar");
         void enqueueEmbeddings();
@@ -551,7 +557,9 @@ async function fetchNextEmbedBatch(
   batchSize: number,
 ): Promise<EmbedBatch | null> {
   let cursor = startCursor;
+  const collected: { fileId: string }[] = [];
   for (;;) {
+    const need = batchSize - collected.length;
     const batch = await db.$queryRawUnsafe<{ fileId: string }[]>(
       `SELECT f.id AS fileId FROM File f
        LEFT JOIN FileEmbedding fe ON fe.fileId = f.id AND fe.model = ?
@@ -559,20 +567,29 @@ async function fetchNextEmbedBatch(
        ORDER BY f.id LIMIT ?`,
       modelId,
       cursor,
-      batchSize,
+      need,
     );
-    if (batch.length === 0) return null;
-    const batchEnd = batch[batch.length - 1]!.fileId;
+    if (batch.length === 0) {
+      return collected.length > 0 ? { batchEnd: cursor, withThumbs: collected } : null;
+    }
+    cursor = batch[batch.length - 1]!.fileId;
     const checked = await Promise.all(
       batch.map(async (b) =>
         (await fsp.access(thumbPath(b.fileId)).then(() => true, () => false)) ? b : null,
       ),
     );
-    const withThumbs = checked.filter((x): x is { fileId: string } => x !== null);
-    if (withThumbs.length > 0) return { batchEnd, withThumbs };
-    cursor = batchEnd;
+    for (const item of checked) {
+      if (item !== null) collected.push(item);
+    }
+    if (collected.length >= batchSize || batch.length < need) {
+      return collected.length > 0 ? { batchEnd: cursor, withThumbs: collected } : null;
+    }
   }
 }
+
+const EMBED_UPSERT_CHUNK = 200;
+// Cold first-time torch.compile on a slow CPU server can take ~40-90s on the first bulk batch.
+const EMBED_BATCH_TIMEOUT_MS = 300_000;
 
 async function writeEmbeddingBatch(
   withThumbs: { fileId: string }[],
@@ -581,17 +598,43 @@ async function writeEmbeddingBatch(
   modelId: string,
 ): Promise<void> {
   if (kept.length === 0) return;
-  await db.$transaction(
-    kept.map((idx, i) => {
-      const fileId = withThumbs[idx]!.fileId;
-      const bytes = vecToBytes(vectors[i]!);
-      return db.fileEmbedding.upsert({
-        where: { fileId },
-        create: { fileId, vector: bytes, model: modelId },
-        update: { vector: bytes, model: modelId },
-      });
-    }),
+  const now = Date.now();
+  for (let offset = 0; offset < kept.length; offset += EMBED_UPSERT_CHUNK) {
+    const end = Math.min(kept.length, offset + EMBED_UPSERT_CHUNK);
+    const placeholders: string[] = [];
+    const params: unknown[] = [];
+    for (let i = offset; i < end; i++) {
+      const idx = kept[i]!;
+      placeholders.push("(?, ?, ?, ?)");
+      params.push(withThumbs[idx]!.fileId, vecToBytes(vectors[i]!), modelId, now);
+    }
+    await db.$executeRawUnsafe(
+      `INSERT INTO "FileEmbedding" ("fileId", "vector", "model", "updatedAt")
+       SELECT column1, column2, column3, column4
+       FROM (VALUES ${placeholders.join(",")})
+       WHERE EXISTS (SELECT 1 FROM "File" f WHERE f.id = column1)
+       ON CONFLICT("fileId") DO UPDATE SET
+         "vector" = excluded."vector",
+         "model" = excluded."model",
+         "updatedAt" = excluded."updatedAt"`,
+      ...params,
+    );
+  }
+}
+
+type InFlightEmbed = {
+  batch: EmbedBatch;
+  promise: Promise<{ vectors: Float32Array[]; kept: number[] }>;
+};
+
+function startEmbedBatch(batch: EmbedBatch): InFlightEmbed {
+  const promise = embedImages(
+    batch.withThumbs.map((b) => thumbPath(b.fileId)),
+    EMBED_BATCH_TIMEOUT_MS,
   );
+  // Prevent unhandled rejection if an earlier batch fails or cancels before we await this one.
+  promise.catch(() => undefined);
+  return { batch, promise };
 }
 
 /** Background: embed files lacking a current-model embedding in pipelined batches. */
@@ -620,45 +663,89 @@ export function enqueueEmbeddings(): Promise<void> {
           }
         }
         const modelId = currentModelId();
-        const batchSize = runtime.healthInfo.device === "cuda" ? 64 : 16;
-        // Keyset-page by f.id so thumbless files never stall the queue. Double-buffer:
-        // commit batch N and prefetch batch N+1 while the sidecar encodes batch N+1/N.
-        let current = await fetchNextEmbedBatch(modelId, "", batchSize);
+        const advertised = runtime.healthInfo.embedBatchSize;
+        const batchSize =
+          typeof advertised === "number" && Number.isInteger(advertised) && advertised >= 1 && advertised <= 256
+            ? advertised
+            : runtime.healthInfo.device === "cuda"
+              ? 64
+              : 16;
+        // Keyset-page by f.id so thumbless files never stall the queue. Keep up to two
+        // /embed/image requests in flight so the sidecar decodes & resizes batch N+1 on
+        // decode_pool while batch N executes model inference, overlapped with batch N-1's
+        // SQLite write and batch N+1's path prefetch.
+        const first = await fetchNextEmbedBatch(modelId, "", batchSize);
+        if (!first) continue;
+        let active: InFlightEmbed | null = startEmbedBatch(first);
+        let next: InFlightEmbed | null = null;
+        let exhausted = false;
         let pendingWrite: Promise<void> = Promise.resolve();
         let retries = 0;
         try {
-          while (current) {
-            if (!config.get().ml.enabled || !(await isReady()) || thumbStatus().running) return;
-            const batch = current;
-            const embedPromise = embedImages(batch.withThumbs.map((b) => thumbPath(b.fileId)));
-            // Wait for the prior batch's DB write before issuing the next SQLite read
-            // (Prisma uses connection_limit=1), overlapping both with sidecar inference.
-            const prefetchPromise = pendingWrite.then(() =>
-              fetchNextEmbedBatch(modelId, batch.batchEnd, batchSize),
-            );
+          while (active) {
+            const current = active;
+            // Overlap prior batch's DB write + next batch's SQLite read + next batch's HTTP
+            // dispatch (sidecar image decode) with `current.promise` inference.
+            const nextPrep: Promise<InFlightEmbed | null> =
+              next !== null
+                ? Promise.resolve(next)
+                : exhausted
+                  ? Promise.resolve(null)
+                  : pendingWrite.then(async () => {
+                      if (!config.get().ml.enabled || thumbStatus().running) return null;
+                      const nextBatch = await fetchNextEmbedBatch(modelId, current.batch.batchEnd, batchSize);
+                      if (!nextBatch) {
+                        exhausted = true;
+                        return null;
+                      }
+                      if (!config.get().ml.enabled || thumbStatus().running) return null;
+                      return startEmbedBatch(nextBatch);
+                    });
             try {
-              const { vectors, kept } = await embedPromise;
+              const { vectors, kept } = await current.promise;
               await pendingWrite;
-              pendingWrite = writeEmbeddingBatch(batch.withThumbs, vectors, kept, modelId);
-              current = await prefetchPromise;
+              pendingWrite = writeEmbeddingBatch(current.batch.withThumbs, vectors, kept, modelId);
+              const preparedNext = await nextPrep;
               retries = 0;
+              if (!preparedNext) {
+                active = null;
+                next = null;
+                break;
+              }
+              if (!config.get().ml.enabled || !(await isReady()) || thumbStatus().running) {
+                next = preparedNext;
+                active = null;
+                return;
+              }
+              active = preparedNext;
+              next = null;
             } catch (err) {
-              // Drain prefetch errors quietly so nothing triggers an unhandled rejection.
-              await prefetchPromise.catch(() => undefined);
+              const preparedNext = await nextPrep.catch(() => null);
+              if (preparedNext) {
+                await preparedNext.promise.catch(() => undefined);
+              }
               await pendingWrite.catch(() => undefined);
               pendingWrite = Promise.resolve();
+              next = null;
+              exhausted = false;
               const msg = err instanceof Error ? err.message : String(err);
               if (retries < 1 && config.get().ml.enabled && !thumbStatus().running) {
                 retries++;
                 console.warn(`[ml] embedding batch failed (${msg}); retrying once…`);
                 await new Promise((r) => setTimeout(r, 1000));
+                if (!config.get().ml.enabled || !(await isReady()) || thumbStatus().running) return;
+                active = startEmbedBatch(current.batch);
                 continue;
               }
               console.error("[ml] embedding pass aborted:", msg);
+              active = null;
               return; // sidecar/DB hiccup — next scan/boot retries
             }
           }
         } finally {
+          if (next) {
+            await next.promise.catch(() => undefined);
+          }
           await pendingWrite.catch((err) => {
             console.error("[ml] embedding batch write failed:", err instanceof Error ? err.message : String(err));
           });
@@ -708,13 +795,13 @@ async function getJson<T>(endpoint: string, timeoutMs = 5_000): Promise<T> {
   }
 }
 
-async function post<T>(endpoint: string, body: unknown): Promise<T> {
+async function post<T>(endpoint: string, body: unknown, timeoutMs = 120_000): Promise<T> {
   try {
     const res = await fetch(`http://127.0.0.1:${config.get().ml.port}${endpoint}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) throw new Error(`sidecar ${endpoint}: ${res.status}`);
     return (await res.json()) as T;
@@ -730,10 +817,12 @@ export async function embedText(texts: string[]): Promise<Float32Array[]> {
 
 async function embedImages(
   imagePaths: string[],
+  timeoutMs = 120_000,
 ): Promise<{ vectors: Float32Array[]; kept: number[] }> {
   const r = await post<{ vectors?: number[][]; vectorsB64?: string; dim?: number; kept: number[] }>(
     "/embed/image",
     { paths: imagePaths, encoding: "f32b64" },
+    timeoutMs,
   );
   if (typeof r.vectorsB64 === "string" && typeof r.dim === "number") {
     if (r.dim <= 0 || r.kept.length === 0) return { vectors: [], kept: r.kept };
@@ -1091,9 +1180,10 @@ export function suggestionMode(): TagModelMode {
   return config.get().ml.tagModel;
 }
 
-async function fetchSharedStatus(): Promise<NonNullable<MlStatus["tags"]>["shared"]> {
+async function fetchSharedStatus(refresh = true): Promise<NonNullable<MlStatus["tags"]>["shared"]> {
   try {
-    return await getJson<NonNullable<NonNullable<MlStatus["tags"]>["shared"]>>("/shared/status", 3_000);
+    const suffix = refresh ? "" : "?refresh=0";
+    return await getJson<NonNullable<NonNullable<MlStatus["tags"]>["shared"]>>(`/shared/status${suffix}`, 3_000);
   } catch {
     return undefined;
   }

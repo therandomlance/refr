@@ -1,9 +1,7 @@
 """refr CLIP sidecar: embeddings + in-RAM kNN. See SPEC.md §13.1."""
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,9 +12,9 @@ import open_clip
 import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from PIL import Image
 from pydantic import BaseModel
 
+import embed_engine
 import tagmath
 import suggest_engine
 
@@ -58,18 +56,19 @@ MODEL_ID = f"{args.model}__{args.pretrained}"
 model = None
 preprocess = None
 tokenizer = None
+embedder: embed_engine.VisualEmbedder | None = None
 model_lock = threading.Lock()
-decode_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
 state = {"status": "booting"}
 
 
 def load_model():
-    global model, preprocess, tokenizer
+    global model, preprocess, tokenizer, embedder
     state["status"] = "loading"
     m, _, pp = open_clip.create_model_and_transforms(args.model, pretrained=args.pretrained)
     model = m.to(device).eval()
     preprocess = pp
     tokenizer = open_clip.get_tokenizer(args.model)
+    embedder = embed_engine.VisualEmbedder(model, preprocess, device, model_lock)
     state["status"] = "ready"
     # Pre-warm the in-RAM embedding matrix right after the model loads so the first
     # similar / semantic search doesn't block waiting to load all embeddings from SQLite.
@@ -327,11 +326,17 @@ class Health(BaseModel):
     status: str
     device: str
     model: str
+    embedBatchSize: int | None = None
 
 
 @app.get("/health")
 def health():
-    return Health(status=state["status"], device=device, model=f"{args.model}__{args.pretrained}")
+    return Health(
+        status=state["status"],
+        device=device,
+        model=f"{args.model}__{args.pretrained}",
+        embedBatchSize=embedder.recommended_batch_size if embedder is not None else None,
+    )
 
 
 class TextReq(BaseModel):
@@ -356,7 +361,7 @@ def encode_text(texts):
         raise HTTPException(status_code=503, detail="model not ready")
     if not texts:
         return np.zeros((0, 0), dtype=np.float32)
-    with model_lock, torch.no_grad():
+    with model_lock, torch.inference_mode():
         tokens = tokenizer(texts).to(device)
         feats = model.encode_text(tokens)
         feats = feats / feats.norm(dim=-1, keepdim=True)
@@ -368,42 +373,15 @@ def embed_text(req: TextReq):
     return {"vectors": encode_text(req.texts).tolist()}
 
 
-def _load_and_preprocess(p: str):
-    try:
-        with Image.open(p) as im:
-            return preprocess(im.convert("RGB"))
-    except Exception:
-        return None
-
-
 @app.post("/embed/image")
 def embed_image(req: ImageReq):
-    if model is None or preprocess is None:
+    if embedder is None:
         raise HTTPException(status_code=503, detail="model not ready")
-    if len(req.paths) > 1:
-        loaded = list(decode_pool.map(_load_and_preprocess, req.paths))
-    else:
-        loaded = [_load_and_preprocess(p) for p in req.paths]
-    imgs = []
-    keep = []
-    for i, tensor in enumerate(loaded):
-        if tensor is not None:
-            imgs.append(tensor)
-            keep.append(i)
-    if not imgs:
+    arr, keep = embedder.embed_paths(req.paths)
+    if len(keep) == 0:
         if req.encoding == "f32b64":
             return {"vectorsB64": "", "dim": 0, "kept": []}
         return {"vectors": [], "kept": []}
-    with model_lock, torch.no_grad():
-        batch = torch.stack(imgs).to(device, non_blocking=(device == "cuda"))
-        if device == "cuda":
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                feats = model.encode_image(batch)
-        else:
-            feats = model.encode_image(batch)
-        feats = feats.float()
-        feats = feats / feats.norm(dim=-1, keepdim=True)
-    arr = np.ascontiguousarray(feats.cpu().numpy(), dtype="<f4")
     if req.encoding == "f32b64":
         return {
             "vectorsB64": base64.b64encode(arr.tobytes()).decode("ascii"),
@@ -531,8 +509,9 @@ def shared_warm():
 
 
 @app.get("/shared/status")
-def shared_status():
-    knn_cache.refresh_if_needed()
+def shared_status(refresh: bool = True):
+    if refresh:
+        knn_cache.refresh_if_needed()
     with knn_cache.lock:
         index = knn_cache.index
         n = 0 if knn_cache.matrix is None else len(knn_cache.matrix)

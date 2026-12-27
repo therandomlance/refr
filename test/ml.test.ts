@@ -20,6 +20,12 @@ function vec(seed: number, dim = vecDim): number[] {
 
 let holdImages = false;
 let releaseImages: (() => void) | undefined;
+let releaseImagesQueue: (() => void)[] = [];
+let inFlightImages = 0;
+let maxInFlightImages = 0;
+let failNextImageBatch = false;
+let healthEmbedBatchSize: number | undefined;
+let lastSharedStatusUrl: string | undefined;
 let binaryImages = false;
 let imageBatchSizes: number[] = [];
 let holdTexts = false;
@@ -36,7 +42,12 @@ const stub = http.createServer((req, res) => {
   req.on("end", () => {
     const parsed = JSON.parse(body || "{}") as { texts?: string[]; paths?: string[]; encoding?: string };
     if (req.url === "/health") {
-      res.end(JSON.stringify({ status: "ready", device: "cpu", model: mlModel() }));
+      res.end(JSON.stringify({
+        status: "ready",
+        device: "cpu",
+        model: mlModel(),
+        ...(healthEmbedBatchSize !== undefined ? { embedBatchSize: healthEmbedBatchSize } : {}),
+      }));
     } else if (req.url === "/embed/text") {
       textBatches++;
       const reply = () => res.end(JSON.stringify({ vectors: (parsed.texts ?? []).map((t) => vec(t.length % 97)) }));
@@ -45,7 +56,16 @@ const stub = http.createServer((req, res) => {
     } else if (req.url === "/embed/image") {
       const paths = parsed.paths ?? [];
       imageBatchSizes.push(paths.length);
+      inFlightImages++;
+      if (inFlightImages > maxInFlightImages) maxInFlightImages = inFlightImages;
       const reply = () => {
+        inFlightImages--;
+        if (failNextImageBatch) {
+          failNextImageBatch = false;
+          res.statusCode = 500;
+          res.end("transient error");
+          return;
+        }
         const vecs = paths.map((p) => vec(p.length % 97));
         const kept = paths.map((_, i) => i);
         if (binaryImages && parsed.encoding === "f32b64") {
@@ -57,8 +77,12 @@ const stub = http.createServer((req, res) => {
           res.end(JSON.stringify({ vectors: vecs, kept }));
         }
       };
-      if (holdImages) releaseImages = reply;
-      else reply();
+      if (holdImages) {
+        releaseImages = reply;
+        releaseImagesQueue.push(reply);
+      } else {
+        reply();
+      }
     } else if (req.url === "/knn") {
       lastKnn = parsed as unknown as typeof lastKnn;
       res.end(JSON.stringify([]));
@@ -89,7 +113,8 @@ const stub = http.createServer((req, res) => {
     } else if (req.url === "/shared/warm") {
       sharedWarmCount++;
       res.end(JSON.stringify({ started: false, ready: true, training: false, trainedTags: 4, graphLoaded: true, graphFileExists: true, graphFiles: 10 }));
-    } else if (req.url === "/shared/status") {
+    } else if (req.url?.startsWith("/shared/status")) {
+      lastSharedStatusUrl = req.url;
       res.end(JSON.stringify({ ready: true, training: false, trainedTags: 4, graphLoaded: true, graphFileExists: true, graphFiles: 10 }));
     } else {
       res.statusCode = 404;
@@ -579,6 +604,67 @@ describe("ml (stub sidecar)", () => {
       expect(decoded[123]).toBeCloseTo(expected[123]!, 5);
     } finally {
       binaryImages = false;
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      for (const id of ids) fs.rmSync(thumbPath(id), { force: true });
+    }
+  });
+
+  it("pipelines 2 in-flight /embed/image batches, honors sidecar embedBatchSize, skips /shared/status refresh while embedding, and retries transient failures", async () => {
+    const ids = Array.from({ length: 10 }, (_, i) => `ml-p2-${String(i).padStart(2, "0")}`);
+    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    for (const id of ids) {
+      const tp = thumbPath(id);
+      fs.mkdirSync(path.dirname(tp), { recursive: true });
+      fs.writeFileSync(tp, "stub thumb");
+    }
+    // Wait out the 3s positive health cache so the new embedBatchSize is picked up, or switch model momentarily.
+    const prevModel = config.get().ml.model;
+    config.patch({ ml: { model: "ViT-B-16-SigLIP2-PipeTest" } });
+    healthEmbedBatchSize = 4;
+    binaryImages = true;
+    imageBatchSizes = [];
+    maxInFlightImages = 0;
+    releaseImagesQueue = [];
+    holdImages = true;
+    let run: Promise<void> | undefined;
+    try {
+      run = ml.enqueueEmbeddings();
+      // With 10 files and batch size 4, batches 0 and 1 should be concurrently in flight.
+      await expect.poll(() => releaseImagesQueue.length).toBe(2);
+      expect(maxInFlightImages).toBe(2);
+      expect(imageBatchSizes.slice(0, 2)).toEqual([4, 4]);
+
+      // Status poll during active embedding passes refresh=0 so kNN matrix doesn't churn.
+      lastSharedStatusUrl = undefined;
+      const stDuring = await ml.status();
+      expect(stDuring.embeddingRunning).toBe(true);
+      expect(lastSharedStatusUrl).toBe("/shared/status?refresh=0");
+
+      // Fail batch 0 transiently while batch 1 is already in flight; both drain cleanly and batch 0 retries.
+      failNextImageBatch = true;
+      holdImages = false;
+      const first = releaseImagesQueue.shift()!;
+      const second = releaseImagesQueue.shift()!;
+      first();
+      second();
+      await run;
+      run = undefined;
+
+      const rows = await db.fileEmbedding.findMany({
+        where: { fileId: { in: ids }, model: mlModel() },
+        select: { fileId: true, vector: true, updatedAt: true },
+      });
+      expect(rows).toHaveLength(10);
+      expect(rows.every((r) => r.updatedAt instanceof Date && r.updatedAt.getTime() > 0)).toBe(true);
+    } finally {
+      holdImages = false;
+      failNextImageBatch = false;
+      while (releaseImagesQueue.length > 0) releaseImagesQueue.shift()!();
+      releaseImages = undefined;
+      await run?.catch(() => undefined);
+      healthEmbedBatchSize = undefined;
+      binaryImages = false;
+      config.patch({ ml: { model: prevModel } });
       await db.file.deleteMany({ where: { id: { in: ids } } });
       for (const id of ids) fs.rmSync(thumbPath(id), { force: true });
     }
