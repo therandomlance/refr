@@ -85,11 +85,9 @@ const configObject = z.object({
       port: z.number().int().default(3777),
       model: z.string().default("ViT-B-16-SigLIP2"),
       pretrained: z.string().default("webli"),
-      tagSuggestionTextWeight: z.number().min(0).max(1).default(0.25),
-      /** "local": Shared multi-label model + Mode-B ZCA linear + Stage-2 local polish (Option 2b);
-       *  "graph": Shared multi-label model + Mode-B ZCA linear + EVoC neighbor graph diffusion (Option 3);
-       *  "auto": legacy per-tag anchored-v3 classifier; "vector": tag vector only. */
-      tagModel: z.enum(TAG_MODEL_MODES).default("auto"),
+      /** "local": Balanced (shared model + local similarity);
+       *  "graph": Deep discovery (shared model + EVoC neighbor graph). */
+      tagModel: z.enum(TAG_MODEL_MODES).default("local"),
       /** Refresh canonical visual groups automatically after nightly scans. */
       autoCluster: z.boolean().default(true),
       /** Visual grouping strictness preset (broad / balanced / tight). */
@@ -109,16 +107,21 @@ function migrateTheme(raw: unknown): unknown {
   return { ...obj, theme: legacy.theme, accent: obj.accent ?? legacy.accent };
 }
 
-/** The experimental `ml.tagClassifier` boolean became `ml.tagModel`. Classifiers
- *  are now the default, so a stored `false` (the old default) also maps to "auto". */
+/** Migrate legacy ml.tagClassifier boolean and retired tagModel modes ("auto" / "vector")
+ *  to "local" so existing config.yaml files upgrade seamlessly. */
 function migrateMl(raw: unknown): unknown {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
   const obj = raw as Record<string, unknown>;
   const ml = obj.ml;
-  if (typeof ml !== "object" || ml === null || Array.isArray(ml) || !("tagClassifier" in ml)) return raw;
-  const rest = { ...(ml as Record<string, unknown>) };
+  if (typeof ml !== "object" || ml === null || Array.isArray(ml)) return raw;
+  const rec = ml as Record<string, unknown>;
+  const needsLegacyFlag = "tagClassifier" in rec;
+  const needsModeMap = rec.tagModel === "auto" || rec.tagModel === "vector";
+  if (!needsLegacyFlag && !needsModeMap) return raw;
+  const rest = { ...rec };
   delete rest.tagClassifier;
-  return { ...obj, ml: { tagModel: "auto", ...rest } };
+  if (needsModeMap || !("tagModel" in rest)) rest.tagModel = "local";
+  return { ...obj, ml: rest };
 }
 
 /** Libraries used to carry `timeline: false`; those become `timelineExclude.paths`

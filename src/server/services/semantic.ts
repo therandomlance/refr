@@ -134,24 +134,17 @@ export async function similarSearch(
   });
 }
 
-/** suggest:<tag> chip → tag vector → kNN (excluding files already tagged with the
- *  tag or descendants + manual denials); tag chips filter the kNN loop. Degrades
- *  to tag-only when ML is down. */
+/** suggest:<tag> chip → sidecar suggestion engine (excluding files already tagged
+ *  with the tag or descendants + manual denials); tag chips filter the loop.
+ *  Degrades to tag-only when ML is down. */
 export async function suggestSearch(
   tagName: string,
   tagChips: Token[],
   cursor: string | null | undefined,
   pageSize: number,
 ) {
-  return withFallback(tagChips, cursor, pageSize, async () => {
-    if (ml.sharedTagModelMode() !== null) {
-      return vectorSearch(new Float32Array(0), tagChips, cursor, pageSize, null, (_vec, k, skip) =>
-        ml.suggestImagesViaEngine(tagName, { k, skip, excludeTag: tagName }));
-    }
-    const q = await ml.tagVectorByName(tagName);
-    if (!q) return { items: [], nextCursor: null, prevCursor: null };
-    const excluded = await ml.getExclusions(tagName);
-    return vectorSearch(q, tagChips, cursor, pageSize, null, (vec, k, skip) =>
-      ml.knn(vec, k, skip, tagName, excluded.size ? [...excluded] : undefined));
-  });
+  return withFallback(tagChips, cursor, pageSize, async () =>
+    vectorSearch(new Float32Array(0), tagChips, cursor, pageSize, null, (_vec, k, skip) =>
+      ml.suggestImagesViaEngine(tagName, { k, skip, excludeTag: tagName })),
+  );
 }

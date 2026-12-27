@@ -10,6 +10,7 @@ import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { formatRelativeAge, type ClusterStrictness } from "refr/lib/clusters";
 import {
   ML_MODEL_PRESETS,
+  TAG_MODEL_OPTIONS,
   findModelPreset,
   modelPresetKey,
   type MlModelPreset,
@@ -865,7 +866,7 @@ function PasswordControls({ hasPassword }: { hasPassword: boolean }) {
 
 type MlSettings = {
   enabled: boolean; port: number; model: string; pretrained: string;
-  tagSuggestionTextWeight: number; tagModel: TagModelMode;
+  tagModel: TagModelMode;
   autoCluster: boolean; clusterStrictness: ClusterStrictness;
 };
 
@@ -925,6 +926,7 @@ function MlControls({ ml }: { ml: MlSettings }) {
   const vgJob = vgStatus.data;
   const currentPresetKey = modelPresetKey(ml.model, ml.pretrained);
   const currentPreset = findModelPreset(ml.model, ml.pretrained);
+  const currentTagOption = TAG_MODEL_OPTIONS.find((o) => o.value === ml.tagModel);
 
   return (
     <div className="flex flex-col gap-3">
@@ -942,22 +944,10 @@ function MlControls({ ml }: { ml: MlSettings }) {
           {st.device && <div className="kv"><span>Device</span><b>{st.device}</b></div>}
           {st.model && <div className="kv"><span>Model</span><b>{st.model}</b></div>}
           <div className="kv"><span>Embedded</span><b>{st.embedded} / {st.total}</b></div>
-          {st.tags && (
-            <div className="kv"><span>Tag vectors</span><b>{st.tags.vectors} / {st.tags.total}{st.tags.warming ? " — building…" : ""}</b></div>
-          )}
-          {st.tags?.classifiers && (
-            <div className="kv">
-              <span>Classifiers</span>
-              <b>
-                {st.tags.classifiers.trained} trained, {st.tags.classifiers.tooSmall} too small
-                {" "}/ {st.tags.total}{st.tags.warming ? " — training…" : ""}
-              </b>
-            </div>
-          )}
           {st.tags?.shared && (
             <>
               <div className="kv">
-                <span>Shared model</span>
+                <span>Suggestion model</span>
                 <b>
                   {st.tags.shared.training
                     ? "training…"
@@ -1038,22 +1028,12 @@ function MlControls({ ml }: { ml: MlSettings }) {
               <p className="text-xs text-fg-subtle">{currentPreset.note}</p>
             )}
           </div>
-          <label className="flex flex-wrap items-center gap-2 text-sm">
-            Tag suggestion text weight
-            <input
-              className="input w-20"
-              type="number" inputMode="decimal" step={0.05} min={0} max={1}
-              title="0 = image centroid only, 1 = tag name only (used by legacy auto & vector modes)"
-              defaultValue={ml.tagSuggestionTextWeight}
-              onBlur={(e) => patch.mutate({ ml: { tagSuggestionTextWeight: Number(e.target.value) } })}
-            />
-          </label>
           <div className="flex flex-col gap-1">
             <label className="flex flex-wrap items-center gap-2 text-sm">
-              Tag model
+              Suggestion mode
               <select
                 className="input w-full max-w-full min-w-0 sm:w-auto"
-                title="Controls how suggested images and suggested tags are scored"
+                title="Controls how suggested images and tags are ranked"
                 value={ml.tagModel}
                 onChange={(e) =>
                   patch.mutate(
@@ -1062,15 +1042,19 @@ function MlControls({ ml }: { ml: MlSettings }) {
                   )
                 }
               >
-                <option value="local">Shared model + local polish (Option 2b · Best all-rounder)</option>
-                <option value="graph">Shared model + neighbor graph (Option 3 · Uses visual groups)</option>
-                <option value="auto">Legacy per-tag classifier (anchored-v3)</option>
-                <option value="vector">Tag vector only</option>
+                {TAG_MODEL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </label>
+            {currentTagOption && (
+              <p className="text-xs text-fg-subtle">{currentTagOption.description}</p>
+            )}
             {ml.tagModel === "graph" && st?.tags?.shared && !st.tags.shared.graphLoaded && (
               <p className="text-xs text-fg-subtle">
-                Neighbor graph is exported automatically when you build or rebuild Visual groups below; until then, Option 3 falls back to the shared model.
+                Neighbor graph is exported automatically when you build or rebuild Visual groups below; until then, this falls back to the base model.
               </p>
             )}
           </div>

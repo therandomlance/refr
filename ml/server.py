@@ -306,17 +306,6 @@ membership = Membership()
 engine = suggest_engine.SuggestionEngine(MODEL_ID, device, SHARED_MODEL_PATH, KNN_GRAPH_PATH)
 
 
-def current_training_snapshot():
-    """Return a mutually consistent (matrix, index, membership) tuple."""
-    knn_cache.refresh_if_needed()
-    with knn_cache.lock:
-        mat = knn_cache.matrix
-        index = knn_cache.index
-        stamp = knn_cache.stamp
-    mem = membership.snapshot(index, stamp)
-    return mat, index, mem
-
-
 def current_full_snapshot():
     """Return (matrix, ids, index, matrix_stamp, mem, mem_stamp)."""
     knn_cache.refresh_if_needed()
@@ -474,124 +463,7 @@ def knn(req: KnnReq):
     return out
 
 
-# ------------------------------------------------------------------ per-tag classifier
-
-
-class TrainReq(BaseModel):
-    tag: str
-    denyIds: list[str] = []
-    minPositives: int = 10
-    maxPositives: int = 2000
-    taggedNegatives: int = 3000      # files carrying other disjoint tags (no untagged backlog)
-    minTaggedNegatives: int = 50     # fall back to untagged pool only below this count
-    fallbackNegatives: int = 500
-    denyWeightPer: float = 0.025     # dedicated negative-loss share per manual denial
-    denyWeightCap: float = 0.20      # cap on total manual-denial negative-loss share
-    l2: float = 1.5e-2
-    prior: list[float] | None = None  # the tag vector to anchor to
-    priorScale: float = 20.0
-    siblingNegatives: int = 1000     # hard negatives: files under sibling tags (0 = off)
-    siblingShare: float = 0.45       # share of non-denial negative loss given to siblings
-
-
-def train_logreg(x, y, sw, l2, w0):
-    """Weighted logistic regression via L-BFGS (CPU; N is a few thousand), pulled
-    toward w0 by 0.5·l2·|w − w0|² and started there."""
-    X = torch.from_numpy(x)
-    Y = torch.from_numpy(y)
-    SW = torch.from_numpy(sw)
-    W0 = torch.from_numpy(w0)
-    w = W0.clone().requires_grad_(True)
-    b = torch.zeros(1, requires_grad=True)
-    opt = torch.optim.LBFGS([w, b], lr=1, max_iter=200, line_search_fn="strong_wolfe")
-
-    def closure():
-        opt.zero_grad()
-        logits = X @ w + b
-        loss = (SW * torch.nn.functional.binary_cross_entropy_with_logits(logits, Y, reduction="none")).sum()
-        loss = loss + 0.5 * l2 * ((w - W0) ** 2).sum()
-        loss.backward()
-        return loss
-
-    with torch.enable_grad():
-        opt.step(closure)
-    return w.detach().numpy().astype(np.float32), float(b.detach()[0])
-
-
-@app.post("/train")
-def train(req: TrainReq):
-    """Anchored per-tag classifier (see CLASSIFIER in src/server/services/ml.ts).
-    Positives = visible files tagged with the tag or a descendant (sampled to maxPositives);
-    negatives = manual denials (dedicated weight budget) + files under sibling tags +
-    files carrying other disjoint tags (avoiding untagged files, which may be unlabeled
-    positives; falls back to untagged only in tiny libraries). Classes are balanced to
-    equal total weight. Sampling is seeded by the tag name so retraining unchanged data
-    is stable. weights=None: too few positives."""
-    mat, index, mem = current_training_snapshot()
-    n = 0 if mat is None else len(mat)
-    pos_all = mem.of(req.tag)
-    if len(pos_all) < req.minPositives or n == 0:
-        return {"weights": None, "bias": None, "positives": int(len(pos_all)), "negatives": 0}
-    rng = np.random.default_rng(tagmath.seed_for(req.tag))
-    pos = tagmath.sample_rows(pos_all, req.maxPositives, rng)
-    deny_raw = np.array(sorted({index[f] for f in req.denyIds if f in index}), dtype=np.int64)
-    deny = np.setdiff1d(np.setdiff1d(deny_raw, pos_all), mem.hidden_rows)
-
-    sib = np.zeros(0, dtype=np.int64)
-    if req.siblingNegatives > 0:
-        names = mem.sibling_names(req.tag)
-        if names:
-            rows = np.unique(np.concatenate([mem.of(k) for k in names]))
-            sib = tagmath.sibling_negatives(np.setdiff1d(rows, deny), pos_all, req.siblingNegatives, rng)
-
-    exclude = np.unique(np.concatenate([pos_all, deny, sib]))
-    tagged_pool = mem.disjoint_tagged(req.tag, exclude)
-    tagged = tagmath.sample_rows(tagged_pool, req.taggedNegatives, rng)
-
-    # Only draw from untagged files if this library has almost no other tagged files yet.
-    fallback = np.zeros(0, dtype=np.int64)
-    if len(deny) + len(sib) + len(tagged) < req.minTaggedNegatives and req.fallbackNegatives > 0:
-        blocked = np.zeros(n, dtype=bool)
-        blocked[pos_all] = True
-        blocked[deny] = True
-        blocked[sib] = True
-        blocked[tagged] = True
-        blocked[mem.hidden_rows] = True
-        pool = np.flatnonzero(~blocked)
-        need = max(0, req.fallbackNegatives - (len(sib) + len(tagged)))
-        fallback = tagmath.sample_rows(pool, need, rng)
-
-    n_neg = len(deny) + len(sib) + len(tagged) + len(fallback)
-    if n_neg == 0:
-        return {"weights": None, "bias": None, "positives": int(len(pos_all)), "negatives": 0}
-
-    rows = np.concatenate([pos, deny, sib, tagged, fallback])
-    y = np.concatenate([np.ones(len(pos)), np.zeros(n_neg)]).astype(np.float32)
-    sw = tagmath.training_sample_weights(
-        len(pos),
-        len(deny),
-        len(sib),
-        len(tagged),
-        len(fallback),
-        deny_weight_per=req.denyWeightPer,
-        deny_weight_cap=req.denyWeightCap,
-        sibling_share=req.siblingShare,
-    )
-    w0 = (
-        req.priorScale * np.asarray(req.prior, dtype=np.float32)
-        if req.prior is not None
-        else np.zeros(mat.shape[1], dtype=np.float32)
-    )
-    w, b = train_logreg(mat[rows], y, sw, req.l2, w0)
-    return {
-        "weights": w.tolist(),
-        "bias": b,
-        "positives": int(len(pos_all)),
-        "negatives": int(n_neg),
-    }
-
-
-# ------------------------------------------------------------------ Option 2b ('local') & Option 3 ('graph')
+# ------------------------------------------------------------------ suggestion engine ('local' & 'graph')
 
 
 class SuggestImagesReq(BaseModel):

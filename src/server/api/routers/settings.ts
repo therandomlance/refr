@@ -49,7 +49,6 @@ export const settingsRouter = createTRPCRouter({
               port: z.number().int(),
               model: z.string(),
               pretrained: z.string(),
-              tagSuggestionTextWeight: z.number().min(0).max(1),
               tagModel: z.enum(TAG_MODEL_MODES),
               autoCluster: z.boolean(),
               clusterStrictness: z.enum(["broad", "balanced", "tight"]),
@@ -65,10 +64,7 @@ export const settingsRouter = createTRPCRouter({
       const modelChanged = prevMl.model !== nextMl.model || prevMl.pretrained !== nextMl.pretrained;
       if (modelChanged) {
         void onModelConfigChange();
-      } else if (
-        input.ml?.tagSuggestionTextWeight !== undefined ||
-        (input.ml?.tagModel !== undefined && input.ml.tagModel !== "vector")
-      ) {
+      } else if (input.ml?.tagModel !== undefined) {
         void enqueueTagVectors();
       }
       const { passwordHash, ...rest } = config.get();

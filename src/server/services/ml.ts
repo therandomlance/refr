@@ -10,7 +10,7 @@ import { forFiles, tree } from "./tags";
 import * as config from "./config";
 import { paths } from "./dataDir";
 import { thumbPath, hasThumb, thumbStatus } from "./thumbs";
-import { isSharedTagModel } from "refr/lib/ml-models";
+import type { TagModelMode } from "refr/lib/ml-models";
 
 const execFileP = promisify(execFile);
 
@@ -35,13 +35,10 @@ export type MlStatus = {
   embeddingRunning: boolean;
   log: string[];
   error?: string;
-  /** Tag-vector / classifier cache coverage, for the settings panel. */
+  /** Tag-vector & shared-model status, for the settings panel. */
   tags?: {
     total: number;
     vectors: number;
-    /** present when ml.tagModel is "auto" */
-    classifiers?: { trained: number; tooSmall: number };
-    /** present when ml.tagModel is "local" or "graph" */
     shared?: {
       ready: boolean;
       training: boolean;
@@ -84,7 +81,6 @@ type MlRuntime = {
 type CachedTagEntry = {
   name: string;
   centroid?: Float32Array;
-  classifier?: { weights: Float32Array; bias: number };
 };
 
 const globalForMl = globalThis as typeof globalThis & {
@@ -171,27 +167,14 @@ export async function readyState(): Promise<{ enabled: boolean; state: MlStatus[
 
 async function tagStats(): Promise<MlStatus["tags"]> {
   const modelId = currentModelId();
-  const [total, vectors] = await Promise.all([
+  const [total, vectors, shared] = await Promise.all([
     db.tag.count(),
     db.tagVector.count({ where: { model: vectorParams(modelId).key } }),
+    fetchSharedStatus(),
   ]);
-  let classifiers: { trained: number; tooSmall: number } | undefined;
-  if (classifierEnabled()) {
-    const where = { variant: classifierVariant(), model: modelId };
-    const [trained, tooSmall] = await Promise.all([
-      db.tagClassifier.count({ where: { ...where, weights: { not: null } } }),
-      db.tagClassifier.count({ where: { ...where, weights: null } }),
-    ]);
-    classifiers = { trained, tooSmall };
-  }
-  let shared: NonNullable<MlStatus["tags"]>["shared"];
-  if (sharedTagModelMode() !== null) {
-    shared = await fetchSharedStatus();
-  }
   return {
     total,
     vectors,
-    classifiers,
     shared,
     warming: runtime.tagRefresh !== null || !!shared?.training,
   };
@@ -871,7 +854,7 @@ export async function getExclusions(tagName: string): Promise<Set<string>> {
 }
 
 export async function excludeSuggestion(tagName: string, fileId: string) {
-  const result = await db.$transaction(async (tx) => {
+  return db.$transaction(async (tx) => {
     const previous = await tx.suggestionDenial.findUnique({ where: { tagName_fileId: { tagName, fileId } } });
     await tx.suggestionDenial.upsert({
       where: { tagName_fileId: { tagName, fileId } },
@@ -880,13 +863,10 @@ export async function excludeSuggestion(tagName: string, fileId: string) {
     });
     return { alreadyExcluded: !!previous };
   });
-  if (!result.alreadyExcluded) await invalidateClassifier(tagName); // a new negative
-  return result;
 }
 
 export async function restoreSuggestion(tagName: string, fileId: string) {
-  const { count } = await db.suggestionDenial.deleteMany({ where: { tagName, fileId } });
-  if (count > 0) await invalidateClassifier(tagName);
+  await db.suggestionDenial.deleteMany({ where: { tagName, fileId } });
 }
 
 // ---------------------------------------------------------------- tag vectors
@@ -939,29 +919,6 @@ function patchMatrixCentroid(tagId: number, tagName: string, paramsKey: string, 
   mc.rows = null;
 }
 
-function patchMatrixClassifier(
-  tagId: number,
-  tagName: string,
-  modelId: string,
-  variant: string,
-  c: Classifier,
-) {
-  const mc = runtime.matrixCache;
-  if (!mc || !mc.key.startsWith(`${modelId}|`) || !mc.key.endsWith(`|${variant}`)) return;
-  const existing = mc.byTagId.get(tagId);
-  if (c) {
-    if (existing) {
-      existing.classifier = c;
-    } else {
-      mc.byTagId.set(tagId, { name: tagName, classifier: c });
-    }
-    mc.rows = null;
-  } else if (existing?.classifier) {
-    delete existing.classifier;
-    mc.rows = null;
-  }
-}
-
 /** Bump in-memory generation, evict only the changed tags from the cached matrix
  *  (keeping untouched vectors hot in RAM), and schedule debounced background warming. */
 export function finishTagVectorInvalidation(tagNames?: string[]) {
@@ -996,23 +953,6 @@ export async function invalidateAllTagVectors() {
   await db.tagVector.deleteMany({});
   await db.tagClassifier.deleteMany({});
   void enqueueTagVectors();
-}
-
-/** A denial changes only that tag's classifier negatives (not its centroid). */
-async function invalidateClassifier(tagName: string) {
-  runtime.tagGeneration++;
-  runtime.tagWarmCleanKey = null;
-  const mc = runtime.matrixCache;
-  if (mc) {
-    for (const entry of mc.byTagId.values()) {
-      if (entry.name === tagName && entry.classifier) {
-        delete entry.classifier;
-        mc.rows = null;
-      }
-    }
-  }
-  await db.tagClassifier.deleteMany({ where: { tag: { name: tagName } } });
-  scheduleTagVectors();
 }
 
 function normalize(v: Float32Array): Float32Array {
@@ -1053,13 +993,12 @@ export function parentOf(name: string): string | null {
   return i <= 0 ? null : name.slice(0, i);
 }
 
-/** The knobs a tag vector was built with. `key` goes in TagVector.model, so rows
- *  built under another text weight — or the original unnormalized mix, which
- *  stored the bare model id — read as stale and rebuild in the background. */
+const TAG_VECTOR_TEXT_WEIGHT = 0.25;
+
+/** Fixed knobs for cold-start fallback TagVector rows (`key` goes in TagVector.model). */
 type VectorParams = { key: string; wText: number };
 function vectorParams(modelId = currentModelId()): VectorParams {
-  const wText = config.get().ml.tagSuggestionTextWeight;
-  return { key: `${modelId}|norm:w=${wText}`, wText };
+  return { key: `${modelId}|norm:w=${TAG_VECTOR_TEXT_WEIGHT}`, wText: TAG_VECTOR_TEXT_WEIGHT };
 }
 
 /** §13.4: v = normalize(w_text·textEmb(tag) + (1 − w_text)·unit(centroid(images))).
@@ -1146,47 +1085,10 @@ async function computeTagVectorByName(tagName: string): Promise<Float32Array | n
   return v;
 }
 
-// ---------------------------------------------------------------- per-tag classifiers
+// ---------------------------------------------------------------- shared suggestion engine
 
-/** ml.tagModel = "auto": a logistic regression per tag, trained in the sidecar on
- *  tagged files (positives) vs ✕ denials (dedicated weight budget) + files under
- *  sibling tags + other disjoint tagged files (avoiding untagged files, which
- *  may be unlabeled positives; falls back to untagged only in tiny libraries),
- *  anchored to priorScale·tagVector by an L2 pull of strength l2 — it learns
- *  corrections to the tag vector rather than starting from zero. Rows live in
- *  TagClassifier only — TagVector is untouched, so turning the setting off is
- *  instant. Bump `version` when changing the rules: old rows stay in the table
- *  but are ignored. */
-const CLASSIFIER = {
-  version: "anchored-v3",
-  minPositives: 10, // fewer → no classifier, the tag keeps its centroid vector
-  maxPositives: 2000,
-  taggedNegatives: 3000, // files carrying other disjoint tags (excludes untagged backlog)
-  minTaggedNegatives: 50, // below this (e.g. brand-new library), top up from untagged pool
-  fallbackNegatives: 500,
-  denyWeightPer: 0.025, // dedicated negative-loss budget per ✕ denial, capped at denyWeightCap
-  denyWeightCap: 0.20,
-  siblingNegatives: 1000, // files under other children of the tag's parent
-  siblingShare: 0.45, // share of non-denial negative loss given to siblings vs other tagged
-  l2: 1.5e-2,
-  priorScale: 20,
-} as const;
-
-/** Classifiers depend on the tag vector they're anchored to, so its knobs are part of the key. */
-function classifierVariant(): string {
-  return `${CLASSIFIER.version}|w=${config.get().ml.tagSuggestionTextWeight}`;
-}
-
-/** null = trained, but too few positives (use the centroid). */
-type Classifier = { weights: Float32Array; bias: number } | null;
-
-function classifierEnabled() {
-  return config.get().ml.tagModel === "auto";
-}
-
-export function sharedTagModelMode(): "local" | "graph" | null {
-  const mode = config.get().ml.tagModel;
-  return isSharedTagModel(mode) ? mode : null;
+export function suggestionMode(): TagModelMode {
+  return config.get().ml.tagModel;
 }
 
 async function fetchSharedStatus(): Promise<NonNullable<MlStatus["tags"]>["shared"]> {
@@ -1227,67 +1129,10 @@ export async function onModelConfigChange(): Promise<void> {
   }
 }
 
-async function trainClassifier(
-  tag: { id: number; name: string },
-  modelId: string,
-  variant = classifierVariant(),
-): Promise<{ c: Classifier; write: () => Promise<void> }> {
-  const prior = await tagVector(tag.id);
-  if (!prior) throw new SidecarError("Tag vector unavailable.");
-  const {
-    minPositives, maxPositives, taggedNegatives, minTaggedNegatives, fallbackNegatives,
-    denyWeightPer, denyWeightCap, siblingNegatives, siblingShare, l2, priorScale,
-  } = CLASSIFIER;
-  const denyIds = [...(await getExclusions(tag.name))];
-  const r = await post<{ weights: number[] | null; bias: number | null; positives: number; negatives: number }>(
-    "/train",
-    {
-      tag: tag.name, denyIds, prior: Array.from(prior), minPositives, maxPositives,
-      taggedNegatives, minTaggedNegatives, fallbackNegatives,
-      denyWeightPer, denyWeightCap, siblingNegatives, siblingShare, l2, priorScale,
-    },
-  );
-  const c = r.weights && r.bias !== null ? { weights: Float32Array.from(r.weights), bias: r.bias } : null;
-  const key = { tagId: tag.id, variant, model: modelId };
-  const data = { weights: c ? vecToBytes(c.weights) : null, bias: c?.bias ?? null, positives: r.positives, negatives: r.negatives };
-  return {
-    c,
-    write: async () => {
-      await db.tagClassifier.upsert({ where: { tagId_variant_model: key }, create: { ...key, ...data }, update: data });
-      patchMatrixClassifier(tag.id, tag.name, modelId, variant, c);
-    },
-  };
-}
-
-/** Cached or freshly trained classifier; undefined if the sidecar can't train. */
-async function classifierFor(tag: { id: number; name: string }): Promise<Classifier | undefined> {
-  const modelId = currentModelId();
-  const row = await db.tagClassifier.findUnique({
-    where: { tagId_variant_model: { tagId: tag.id, variant: classifierVariant(), model: modelId } },
-  });
-  if (row) return row.weights && row.bias !== null ? { weights: toVec(row.weights), bias: row.bias } : null;
-  if (!(await isReady())) return undefined;
-  const generation = runtime.tagGeneration;
-  try {
-    const { c, write } = await trainClassifier(tag, modelId);
-    if (generation === runtime.tagGeneration) await write();
-    return c;
-  } catch (error) {
-    if (error instanceof SidecarError) return undefined;
-    throw error;
-  }
-}
-
-/** Query vector for "images for this tag": the tag's classifier direction when
- *  enabled and trained (bias doesn't change a ranking), else the centroid vector.
- *  Prefix tree nodes with no Tag row use the uncached centroid path. */
+/** Cached centroid tag vector by name (used for fallback & prefix nodes with no Tag row). */
 export async function tagVectorByName(tagName: string): Promise<Float32Array | null> {
   const tag = await db.tag.findUnique({ where: { name: tagName }, select: { id: true, name: true } });
   if (!tag) return computeTagVectorByName(tagName);
-  if (classifierEnabled()) {
-    const c = await classifierFor(tag);
-    if (c) return normalize(c.weights);
-  }
   return tagVector(tag.id);
 }
 
@@ -1312,28 +1157,14 @@ async function refreshTagVectors(tags: { id: number; name: string }[], modelId: 
   return true;
 }
 
-async function refreshClassifiers(tags: { id: number; name: string }[], modelId: string, variant: string, stale: () => boolean) {
-  for (const tag of tags) {
-    if (stale() || !canWarm() || !classifierEnabled()) return false;
-    const { write } = await trainClassifier(tag, modelId, variant);
-    if (stale()) return false;
-    await write();
-    if (stale()) {
-      await db.tagClassifier.deleteMany({ where: { tagId: tag.id, variant, model: modelId } });
-      return false;
-    }
-  }
-  return true;
-}
-
 function canWarm() {
   return config.get().ml.enabled && !embedJob.running && !thumbStatus().running;
 }
 
 const TAG_WARM_DEBOUNCE_MS = 2500;
 
-/** Debounced background warmup for per-file tag edits and suggestion denials so
- *  rapid clicks don't fight SQLite's single connection and Python /train. */
+/** Debounced background warmup for per-file tag edits so rapid clicks don't
+ *  fight SQLite's single connection. */
 function scheduleTagVectors() {
   if (!canWarm()) return;
   if (runtime.tagRefreshTimer) clearTimeout(runtime.tagRefreshTimer);
@@ -1345,8 +1176,8 @@ function scheduleTagVectors() {
   runtime.tagRefreshTimer = timer;
 }
 
-/** Process-wide, best-effort warming: centroid vectors first, then (when enabled)
- *  classifiers. Never await this from a suggestion request. */
+/** Process-wide, best-effort warming: fallback TagVectors first, then trigger
+ *  sidecar Shared MTL background training. Never await from a suggestion request. */
 export function enqueueTagVectors(): Promise<void> {
   if (runtime.tagRefreshTimer) {
     clearTimeout(runtime.tagRefreshTimer);
@@ -1360,14 +1191,13 @@ export function enqueueTagVectors(): Promise<void> {
   runtime.tagRefreshRequested = false;
   const pending = (async () => {
     let vectorCursor = 0;
-    let classifierCursor = 0;
     while (canWarm()) {
       if (!(await isReady())) return;
       const modelId = currentModelId();
       const params = vectorParams(modelId);
       const generation = runtime.tagGeneration;
       const stale = () => generation !== runtime.tagGeneration || params.key !== vectorParams().key;
-      const restart = () => { vectorCursor = 0; classifierCursor = 0; };
+      const restart = () => { vectorCursor = 0; };
 
       const tags = await db.tag.findMany({
         where: { id: { gt: vectorCursor }, OR: [{ vector: { is: null } }, { vector: { is: { model: { not: params.key } } } }] },
@@ -1385,30 +1215,9 @@ export function enqueueTagVectors(): Promise<void> {
         continue;
       }
 
-      if (!classifierEnabled()) {
-        if (sharedTagModelMode() !== null) {
-          await warmSharedModel();
-        }
-        runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|${sharedTagModelMode() ?? ""}`;
-        return;
-      }
-      const variant = classifierVariant();
-      const untrained = await db.tag.findMany({
-        where: { id: { gt: classifierCursor }, classifiers: { none: { variant, model: modelId } } },
-        orderBy: { id: "asc" }, select: { id: true, name: true }, take: 100,
-      });
-      if (stale()) {
-        if (runtime.tagRefreshTimer) return;
-        restart();
-        continue;
-      }
-      if (!untrained.length) {
-        runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|${variant}`;
-        return;
-      }
-      if (await refreshClassifiers(untrained, modelId, variant, stale)) classifierCursor = untrained[untrained.length - 1]!.id;
-      else if (runtime.tagRefreshTimer) return;
-      else restart();
+      await warmSharedModel();
+      runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|${suggestionMode()}`;
+      return;
     }
   })().catch((error) => {
     console.error("[ml] tag-vector warmup failed:", error);
@@ -1420,7 +1229,7 @@ export function enqueueTagVectors(): Promise<void> {
   return pending;
 }
 
-/** Query the sidecar's Option 2b ('local') or Option 3 ('graph') suggestion engine. */
+/** Query the sidecar suggestion engine ('local' or 'graph' mode). */
 export async function suggestImagesViaEngine(
   tagName: string,
   opts: {
@@ -1431,8 +1240,7 @@ export async function suggestImagesViaEngine(
     includeIds?: string[];
   } = {},
 ): Promise<{ fileId: string; score: number }[]> {
-  const mode = sharedTagModelMode();
-  if (!mode) return [];
+  const mode = suggestionMode();
   const [excluded, hidden] = await Promise.all([getExclusions(tagName), hiddenDuplicateIds()]);
   const denyIds = [...excluded];
   const mergedExclude = [...(opts.excludeIds ?? []), ...denyIds, ...hidden];
@@ -1448,59 +1256,21 @@ export async function suggestImagesViaEngine(
   });
 }
 
-/** Suggested images for a tag: uses Option 2b/3 engine when enabled, else kNN on the
- *  tag vector, excluding files already tagged or manually excluded via the ✕ button. */
+/** Suggested images for a tag, excluding files already tagged or denied via ✕. */
 export async function suggestImagesForTag(tagName: string) {
   if (!(await isReady())) return [];
-  if (sharedTagModelMode() !== null) {
-    return suggestImagesViaEngine(tagName, { k: 60, excludeTag: tagName });
-  }
-  const v = await tagVectorByName(tagName);
-  if (!v) return [];
-  const excluded = await getExclusions(tagName);
-  return knn(v, 60, 0, tagName, excluded.size ? [...excluded] : undefined);
+  return suggestImagesViaEngine(tagName, { k: 60, excludeTag: tagName });
 }
 
 /** Suggested images for a tag, limited to files carrying the bare parent tag
- *  but no descendant of the parent (images sitting at the parent level, not
- *  yet sub-categorized under T or any sibling). Ranked by similarity to T's
- *  vector. Same ✕ exclusion set as the main strip.
- *  ponytail: Node-side dot-product over the bare-parent candidate set. Fine
- *  up to ~10k such files; at scale, push an includeIds filter into the sidecar
- *  /knn (which currently only supports excludeIds). */
+ *  but no descendant of the parent (not yet sub-categorized under T or any sibling). */
 export async function suggestImagesWithinParent(tagName: string) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
   const esc = parent.replace(/[\\%_]/g, (c) => "\\" + c);
-  if (sharedTagModelMode() !== null) {
-    const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
-      `SELECT fe.fileId AS fileId
-       FROM FileEmbedding fe
-       WHERE fe.model = ?
-         AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe.fileId AND m.duplicateOf IS NOT NULL)
-         AND fe.fileId IN (
-         SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-         WHERE t.name = ?
-           AND NOT EXISTS (
-             SELECT 1 FROM FileTag ft2 JOIN Tag t2 ON t2.id = ft2.tagId
-             WHERE ft2.fileId = ft.fileId AND t2.name LIKE ? ESCAPE '\\'
-           )
-       )`,
-      currentModelId(),
-      parent,
-      esc + "/%",
-    );
-    if (idRows.length === 0) return [];
-    return suggestImagesViaEngine(tagName, {
-      k: 60,
-      includeIds: idRows.map((r) => r.fileId),
-    });
-  }
-  const v = await tagVectorByName(tagName);
-  if (!v) return [];
-  const rows = await db.$queryRawUnsafe<{ fileId: string; vector: Buffer }[]>(
-    `SELECT fe.fileId AS fileId, fe.vector
+  const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
+    `SELECT fe.fileId AS fileId
      FROM FileEmbedding fe
      WHERE fe.model = ?
        AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe.fileId AND m.duplicateOf IS NOT NULL)
@@ -1516,41 +1286,29 @@ export async function suggestImagesWithinParent(tagName: string) {
     parent,
     esc + "/%",
   );
-  if (rows.length === 0) return [];
-  const excluded = await getExclusions(tagName);
-  const scored = rows
-    .filter((r) => !excluded.has(r.fileId))
-    .map((r) => ({ fileId: r.fileId, score: dot(v, toVec(r.vector)) }));
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, 60);
+  if (idRows.length === 0) return [];
+  return suggestImagesViaEngine(tagName, {
+    k: 60,
+    includeIds: idRows.map((r) => r.fileId),
+  });
 }
 
 /** Suggested images for a tag, excluding files tagged with the root ancestor
- *  or any descendant — images completely outside the root category, ranked by
- *  similarity to the selected tag's vector. Only meaningful for nested tags
- *  (top-level would duplicate suggestImagesForTag). Same ✕ exclusion set. */
+ *  or any descendant — images completely outside the root category. */
 export async function suggestImagesOutsideRoot(tagName: string) {
   const root = tagName.split("/")[0]!;
   if (root === tagName) return [];
   if (!(await isReady())) return [];
-  if (sharedTagModelMode() !== null) {
-    return suggestImagesViaEngine(tagName, { k: 60, excludeTag: root });
-  }
-  const v = await tagVectorByName(tagName);
-  if (!v) return [];
-  const excluded = await getExclusions(tagName);
-  return knn(v, 60, 0, root, excluded.size ? [...excluded] : undefined);
+  return suggestImagesViaEngine(tagName, { k: 60, excludeTag: root });
 }
 
-/** Serve the available cache immediately; missing vectors warm off the request path. */
-type MatrixRow = { name: string; vector: Float32Array; bias?: number };
+/** Cold-start fallback matrix served immediately while the shared model warms. */
+type MatrixRow = { name: string; vector: Float32Array };
 
 function buildMatrixRows(byTagId: Map<number, CachedTagEntry>): MatrixRow[] {
   const out: MatrixRow[] = [];
   for (const entry of byTagId.values()) {
-    if (entry.classifier) {
-      out.push({ name: entry.name, vector: entry.classifier.weights, bias: entry.classifier.bias });
-    } else if (entry.centroid) {
+    if (entry.centroid) {
       out.push({ name: entry.name, vector: entry.centroid });
     }
   }
@@ -1564,10 +1322,8 @@ async function tagMatrix(): Promise<MatrixRow[]> {
   const active = new Set((await tree()).map((t) => t.name));
   if (active.size === 0) return [];
   const vpKey = vectorParams(modelId).key;
-  const clsOn = classifierEnabled();
-  const clsVariant = clsOn ? classifierVariant() : "";
-  const cacheKey = `${modelId}|${vpKey}|${clsVariant}`;
-  const warmKey = `${runtime.tagGeneration}|${cacheKey}`;
+  const cacheKey = `${modelId}|${vpKey}|`;
+  const warmKey = `${runtime.tagGeneration}|${modelId}|${vpKey}|${suggestionMode()}`;
 
   let mc = runtime.matrixCache;
   if (mc?.key !== cacheKey) {
@@ -1581,53 +1337,27 @@ async function tagMatrix(): Promise<MatrixRow[]> {
     for (const r of vecRows) {
       byTagId.set(Number(r.tagId), { name: r.name, centroid: toVecCopy(r.vector) });
     }
-    if (clsOn) {
-      const clsRows = await db.$queryRawUnsafe<{ tagId: number; name: string; weights: Uint8Array; bias: number }[]>(
-        `SELECT tc.tagId AS tagId, t.name AS name, tc.weights AS weights, tc.bias AS bias
-         FROM TagClassifier tc JOIN Tag t ON t.id = tc.tagId
-         WHERE tc.variant = ? AND tc.model = ? AND tc.weights IS NOT NULL AND tc.bias IS NOT NULL`,
-        clsVariant,
-        modelId,
-      );
-      for (const r of clsRows) {
-        const id = Number(r.tagId);
-        const cls = { weights: toVecCopy(r.weights), bias: Number(r.bias) };
-        const existing = byTagId.get(id);
-        if (existing) existing.classifier = cls;
-        else byTagId.set(id, { name: r.name, classifier: cls });
-      }
-    }
     mc = { key: cacheKey, byTagId, rows: buildMatrixRows(byTagId) };
     runtime.matrixCache = mc;
   }
   const rows = (mc.rows ??= buildMatrixRows(mc.byTagId));
   // Never cancel an active per-edit debounce timer (scheduleTagVectors), and skip
-  // background warmup scans completely when every vector/classifier is already warm.
+  // background warmup scans completely when every vector is already warm.
   if (!runtime.tagRefreshTimer && runtime.tagWarmCleanKey !== warmKey) {
     void enqueueTagVectors();
   }
   return rows.filter((r) => active.has(r.name));
 }
 
-/** Rank tag matrix rows for image vector `v`, minus excluded names. Centroid rows
- *  score by cosine; classifier rows by probability, which isn't on the same scale
- *  — so classifier "yes" (p ≥ 0.5) ranks first, then centroid-only tags (too few
- *  images for a classifier), then classifier "no". Scores are per-kind. */
+/** Rank fallback TagVector rows by cosine similarity, minus excluded names. */
 function scoreTags(v: Float32Array, matrix: MatrixRow[], excludeNames: Set<string>, limit = 5): { tag: string; score: number }[] {
-  const yes: { tag: string; score: number }[] = [];
-  const centroid: { tag: string; score: number }[] = [];
-  const no: { tag: string; score: number }[] = [];
+  const scored: { tag: string; score: number }[] = [];
   for (const r of matrix) {
     if (excludeNames.has(r.name)) continue;
-    const d = dot(v, r.vector);
-    if (r.bias === undefined) centroid.push({ tag: r.name, score: d });
-    else {
-      const p = 1 / (1 + Math.exp(-(d + r.bias)));
-      (p >= 0.5 ? yes : no).push({ tag: r.name, score: p });
-    }
+    scored.push({ tag: r.name, score: dot(v, r.vector) });
   }
-  const desc = (a: { score: number }, b: { score: number }) => b.score - a.score;
-  return [...yes.sort(desc), ...centroid.sort(desc), ...no.sort(desc)].slice(0, limit);
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit);
 }
 
 export type SuggestedTagGroup = {
@@ -1697,7 +1427,7 @@ async function trySuggestTagsShared(
   excludeNames: Set<string>,
   limit: number,
 ): Promise<{ tag: string; score: number }[] | null> {
-  if (sharedTagModelMode() === null || !(await isReady())) return null;
+  if (!(await isReady())) return null;
   try {
     const r = await post<{ ready: boolean; tags?: { tag: string; score: number }[] }>("/suggest/tags", {
       vector: Array.from(v),
@@ -1715,7 +1445,7 @@ async function trySuggestTagGroupsShared(
   excludeNames: Set<string>,
   perGroup: number,
 ): Promise<SuggestedTagGroup[] | null> {
-  if (sharedTagModelMode() === null || !(await isReady())) return null;
+  if (!(await isReady())) return null;
   try {
     const r = await post<{ ready: boolean; groups?: SuggestedTagGroup[] }>("/suggest/tags", {
       vector: Array.from(v),

@@ -28,9 +28,8 @@ let textBatches = 0;
 let lastKnn: { vector: number[]; excludeIds?: string[] } | undefined;
 let lastSuggestImages: { tag: string; mode: string; k: number; skip: number; excludeTag?: string; excludeIds?: string[]; denyIds?: string[]; includeIds?: string[] } | undefined;
 let lastSuggestTags: { vector: number[]; excludeNames: string[]; limit?: number; perGroup?: number } | undefined;
-let sharedSuggestReady = true;
+let sharedSuggestReady = false;
 let sharedWarmCount = 0;
-const trainRequests: { tag: string; denyIds: string[]; prior?: number[] }[] = [];
 const stub = http.createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
@@ -60,13 +59,6 @@ const stub = http.createServer((req, res) => {
       };
       if (holdImages) releaseImages = reply;
       else reply();
-    } else if (req.url === "/train") {
-      // "weighted" gets a confident classifier pointing at vec(42); other tags are too small
-      const r = parsed as unknown as { tag: string; denyIds: string[] };
-      trainRequests.push(r);
-      res.end(JSON.stringify(r.tag === "weighted"
-        ? { weights: vec(42).map((x) => 20 * x), bias: 0, positives: 12, negatives: 30 }
-        : { weights: null, bias: null, positives: 1, negatives: 0 }));
     } else if (req.url === "/knn") {
       lastKnn = parsed as unknown as typeof lastKnn;
       res.end(JSON.stringify([]));
@@ -113,7 +105,7 @@ function portOf(server: http.Server): number {
 describe("ml (stub sidecar)", () => {
   it("setup stub + enable", async () => {
     await new Promise<void>((r) => stub.listen(0, r));
-    config.patch({ ml: { enabled: true, port: portOf(stub), tagModel: "vector" } });
+    config.patch({ ml: { enabled: true, port: portOf(stub), tagModel: "local" } });
     ml._setStateForTest("ready");
 
     await db.file.create({ data: { id: "ml1", size: 1, mtime: new Date(), mediaType: "image" } });
@@ -355,71 +347,22 @@ describe("ml (stub sidecar)", () => {
     expect(row!.fileCount).toBeGreaterThan(0);
   });
 
-  it("tag vector mixes the text embedding with a unit image centroid; knobs are part of the cache key", async () => {
+  it("tag vector mixes the text embedding with a unit image centroid", async () => {
     const tag = await db.tag.findUnique({ where: { name: "weighted" } });
     const text = vec("weighted".length % 97);
     const image = vec(42); // the only embedded file tagged "weighted"
-    const expected = (wText: number) => {
-      const mixed = text.map((t, i) => wText * t + (1 - wText) * image[i]!);
-      const n = Math.sqrt(dot(mixed, mixed));
-      return mixed.map((x) => x / n);
-    };
-    try {
-      expect(dot((await ml.tagVector(tag!.id))!, expected(0.25))).toBeCloseTo(1, 4);
-      // changing the text weight makes the cached row stale
-      config.patch({ ml: { tagSuggestionTextWeight: 0 } });
-      expect(dot((await ml.tagVector(tag!.id))!, image)).toBeCloseTo(1, 4);
-      expect((await db.tagVector.findUnique({ where: { tagId: tag!.id } }))!.model).toBe(`${mlModel()}|norm:w=0`);
-    } finally {
-      config.patch({ ml: { tagSuggestionTextWeight: 0.25 } });
-    }
+    const mixed = text.map((t, i) => 0.25 * t + 0.75 * image[i]!);
+    const n = Math.sqrt(dot(mixed, mixed));
+    const expected = mixed.map((x) => x / n);
+    expect(dot((await ml.tagVector(tag!.id))!, expected)).toBeCloseTo(1, 4);
+    expect((await db.tagVector.findUnique({ where: { tagId: tag!.id } }))!.model).toBe(`${mlModel()}|norm:w=0.25`);
   });
 
-  it("classifier mode: own table, trained with denials, centroid untouched and instant to turn off", async () => {
-    const tag = await db.tag.findUnique({ where: { name: "weighted" } });
-    await db.file.create({ data: { id: "img-cls", size: 1, mtime: new Date(), mediaType: "image" } });
-    await db.fileEmbedding.create({
-      data: { fileId: "img-cls", vector: Buffer.from(new Float32Array(vec(42)).buffer), model: mlModel() },
-    });
-    const centroid = Buffer.from(vecBytes((await ml.tagVector(tag!.id))!));
-    trainRequests.length = 0;
-    try {
-      config.patch({ ml: { tagModel: "auto" } });
-      const v = await ml.tagVectorByName("weighted");
-      expect(dot(v!, vec(42))).toBeCloseTo(1, 4); // classifier direction, not the centroid
-      const row = await db.tagClassifier.findFirst({ where: { tagId: tag!.id } });
-      expect(row?.variant).toBe("anchored-v3|w=0.25");
-      expect(row?.positives).toBe(12);
-      expect(Buffer.from((await db.tagVector.findUnique({ where: { tagId: tag!.id } }))!.vector).equals(centroid)).toBe(true);
-
-      // classifier "yes" ranks ahead of centroid-only tags, scored as a probability
-      const out = await ml.suggestTagsForFile("img-cls");
-      expect(out[0]).toMatchObject({ tag: "weighted" });
-      expect(out[0]!.score).toBeGreaterThan(0.99);
-
-      // a new ✕ denial retrains that tag with the denial as a negative
-      await ml.excludeSuggestion("weighted", "img-cls");
-      await ml.enqueueTagVectors();
-      expect(trainRequests.some((r) => r.tag === "weighted" && r.denyIds.includes("img-cls"))).toBe(true);
-      expect(trainRequests.every((r) => r.prior?.length === 768)).toBe(true); // anchored to the tag vector
-      const tags = (await ml.status()).tags!;
-      expect(tags.warming).toBe(false);
-      expect(tags.classifiers!.trained).toBeGreaterThanOrEqual(1); // "weighted"
-      expect(tags.classifiers!.trained + tags.classifiers!.tooSmall).toBe(tags.total);
-
-      config.patch({ ml: { tagModel: "vector" } });
-      expect((await ml.status()).tags!.classifiers).toBeUndefined();
-      expect(Buffer.from(vecBytes((await ml.tagVectorByName("weighted"))!)).equals(centroid)).toBe(true);
-      expect(await db.tagClassifier.count({ where: { tagId: tag!.id } })).toBe(1); // kept for next time
-
-      await ml.invalidateTagVectors(["weighted"]);
-      expect(await db.tagClassifier.count({ where: { tagId: tag!.id } })).toBe(0);
-    } finally {
-      config.patch({ ml: { tagModel: "vector" } });
-      await ml.restoreSuggestion("weighted", "img-cls");
-      await db.file.delete({ where: { id: "img-cls" } });
-      await ml.enqueueTagVectors();
-    }
+  it("migrates legacy tagModel ('auto' / 'vector') and removed text-weight config cleanly to 'local'", () => {
+    config.patch({ ml: { tagModel: "auto", tagSuggestionTextWeight: 0.1 } as unknown as Partial<config.Config["ml"]> });
+    expect(config.get().ml.tagModel).toBe("local");
+    config.patch({ ml: { tagModel: "vector" } as unknown as Partial<config.Config["ml"]> });
+    expect(config.get().ml.tagModel).toBe("local");
   });
 
   it("vectorSearch excludes the similar seed id and paginates", async () => {
@@ -734,10 +677,9 @@ describe("ml (stub sidecar)", () => {
       const st = await ml.status();
       expect(st.tags?.shared?.ready).toBe(true);
       expect(st.tags?.shared?.graphLoaded).toBe(true);
-      expect(st.tags?.classifiers).toBeUndefined();
     } finally {
-      sharedSuggestReady = true;
-      config.patch({ ml: { tagModel: "vector" } });
+      sharedSuggestReady = false;
+      config.patch({ ml: { tagModel: "local" } });
       await ml.restoreSuggestion("mlshared/a", "ml1");
       await db.file.deleteMany({ where: { id } });
       await db.tag.deleteMany({ where: { name: "mlshared/a" } });
@@ -753,8 +695,4 @@ function dot(a: ArrayLike<number>, b: ArrayLike<number>): number {
   let s = 0;
   for (let i = 0; i < a.length; i++) s += a[i]! * b[i]!;
   return s;
-}
-
-function vecBytes(v: Float32Array): Uint8Array {
-  return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
 }
