@@ -1320,26 +1320,31 @@ export function enqueueTagVectors(): Promise<void> {
   return pending;
 }
 
-/** Query the sidecar suggestion engine ('local' or 'graph' mode). */
+/** Query the sidecar suggestion engine ('local' or 'graph' mode).
+ *  Hidden duplicates and hierarchical scope masks (withinParent / siblings /
+ *  excludeParent / excludeRoot) are resolved directly from the sidecar's in-RAM
+ *  MembershipSnapshot to avoid full-table SQLite scans and large JSON payloads. */
 export async function suggestImagesViaEngine(
   tagName: string,
   opts: {
     k?: number;
     skip?: number;
+    scope?: SuggestionScope;
     excludeTag?: string;
     excludeIds?: string[];
     includeIds?: string[];
   } = {},
 ): Promise<{ fileId: string; score: number }[]> {
   const mode = suggestionMode();
-  const [excluded, hidden] = await Promise.all([getExclusions(tagName), hiddenDuplicateIds()]);
+  const excluded = await getExclusions(tagName);
   const denyIds = [...excluded];
-  const mergedExclude = [...(opts.excludeIds ?? []), ...denyIds, ...hidden];
+  const mergedExclude = [...(opts.excludeIds ?? []), ...denyIds];
   return post("/suggest/images", {
     tag: tagName,
     mode,
     k: opts.k ?? 60,
     skip: opts.skip ?? 0,
+    ...(opts.scope ? { scope: opts.scope } : {}),
     ...(opts.excludeTag ? { excludeTag: opts.excludeTag } : {}),
     ...(mergedExclude.length ? { excludeIds: mergedExclude } : {}),
     ...(denyIds.length ? { denyIds } : {}),
@@ -1350,7 +1355,7 @@ export async function suggestImagesViaEngine(
 /** Suggested images for a tag, excluding files already tagged or denied via ✕. */
 export async function suggestImagesForTag(tagName: string) {
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, excludeTag: tagName });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "global", excludeTag: tagName });
 }
 
 /** Suggested images for a tag, limited to files carrying the bare parent tag
@@ -1359,29 +1364,7 @@ export async function suggestImagesWithinParent(tagName: string) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
-  const esc = parent.replace(/[\\%_]/g, (c) => "\\" + c);
-  const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
-    `SELECT fe.fileId AS fileId
-     FROM FileEmbedding fe
-     WHERE fe.model = ?
-       AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe.fileId AND m.duplicateOf IS NOT NULL)
-       AND fe.fileId IN (
-       SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-       WHERE t.name = ?
-         AND NOT EXISTS (
-           SELECT 1 FROM FileTag ft2 JOIN Tag t2 ON t2.id = ft2.tagId
-           WHERE ft2.fileId = ft.fileId AND t2.name LIKE ? ESCAPE '\\'
-         )
-     )`,
-    currentModelId(),
-    parent,
-    esc + "/%",
-  );
-  if (idRows.length === 0) return [];
-  return suggestImagesViaEngine(tagName, {
-    k: 60,
-    includeIds: idRows.map((r) => r.fileId),
-  });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "withinParent" });
 }
 
 /** Suggested images for a tag, excluding files tagged with the root ancestor
@@ -1390,7 +1373,7 @@ export async function suggestImagesOutsideRoot(tagName: string) {
   const root = tagName.split("/")[0]!;
   if (root === tagName) return [];
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, excludeTag: root });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "excludeRoot", excludeTag: root });
 }
 
 /** Suggested images for a tag, excluding files tagged with the parent tag
@@ -1399,7 +1382,7 @@ export async function suggestImagesOutsideParent(tagName: string) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, excludeTag: parent });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "excludeParent", excludeTag: parent });
 }
 
 /** Suggested images for a tag, limited to files carrying any sibling tag
@@ -1409,34 +1392,7 @@ export async function suggestImagesInSiblings(tagName: string) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
-  const escParent = parent.replace(/[\\%_]/g, (c) => "\\" + c);
-  const escTag = tagName.replace(/[\\%_]/g, (c) => "\\" + c);
-  const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
-    `SELECT DISTINCT ft.fileId AS fileId
-     FROM Tag t
-     JOIN FileTag ft ON ft.tagId = t.id
-     JOIN FileEmbedding fe ON fe.fileId = ft.fileId AND fe.model = ?
-     WHERE t.name LIKE ? ESCAPE '\\'
-       AND t.name != ?
-       AND t.name NOT LIKE ? ESCAPE '\\'
-       AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = ft.fileId AND m.duplicateOf IS NOT NULL)
-       AND NOT EXISTS (
-         SELECT 1 FROM FileTag ft2 JOIN Tag t2 ON t2.id = ft2.tagId
-         WHERE ft2.fileId = ft.fileId AND (t2.name = ? OR t2.name LIKE ? ESCAPE '\\')
-       )`,
-    currentModelId(),
-    escParent + "/%",
-    tagName,
-    escTag + "/%",
-    tagName,
-    escTag + "/%",
-  );
-  if (idRows.length === 0) return [];
-  return suggestImagesViaEngine(tagName, {
-    k: 60,
-    excludeTag: tagName,
-    includeIds: idRows.map((r) => r.fileId),
-  });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "siblings", excludeTag: tagName });
 }
 
 /** Dispatch image suggestions for a tag by scope. */

@@ -20,6 +20,14 @@ const handler = (req: NextRequest) =>
     req,
     router: appRouter,
     createContext: () => createContext(req),
+    // Disable reverse-proxy buffering/compression transforms on streamed tRPC batches
+    // so fast procedures flush immediately instead of waiting for slower ones in the batch.
+    responseMeta: () => ({
+      headers: {
+        "x-accel-buffering": "no",
+        "cache-control": "no-transform",
+      },
+    }),
     onError:
       process.env.NODE_ENV === "development"
         ? ({ path, error }) => {

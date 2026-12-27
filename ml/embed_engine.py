@@ -492,40 +492,47 @@ class VisualEmbedder:
         # CPU path: normalize per micro-batch inside each worker thread to stay cache-hot
         # and avoid allocating a full float32 batch tensor up front.
         with self._infer_lock:
-            # Ensure per-worker thread count is set for bulk runs even if compile is disabled/failed.
-            if n_items >= 2 and self._compiled_threads is None and torch.get_num_threads() != self.threads_per_worker:
-                torch.set_num_threads(self.threads_per_worker)
+            prev_threads = torch.get_num_threads()
+            try:
+                # Use per-worker thread count during multi-worker visual batches, then
+                # restore the process thread count so suggestion fitting / MTL inference
+                # are never left pinned to 1 thread.
+                if n_items >= 2 and torch.get_num_threads() != self.threads_per_worker:
+                    torch.set_num_threads(self.threads_per_worker)
 
-            first_end = min(n_items, self.micro_bs)
-            if self.fast_pp is not None and batch_u8 is not None:
-                sample = self.fast_pp.to_batch_tensor(batch_u8[:first_end], "cpu")
-            else:
-                assert batch_pre is not None
-                sample = batch_pre[:first_end]
-            visual_fn = self._select_cpu_visual_fn(n_items, sample)
-
-            if self.infer_pool is None or n_items <= self.micro_bs:
+                first_end = min(n_items, self.micro_bs)
                 if self.fast_pp is not None and batch_u8 is not None:
-                    batch_f = self.fast_pp.to_batch_tensor(batch_u8, "cpu")
+                    sample = self.fast_pp.to_batch_tensor(batch_u8[:first_end], "cpu")
                 else:
                     assert batch_pre is not None
-                    batch_f = batch_pre
-                with torch.inference_mode():
-                    feats = self._visual_forward(visual_fn, batch_f)
+                    sample = batch_pre[:first_end]
+                visual_fn = self._select_cpu_visual_fn(n_items, sample)
+
+                if self.infer_pool is None or n_items <= self.micro_bs:
+                    if self.fast_pp is not None and batch_u8 is not None:
+                        batch_f = self.fast_pp.to_batch_tensor(batch_u8, "cpu")
+                    else:
+                        assert batch_pre is not None
+                        batch_f = batch_pre
+                    with torch.inference_mode():
+                        feats = self._visual_forward(visual_fn, batch_f)
+                    return np.ascontiguousarray(feats.numpy(), dtype="<f4"), keep
+
+                ranges = [(i, min(n_items, i + self.micro_bs)) for i in range(0, n_items, self.micro_bs)]
+
+                def _run_slice(rng: tuple[int, int]) -> torch.Tensor:
+                    s, e = rng
+                    if self.fast_pp is not None and batch_u8 is not None:
+                        sub = self.fast_pp.to_batch_tensor(batch_u8[s:e], "cpu")
+                    else:
+                        assert batch_pre is not None
+                        sub = batch_pre[s:e]
+                    with torch.inference_mode():
+                        return self._visual_forward(visual_fn, sub)
+
+                parts = list(self.infer_pool.map(_run_slice, ranges))
+                feats = torch.cat(parts, dim=0)
                 return np.ascontiguousarray(feats.numpy(), dtype="<f4"), keep
-
-            ranges = [(i, min(n_items, i + self.micro_bs)) for i in range(0, n_items, self.micro_bs)]
-
-            def _run_slice(rng: tuple[int, int]) -> torch.Tensor:
-                s, e = rng
-                if self.fast_pp is not None and batch_u8 is not None:
-                    sub = self.fast_pp.to_batch_tensor(batch_u8[s:e], "cpu")
-                else:
-                    assert batch_pre is not None
-                    sub = batch_pre[s:e]
-                with torch.inference_mode():
-                    return self._visual_forward(visual_fn, sub)
-
-            parts = list(self.infer_pool.map(_run_slice, ranges))
-            feats = torch.cat(parts, dim=0)
-            return np.ascontiguousarray(feats.numpy(), dtype="<f4"), keep
+            finally:
+                if torch.get_num_threads() != prev_threads:
+                    torch.set_num_threads(prev_threads)

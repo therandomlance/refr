@@ -191,6 +191,37 @@ class TestVisualEmbedder(unittest.TestCase):
             self.assertEqual(empty_kept, [])
             self.assertEqual(empty_vecs.shape[0], 0)
 
+    def test_restores_torch_num_threads_after_batch(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            rng = np.random.default_rng(99)
+            paths = []
+            for i in range(6):
+                p = tmpdir / f"t_{i}.png"
+                arr = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+                Image.fromarray(arr, mode="RGB").save(p)
+                paths.append(str(p))
+
+            pp = Compose([
+                Resize((32, 32), interpolation=InterpolationMode.BILINEAR, antialias=True),
+                ToTensor(),
+                Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)),
+            ])
+            model = DummyModel(out_dim=16).eval()
+            embedder = embed_engine.VisualEmbedder(
+                model, pp, "cpu", threading.Lock(), enable_compile=False
+            )
+            embedder.threads_per_worker = 1
+            embedder.micro_bs = 2
+
+            prev = torch.get_num_threads()
+            try:
+                torch.set_num_threads(2)
+                embedder.embed_paths(paths)
+                self.assertEqual(torch.get_num_threads(), 2)
+            finally:
+                torch.set_num_threads(prev)
+
 
 if __name__ == "__main__":
     unittest.main()

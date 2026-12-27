@@ -61,6 +61,11 @@ model_lock = threading.Lock()
 state = {"status": "booting"}
 
 
+def _prewarm_after_boot():
+    knn_cache.refresh_if_needed()
+    engine.prewarm(_shared_snapshot)
+
+
 def load_model():
     global model, preprocess, tokenizer, embedder
     state["status"] = "loading"
@@ -70,9 +75,9 @@ def load_model():
     tokenizer = open_clip.get_tokenizer(args.model)
     embedder = embed_engine.VisualEmbedder(model, preprocess, device, model_lock)
     state["status"] = "ready"
-    # Pre-warm the in-RAM embedding matrix right after the model loads so the first
-    # similar / semantic search doesn't block waiting to load all embeddings from SQLite.
-    threading.Thread(target=knn_cache.refresh_if_needed, daemon=True).start()
+    # Pre-warm the in-RAM embedding matrix, ZCA/MTL geometry, and persisted MTL logits
+    # right after the model loads so the first tag click never eats cold-start builds.
+    threading.Thread(target=_prewarm_after_boot, daemon=True).start()
 
 
 # ------------------------------------------------------------------ kNN cache
@@ -85,7 +90,9 @@ class KnnCache:
         self.matrix = None      # view _buf[:N], (N, D) float32, L2-normalized rows
         self.ids = []           # fileId per row
         self.index = {}         # fileId -> row
-        self.stamp = None       # (count, max updatedAt)
+        self.db_stamp = None    # (count, max updatedAt)
+        self.base_gen = 0       # increments only on full reload, not incremental append
+        self.stamp = None       # (count, max updatedAt, base_gen)
 
     def _query_stamp(self, conn):
         count, mx = conn.execute(
@@ -94,18 +101,18 @@ class KnnCache:
         ).fetchone()
         return (count, mx)
 
-    def _try_incremental_append(self, conn, stamp):
+    def _try_incremental_append(self, conn, db_stamp):
         """Append newly embedded rows without reloading the full matrix from SQLite.
         Returns True if the cache was updated in place; False to fall back to a full reload."""
-        count, mx = stamp
+        count, mx = db_stamp
         if (
-            self.stamp is None
+            self.db_stamp is None
             or self.matrix is None
             or len(self.ids) == 0
             or self.matrix.ndim != 2
             or self.matrix.shape[1] == 0
-            or count <= self.stamp[0]
-            or mx < self.stamp[1]
+            or count <= self.db_stamp[0]
+            or mx < self.db_stamp[1]
         ):
             return False
 
@@ -113,7 +120,7 @@ class KnnCache:
         dim = self.matrix.shape[1]
         delta = conn.execute(
             "SELECT fileId, vector FROM FileEmbedding WHERE model = ? AND updatedAt >= ? ORDER BY fileId",
-            (MODEL_ID, self.stamp[1]),
+            (MODEL_ID, self.db_stamp[1]),
         ).fetchall()
         add_ids = []
         add_vecs = []
@@ -150,15 +157,16 @@ class KnnCache:
             self.matrix = buf[:new_n]
             self.ids = new_ids
             self.index = new_index
-            self.stamp = stamp
+            self.db_stamp = db_stamp
+            self.stamp = (count, mx, self.base_gen)
         return True
 
     def refresh_if_needed(self):
         conn = ro_conn()
         try:
-            stamp = self._query_stamp(conn)
+            db_stamp = self._query_stamp(conn)
             with self.lock:
-                if stamp == self.stamp and self.matrix is not None:
+                if db_stamp == self.db_stamp and self.matrix is not None:
                     return
         finally:
             conn.close()
@@ -168,11 +176,11 @@ class KnnCache:
         with self.refresh_lock:
             conn = ro_conn()
             try:
-                stamp = self._query_stamp(conn)
+                db_stamp = self._query_stamp(conn)
                 with self.lock:
-                    if stamp == self.stamp and self.matrix is not None:
+                    if db_stamp == self.db_stamp and self.matrix is not None:
                         return
-                if self._try_incremental_append(conn, stamp):
+                if self._try_incremental_append(conn, db_stamp):
                     return
                 rows = conn.execute(
                     "SELECT fileId, vector FROM FileEmbedding WHERE model = ?",
@@ -193,7 +201,9 @@ class KnnCache:
                     self.matrix = mat
                     self.ids = ids
                     self.index = {fid: i for i, fid in enumerate(ids)}
-                    self.stamp = stamp
+                    self.base_gen += 1
+                    self.db_stamp = db_stamp
+                    self.stamp = (db_stamp[0], db_stamp[1], self.base_gen)
             finally:
                 conn.close()
 
@@ -449,6 +459,7 @@ class SuggestImagesReq(BaseModel):
     mode: str = "local"
     k: int = 60
     skip: int = 0
+    scope: str | None = None
     excludeTag: str | None = None
     excludeIds: list[str] | None = None
     denyIds: list[str] | None = None
@@ -479,6 +490,7 @@ def suggest_images(req: SuggestImagesReq):
         encode_text_fn=encode_text,
         k=max(0, req.k),
         skip=max(0, req.skip),
+        scope=req.scope,
         exclude_tag=req.excludeTag,
         exclude_ids=req.excludeIds,
         deny_ids=req.denyIds,

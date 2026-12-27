@@ -76,6 +76,76 @@ def spherical_kmeans(x: np.ndarray, k: int, rng: np.random.Generator, iters: int
     return centers
 
 
+def _rows_hash(rows: np.ndarray) -> bytes:
+    if len(rows) == 0:
+        return b""
+    return hashlib.blake2b(rows.tobytes(), digest_size=8).digest()
+
+
+def _stamp_base_gen(stamp: Any) -> Any:
+    """Extract the full-reload generation from a 3-tuple KnnCache stamp (count, mx, base_gen)."""
+    if isinstance(stamp, tuple) and len(stamp) >= 3:
+        return stamp[2]
+    return None
+
+
+def resolve_scope_rows(tag: str, scope: str, mem: Any) -> tuple[np.ndarray | None, str | None, bool]:
+    """Resolve a suggestion scope directly from an in-RAM MembershipSnapshot.
+    Returns (include_rows, exclude_tag, empty_result).
+      - include_rows: sorted int64 array of allowed matrix rows, or None for full catalog.
+      - exclude_tag: tag name whose rows (and descendants) should be masked out, or None.
+      - empty_result: True when the scope is inapplicable/empty for `tag` (short-circuit [])."""
+    slash = tag.rfind("/")
+    parent = None if slash <= 0 else tag[:slash]
+    root = tag.split("/", 1)[0]
+
+    if scope == "global":
+        return None, tag, False
+    if scope == "excludeRoot":
+        if root == tag:
+            return None, None, True
+        return None, root, False
+    if scope == "excludeParent":
+        if parent is None:
+            return None, None, True
+        return None, parent, False
+    if scope == "withinParent":
+        if parent is None:
+            return None, None, True
+        bare = mem.direct_rows.get(parent)
+        if bare is None or len(bare) == 0:
+            return None, None, True
+        prefix = parent + "/"
+        child_parts = [r for k, r in mem.direct_rows.items() if k.startswith(prefix) and len(r)]
+        if child_parts:
+            children = np.unique(np.concatenate(child_parts))
+            allowed = np.setdiff1d(bare, children, assume_unique=True)
+        else:
+            allowed = bare
+        if len(allowed) == 0:
+            return None, None, True
+        return allowed, None, False
+    if scope == "siblings":
+        if parent is None:
+            return None, None, True
+        parent_prefix = parent + "/"
+        tag_prefix = tag + "/"
+        sib_parts = [
+            r
+            for k, r in mem.direct_rows.items()
+            if k.startswith(parent_prefix) and k != tag and not k.startswith(tag_prefix) and len(r)
+        ]
+        if not sib_parts:
+            return None, None, True
+        sib_union = np.unique(np.concatenate(sib_parts))
+        own = mem.of(tag)
+        allowed = np.setdiff1d(sib_union, own, assume_unique=True) if len(own) else sib_union
+        if len(allowed) == 0:
+            return None, None, True
+        return allowed, tag, False
+    return None, None, False
+
+
 # ------------------------------------------------------------------ Unsupervised Geometry Cache
 
 
@@ -93,8 +163,17 @@ class GeometrySnapshot:
         S_Z: np.ndarray,
         hub_raw: np.ndarray,
         hub_z: np.ndarray,
+        *,
+        base_stamp: Any = None,
+        base_n: int | None = None,
+        base_gen: Any = None,
+        Z_bg: np.ndarray | None = None,
+        k_hub: int = 1,
     ):
         self.stamp = stamp
+        self.base_stamp = stamp if base_stamp is None else base_stamp
+        self.base_n = n if base_n is None else base_n
+        self.base_gen = base_gen
         self.n = n
         self.d = d
         self.mu = mu
@@ -105,6 +184,8 @@ class GeometrySnapshot:
         self.S_Z = S_Z
         self.hub_raw = hub_raw
         self.hub_z = hub_z
+        self.Z_bg = Z_bg
+        self.k_hub = k_hub
 
     def transform_zca(self, X_sub: np.ndarray) -> np.ndarray:
         if X_sub.shape[0] == 0:
@@ -125,11 +206,14 @@ class GeometrySnapshot:
 
 class GeometryCache:
     """Computes global mean, shrinkage ZCA & MTL whitening matrices, Mode-B inv_norm,
-    exact catalog Z-space covariance, and CSLS hubness in bounded chunked RAM (~9 MB stored)."""
+    exact catalog Z-space covariance, and CSLS hubness in bounded chunked RAM.
+    Incrementally extends inv_norm/hub_raw when new embeddings are appended (<2% drift)
+    so embedding batches never trigger multi-second full rebuilds on the request path."""
 
-    def __init__(self, lam_zca: float = 3e-3, lam_mtl: float = 0.50):
+    def __init__(self, lam_zca: float = 3e-3, lam_mtl: float = 0.50, drift_ratio: float = 0.02):
         self.lam_zca = lam_zca
         self.lam_mtl = lam_mtl
+        self.drift_ratio = drift_ratio
         self._lock = threading.Lock()
         self._snap: GeometrySnapshot | None = None
 
@@ -141,16 +225,86 @@ class GeometryCache:
             snap = self._snap
             if snap is not None and snap.stamp == stamp and snap.n == len(mat):
                 return snap
+            base_gen = _stamp_base_gen(stamp)
+            if (
+                snap is not None
+                and base_gen is not None
+                and snap.base_gen == base_gen
+                and snap.Z_bg is not None
+                and mat.ndim == 2
+                and mat.shape[1] == snap.d
+                and len(mat) > snap.n
+                and (len(mat) - snap.base_n) <= max(64, int(snap.base_n * self.drift_ratio))
+            ):
+                snap = self._extend_incremental(snap, mat, stamp)
+                self._snap = snap
+                return snap
             snap = self._build(mat, stamp)
             self._snap = snap
             return snap
 
+    def _extend_incremental(self, snap: GeometrySnapshot, mat: np.ndarray, stamp: Any) -> GeometrySnapshot:
+        old_n = snap.n
+        n = len(mat)
+        delta = n - old_n
+        chunk = 16384
+        inv_new = np.empty(delta, dtype=np.float32)
+        hub_new = np.empty(delta, dtype=np.float32)
+        Z_bg = snap.Z_bg
+        assert Z_bg is not None
+        n_bg = Z_bg.shape[0]
+        k_hub = snap.k_hub
+
+        for off in range(0, delta, chunk):
+            end = min(delta, off + chunk)
+            zb = (mat[old_n + off : old_n + end] - snap.mu[None, :]) @ snap.W_zca.T
+            norms = np.linalg.norm(zb, axis=1)
+            inv_b = (1.0 / np.maximum(norms, 1e-12)).astype(np.float32)
+            inv_new[off:end] = inv_b
+            zb *= inv_b[:, None]
+            if n_bg <= 1:
+                hub_new[off:end] = 0.0
+            else:
+                sims = zb @ Z_bg.T
+                if k_hub >= sims.shape[1]:
+                    hub_new[off:end] = sims.mean(axis=1)
+                else:
+                    part = np.partition(sims, -k_hub, axis=1)[:, -k_hub:]
+                    hub_new[off:end] = part.mean(axis=1)
+
+        inv_norm = np.concatenate([snap.inv_norm, inv_new])
+        hub_raw = np.concatenate([snap.hub_raw, hub_new])
+        hub_z = zscore(hub_raw)
+        return GeometrySnapshot(
+            stamp,
+            n,
+            snap.d,
+            snap.mu,
+            snap.W_zca,
+            snap.W_mtl,
+            inv_norm,
+            snap.mu_Z,
+            snap.S_Z,
+            hub_raw,
+            hub_z,
+            base_stamp=snap.base_stamp,
+            base_n=snap.base_n,
+            base_gen=snap.base_gen,
+            Z_bg=Z_bg,
+            k_hub=k_hub,
+        )
+
     def _build(self, mat: np.ndarray, stamp: Any) -> GeometrySnapshot:
         n, d = mat.shape
+        base_gen = _stamp_base_gen(stamp)
         if n == 0 or d == 0:
             eye = np.eye(d, dtype=np.float32)
             z0 = np.zeros(0, dtype=np.float32)
-            return GeometrySnapshot(stamp, n, d, np.zeros(d, dtype=np.float32), eye, eye, z0, np.zeros(d, dtype=np.float32), np.zeros((d, d), dtype=np.float32), z0, z0)
+            return GeometrySnapshot(
+                stamp, n, d, np.zeros(d, dtype=np.float32), eye, eye, z0,
+                np.zeros(d, dtype=np.float32), np.zeros((d, d), dtype=np.float32), z0, z0,
+                base_stamp=stamp, base_n=n, base_gen=base_gen, Z_bg=None, k_hub=1,
+            )
 
         # Pass 1: exact mean & covariance in chunks (avoids allocating a full (N, D) copy)
         chunk = 16384
@@ -204,7 +358,10 @@ class GeometryCache:
         mu_Z = (sum_z / float(n)).astype(np.float32)
         S_Z = (xxt_z / float(n) - np.outer(mu_Z.astype(np.float64), mu_Z.astype(np.float64))).astype(np.float32)
         hub_z = zscore(hub_raw)
-        return GeometrySnapshot(stamp, n, d, mu, W_zca, W_mtl, inv_norm, mu_Z, S_Z, hub_raw, hub_z)
+        return GeometrySnapshot(
+            stamp, n, d, mu, W_zca, W_mtl, inv_norm, mu_Z, S_Z, hub_raw, hub_z,
+            base_stamp=stamp, base_n=n, base_gen=base_gen, Z_bg=Z_bg, k_hub=k_hub,
+        )
 
 
 # ------------------------------------------------------------------ Per-Tag Mode-B M5 Cache
@@ -221,12 +378,15 @@ class M5Model:
 
 
 class PerTagM5Cache:
-    """LRU-cached per-tag Mode-B ZCA 2-stage mid-rank HN PU LogReg."""
+    """LRU-cached per-tag Mode-B ZCA 2-stage mid-rank HN PU LogReg.
+    Keyed on the tag's own positive/denial/hidden rows (not global FileTag stamp)
+    with single-flight deduplication so unrelated tag edits never bust this tag's cache."""
 
     def __init__(self, max_entries: int = 512):
         self._max = max_entries
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple, M5Model] = OrderedDict()
+        self._inflight: dict[tuple, threading.Event] = {}
 
     def clear(self) -> None:
         with self._lock:
@@ -240,25 +400,81 @@ class PerTagM5Cache:
         pos_rows: np.ndarray,
         deny_rows: np.ndarray,
         hidden_rows: np.ndarray,
-        mem_stamp: Any,
+        mem_stamp: Any = None,
     ) -> M5Model | None:
         if len(pos_rows) == 0 or geom.n == 0:
             return None
-        deny_hash = hashlib.blake2b(deny_rows.tobytes(), digest_size=8).digest() if len(deny_rows) else b""
-        key = (tag, geom.stamp, mem_stamp, deny_hash)
-        with self._lock:
-            hit = self._cache.get(key)
-            if hit is not None:
-                self._cache.move_to_end(key)
-                return hit
+        key = (tag, geom.base_stamp, _rows_hash(pos_rows), _rows_hash(deny_rows), _rows_hash(hidden_rows))
+        while True:
+            with self._lock:
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    return hit
+                waiter = self._inflight.get(key)
+                if waiter is None:
+                    event = threading.Event()
+                    self._inflight[key] = event
+                    break
+            waiter.wait()
 
-        model = fit_m5_model(tag, mat, geom, pos_rows, deny_rows, hidden_rows)
+        try:
+            model = fit_m5_model(tag, mat, geom, pos_rows, deny_rows, hidden_rows)
+            with self._lock:
+                self._cache[key] = model
+                self._cache.move_to_end(key)
+                while len(self._cache) > self._max:
+                    self._cache.popitem(last=False)
+            return model
+        finally:
+            with self._lock:
+                ev = self._inflight.pop(key, None)
+            if ev is not None:
+                ev.set()
+
+
+class TagScoreCache:
+    """LRU cache of pre-mask (N,) float32 suggestion score vectors with single-flight dedup.
+    Allows scope switches and pagination on the same tag to reuse Stage-1 + Stage-2 scores
+    in <1 ms without re-running M5 scoring, local polish, or graph diffusion."""
+
+    def __init__(self, max_entries: int = 32):
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
+        self._inflight: dict[tuple, threading.Event] = {}
+
+    def clear(self) -> None:
         with self._lock:
-            self._cache[key] = model
-            self._cache.move_to_end(key)
-            while len(self._cache) > self._max:
-                self._cache.popitem(last=False)
-        return model
+            self._cache.clear()
+
+    def get_or_compute(self, key: tuple, compute_fn: Callable[[], np.ndarray]) -> np.ndarray:
+        while True:
+            with self._lock:
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    return hit
+                waiter = self._inflight.get(key)
+                if waiter is None:
+                    event = threading.Event()
+                    self._inflight[key] = event
+                    break
+            waiter.wait()
+
+        try:
+            scores = compute_fn()
+            with self._lock:
+                self._cache[key] = scores
+                self._cache.move_to_end(key)
+                while len(self._cache) > self._max:
+                    self._cache.popitem(last=False)
+            return scores
+        finally:
+            with self._lock:
+                ev = self._inflight.pop(key, None)
+            if ev is not None:
+                ev.set()
 
 
 def fit_m5_model(
@@ -454,9 +670,12 @@ class SharedMTLManager:
         self._trained_stamp: Any = None
         self._logits_fp16: np.ndarray | None = None
         self._logits_matrix_stamp: Any = None
+        self._logits_base_gen: Any = None
+        self._logits_warming: bool = False
         self._training: bool = False
         self._last_error: str | None = None
         self._pending_rerun: bool = False
+        self._debounce_timer: threading.Timer | None = None
         self._load_persisted()
 
     def _load_persisted(self) -> None:
@@ -491,20 +710,34 @@ class SharedMTLManager:
 
     def clear(self) -> None:
         with self._lock:
+            if self._debounce_timer is not None:
+                self._debounce_timer.cancel()
+                self._debounce_timer = None
             self._net = None
             self._tags = []
             self._tag_to_col = {}
             self._trained_stamp = None
             self._logits_fp16 = None
             self._logits_matrix_stamp = None
+            self._logits_base_gen = None
             self._last_error = None
+
+    def trained_stamp_for(self, tag: str) -> Any:
+        with self._lock:
+            if self._net is None or tag not in self._tag_to_col:
+                return None
+            return self._trained_stamp
 
     def ensure_warm_async(
         self,
         get_snapshot: Callable[[], tuple[np.ndarray, dict, Any, Any]],
         geom_cache: GeometryCache,
+        *,
+        debounce_s: float = 0.0,
     ) -> bool:
         """Start background training if tags/embeddings changed since last train.
+        When `debounce_s > 0` and a trained model already exists, waits for a quiet
+        window before retraining so rapid tagging bursts don't burn CPU mid-browse.
         Returns True if training is running or was just started."""
         mat, _index, mat_stamp, mem = get_snapshot()
         if mat is None or len(mat) < 10:
@@ -516,6 +749,21 @@ class SharedMTLManager:
             if self._training:
                 self._pending_rerun = True
                 return True
+            if debounce_s > 0.0 and self._net is not None:
+                if self._debounce_timer is not None:
+                    self._debounce_timer.cancel()
+                timer = threading.Timer(
+                    debounce_s,
+                    self._on_debounce_fire,
+                    args=(get_snapshot, geom_cache),
+                )
+                timer.daemon = True
+                self._debounce_timer = timer
+                timer.start()
+                return False
+            if self._debounce_timer is not None:
+                self._debounce_timer.cancel()
+                self._debounce_timer = None
             self._training = True
             self._pending_rerun = False
             self._last_error = None
@@ -527,6 +775,18 @@ class SharedMTLManager:
         )
         t.start()
         return True
+
+    def _on_debounce_fire(
+        self,
+        get_snapshot: Callable[[], tuple[np.ndarray, dict, Any, Any]],
+        geom_cache: GeometryCache,
+    ) -> None:
+        with self._lock:
+            self._debounce_timer = None
+        try:
+            self.ensure_warm_async(get_snapshot, geom_cache, debounce_s=0.0)
+        except Exception:
+            pass
 
     def _membership_sig(self, mem: Any, mat_stamp: Any) -> str:
         # Compact deterministic signature of active tags and counts
@@ -561,6 +821,7 @@ class SharedMTLManager:
                             self._trained_stamp = sig
                             self._logits_fp16 = logits_fp16
                             self._logits_matrix_stamp = mat_stamp
+                            self._logits_base_gen = geom.base_gen
                             self._last_error = None
                         self._save_persisted(net, tags, sig, geom.d)
                 except Exception as exc:
@@ -726,15 +987,24 @@ class SharedMTLManager:
         geom: GeometrySnapshot,
         dev: torch.device,
     ) -> np.ndarray:
-        n = geom.n
+        return self._compute_slice_logits_fp16(net_cpu, mat, geom, dev)
+
+    def _compute_slice_logits_fp16(
+        self,
+        net_cpu: SharedMTLNet,
+        mat_slice: np.ndarray,
+        geom: GeometrySnapshot,
+        dev: torch.device,
+    ) -> np.ndarray:
+        m = len(mat_slice)
         n_tags = net_cpu.fc2.out_features
-        out = np.empty((n, n_tags), dtype=np.float16)
+        out = np.empty((m, n_tags), dtype=np.float16)
         net_run = net_cpu.to(dev) if dev.type == "cuda" else net_cpu
         chunk = 8192
         with torch.inference_mode():
-            for i in range(0, n, chunk):
-                end = min(n, i + chunk)
-                zm = geom.transform_mtl(mat[i:end])
+            for i in range(0, m, chunk):
+                end = min(m, i + chunk)
+                zm = geom.transform_mtl(mat_slice[i:end])
                 xb = torch.from_numpy(zm).to(dev)
                 lg = net_run(xb).cpu().numpy()
                 out[i:end] = np.clip(lg, -60000.0, 60000.0).astype(np.float16)
@@ -742,31 +1012,13 @@ class SharedMTLManager:
             net_cpu.to("cpu")
         return out
 
-    def score_tag_all(self, tag: str, mat: np.ndarray, geom: GeometrySnapshot, mat_stamp: Any) -> np.ndarray | None:
-        """Return (N,) float32 logits for `tag`, or None if Shared MTL is not trained for `tag` yet."""
-        with self._lock:
-            net = self._net
-            col = self._tag_to_col.get(tag)
-            logits = self._logits_fp16
-            l_stamp = self._logits_matrix_stamp
-            n_tags = len(self._tags)
-        if net is None or col is None:
-            return None
-
-        if logits is not None and l_stamp == mat_stamp and logits.shape[0] == geom.n:
-            return logits[:, col].astype(np.float32)
-
-        # Populate fp16 cache on first request after restart if within RAM budget
-        if geom.n * n_tags * 2 <= MAX_CACHED_LOGITS_BYTES:
-            dev = torch.device(self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu")
-            fresh = self._compute_all_logits_fp16(net, mat, geom, dev)
-            with self._lock:
-                if self._net is net:
-                    self._logits_fp16 = fresh
-                    self._logits_matrix_stamp = mat_stamp
-            return fresh[:, col].astype(np.float32)
-
-        # Fallback: compute single tag column on the fly
+    def _score_single_tag_column(
+        self,
+        net: SharedMTLNet,
+        col: int,
+        mat: np.ndarray,
+        geom: GeometrySnapshot,
+    ) -> np.ndarray:
         out = np.empty(geom.n, dtype=np.float32)
         chunk = 8192
         w_fc2 = net.fc2.weight[col : col + 1].detach()
@@ -781,6 +1033,91 @@ class SharedMTLManager:
                 lg = F.linear(h, w_fc2, b_fc2) + F.linear(xb, w_skip, b_skip)
                 out[i:end] = lg[:, 0].numpy()
         return out
+
+    def prewarm_logits(self, mat: np.ndarray, geom: GeometrySnapshot, mat_stamp: Any) -> None:
+        """Synchronously populate the fp16 logits cache (called from boot daemon thread)."""
+        with self._lock:
+            net = self._net
+            n_tags = len(self._tags)
+            if (
+                net is None
+                or n_tags == 0
+                or geom.n == 0
+                or geom.n * n_tags * 2 > MAX_CACHED_LOGITS_BYTES
+                or (self._logits_fp16 is not None and self._logits_matrix_stamp == mat_stamp and self._logits_fp16.shape[0] == geom.n)
+            ):
+                return
+        dev = torch.device(self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu")
+        fresh = self._compute_all_logits_fp16(net, mat, geom, dev)
+        with self._lock:
+            if self._net is net:
+                self._logits_fp16 = fresh
+                self._logits_matrix_stamp = mat_stamp
+                self._logits_base_gen = geom.base_gen
+
+    def _warm_logits_async(self, net: SharedMTLNet, mat: np.ndarray, geom: GeometrySnapshot, mat_stamp: Any) -> None:
+        with self._lock:
+            if self._logits_warming:
+                return
+            self._logits_warming = True
+
+        def _worker() -> None:
+            try:
+                dev = torch.device(self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu")
+                fresh = self._compute_all_logits_fp16(net, mat, geom, dev)
+                with self._lock:
+                    if self._net is net:
+                        self._logits_fp16 = fresh
+                        self._logits_matrix_stamp = mat_stamp
+                        self._logits_base_gen = geom.base_gen
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._logits_warming = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def score_tag_all(self, tag: str, mat: np.ndarray, geom: GeometrySnapshot, mat_stamp: Any) -> np.ndarray | None:
+        """Return (N,) float32 logits for `tag`, or None if Shared MTL is not trained for `tag` yet."""
+        with self._lock:
+            net = self._net
+            col = self._tag_to_col.get(tag)
+            logits = self._logits_fp16
+            l_stamp = self._logits_matrix_stamp
+            l_base_gen = self._logits_base_gen
+            n_tags = len(self._tags)
+        if net is None or col is None:
+            return None
+
+        if logits is not None and l_stamp == mat_stamp and logits.shape[0] == geom.n:
+            return logits[:, col].astype(np.float32)
+
+        # Incremental append: compute logits ONLY for newly appended rows (<5 ms)
+        if (
+            logits is not None
+            and l_base_gen is not None
+            and geom.base_gen == l_base_gen
+            and logits.shape[0] < geom.n
+            and logits.shape[1] == n_tags
+            and geom.n * n_tags * 2 <= MAX_CACHED_LOGITS_BYTES
+        ):
+            dev = torch.device(self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu")
+            tail = self._compute_slice_logits_fp16(net, mat[logits.shape[0] :], geom, dev)
+            fresh = np.vstack([logits, tail])
+            with self._lock:
+                if self._net is net:
+                    self._logits_fp16 = fresh
+                    self._logits_matrix_stamp = mat_stamp
+                    self._logits_base_gen = geom.base_gen
+            return fresh[:, col].astype(np.float32)
+
+        # Cold cache: kick off full fp16 cache build in background and score ONLY this
+        # tag column synchronously so the first request after restart never stalls on all tags.
+        if geom.n * n_tags * 2 <= MAX_CACHED_LOGITS_BYTES:
+            self._warm_logits_async(net, mat, geom, mat_stamp)
+
+        return self._score_single_tag_column(net, col, mat, geom)
 
     def score_tags_for_vector(self, vec: np.ndarray, geom: GeometrySnapshot) -> dict[str, float]:
         """Return {tag: probability} for one image vector in <1 ms."""
@@ -900,6 +1237,10 @@ class KnnGraphCache:
                 "graphLoaded": self._P_row is not None,
                 "graphFiles": self._graph_files,
             }
+
+    def current_stamp(self) -> Any:
+        with self._lock:
+            return self._stamp if self._P_row is not None else None
 
     def clear(self) -> None:
         with self._lock:
@@ -1027,17 +1368,30 @@ def apply_graph_diffusion(
 
 
 class SuggestionEngine:
-    """Orchestrates GeometryCache, PerTagM5Cache, SharedMTLManager, Local Polish (2b),
-    and Neighbor Graph Diffusion (3) inside the CLIP sidecar."""
+    """Orchestrates GeometryCache, PerTagM5Cache, TagScoreCache, SharedMTLManager,
+    Local Polish (2b), and Neighbor Graph Diffusion (3) inside the CLIP sidecar."""
 
     def __init__(self, model_id: str, device: str, shared_model_path: Path | None, knn_graph_path: Path | None):
         self.model_id = model_id
         self.geom_cache = GeometryCache()
         self.m5_cache = PerTagM5Cache()
+        self.score_cache = TagScoreCache()
         self.mtl = SharedMTLManager(shared_model_path, model_id, device)
         self.graph_cache = KnnGraphCache(knn_graph_path, model_id)
         self._text_lock = threading.Lock()
         self._text_cache: dict[str, np.ndarray] = {}
+
+    def prewarm(self, get_snapshot: Callable[[], tuple[np.ndarray, dict, Any, Any]]) -> None:
+        """Pre-warm GeometryCache and persisted Shared MTL fp16 logits in the background
+        right after boot so the first tag click never eats cold-start matrix builds."""
+        try:
+            mat, _index, mat_stamp, _mem = get_snapshot()
+            if mat is None or len(mat) == 0:
+                return
+            geom = self.geom_cache.get(mat, mat_stamp)
+            self.mtl.prewarm_logits(mat, geom, mat_stamp)
+        except Exception:
+            pass
 
     def _encode_tag_texts(self, tag: str, encode_text_fn: Callable[[list[str]], np.ndarray]) -> tuple[np.ndarray | None, np.ndarray | None]:
         pretty = tag.replace("/", " ")
@@ -1083,6 +1437,7 @@ class SuggestionEngine:
         encode_text_fn: Callable[[list[str]], np.ndarray],
         k: int = 60,
         skip: int = 0,
+        scope: str | None = None,
         exclude_tag: str | None = None,
         exclude_ids: list[str] | None = None,
         deny_ids: list[str] | None = None,
@@ -1091,53 +1446,83 @@ class SuggestionEngine:
         if k <= 0 or mat is None or len(ids) == 0:
             return []
 
-        # Kick off background Shared MTL warmup if stale (non-blocking)
-        self.mtl.ensure_warm_async(get_snapshot, self.geom_cache)
+        # Resolve in-RAM scope mask up front so empty scopes (e.g. no bare parent or
+        # no sibling images) short-circuit immediately without fitting M5 or scoring.
+        scope_inc_rows: np.ndarray | None = None
+        eff_exclude_tag = exclude_tag
+        if scope is not None and include_ids is None:
+            scope_inc_rows, scope_excl_tag, empty = resolve_scope_rows(tag, scope, mem)
+            if empty:
+                return []
+            if eff_exclude_tag is None and scope_excl_tag is not None:
+                eff_exclude_tag = scope_excl_tag
+
+        # Kick off debounced background Shared MTL warmup if stale (non-blocking;
+        # immediate if no model exists yet, 20s quiet-window debounce if already trained).
+        self.mtl.ensure_warm_async(get_snapshot, self.geom_cache, debounce_s=20.0)
 
         geom = self.geom_cache.get(mat, mat_stamp)
         pos_rows = mem.of(tag)
         deny_raw = np.array(sorted({index[f] for f in (deny_ids or []) if f in index}), dtype=np.int64)
         deny_rows = np.setdiff1d(np.setdiff1d(deny_raw, pos_rows), mem.hidden_rows)
 
-        # Stage 1: Mode-B M5 + Shared MTL (when trained for this tag)
-        m5_model = self.m5_cache.get_or_fit(tag, mat, geom, pos_rows, deny_rows, mem.hidden_rows, mem_stamp)
-        t_full, t_leaf = self._encode_tag_texts(tag, encode_text_fn)
-        s_m5 = score_m5_all(mat, geom, m5_model, t_full, t_leaf)
+        graphs = self.graph_cache.get(index, geom.n, mat_stamp) if mode == "graph" else None
+        score_key = (
+            tag,
+            mode,
+            geom.stamp,
+            _rows_hash(pos_rows),
+            _rows_hash(deny_rows),
+            _rows_hash(mem.hidden_rows),
+            self.mtl.trained_stamp_for(tag),
+            self.graph_cache.current_stamp() if graphs is not None else None,
+        )
 
-        s_mtl = self.mtl.score_tag_all(tag, mat, geom, mat_stamp)
-        if s_mtl is not None:
-            s_stage1 = (0.50 * zscore(s_mtl) + 0.50 * zscore(s_m5)).astype(np.float32)
-        else:
-            s_stage1 = s_m5
+        def _compute_base_scores() -> np.ndarray:
+            # Stage 1: Mode-B M5 + Shared MTL (when trained for this tag)
+            m5_model = self.m5_cache.get_or_fit(tag, mat, geom, pos_rows, deny_rows, mem.hidden_rows, mem_stamp)
+            t_full, t_leaf = self._encode_tag_texts(tag, encode_text_fn)
+            s_m5 = score_m5_all(mat, geom, m5_model, t_full, t_leaf)
 
-        # Stage 2: Option 2b ('local') OR Option 3 ('graph')
-        if mode == "graph":
-            graphs = self.graph_cache.get(index, geom.n, mat_stamp)
-            if graphs is not None:
-                P_row, S_sym = graphs
-                scores = apply_graph_diffusion(s_stage1, P_row, S_sym, pos_rows, deny_rows)
+            s_mtl = self.mtl.score_tag_all(tag, mat, geom, mat_stamp)
+            if s_mtl is not None:
+                s_stage1 = (0.50 * zscore(s_mtl) + 0.50 * zscore(s_m5)).astype(np.float32)
             else:
-                # Graceful fallback to Option 2a if EVoC neighbor graph isn't built yet
-                scores = s_stage1
-        else:
-            # Option 2b ('local'): Stage-2 Soft-kNN + margin-shielded local denial carving
-            scores = apply_local_polish(tag, mat, geom, s_stage1, pos_rows, deny_rows)
+                s_stage1 = s_m5
 
-        # Apply include/exclude masks
+            # Stage 2: Option 2b ('local') OR Option 3 ('graph')
+            if mode == "graph":
+                if graphs is not None:
+                    P_row, S_sym = graphs
+                    return apply_graph_diffusion(s_stage1, P_row, S_sym, pos_rows, deny_rows)
+                # Graceful fallback to Option 2a if EVoC neighbor graph isn't built yet
+                return s_stage1
+            # Option 2b ('local'): Stage-2 Soft-kNN + margin-shielded local denial carving
+            return apply_local_polish(tag, mat, geom, s_stage1, pos_rows, deny_rows)
+
+        base_scores = self.score_cache.get_or_compute(score_key, _compute_base_scores)
+
+        # Apply include/exclude masks onto a fresh view without mutating cached base_scores
         if include_ids is not None:
             inc_rows = [index[fid] for fid in include_ids if fid in index]
             if not inc_rows:
                 return []
             mask = np.zeros(geom.n, dtype=bool)
             mask[inc_rows] = True
-            scores = np.where(mask, scores, -np.inf).astype(np.float32)
+            scores = np.where(mask, base_scores, -np.inf).astype(np.float32)
+        elif scope_inc_rows is not None:
+            if len(scope_inc_rows) == 0:
+                return []
+            mask = np.zeros(geom.n, dtype=bool)
+            mask[scope_inc_rows] = True
+            scores = np.where(mask, base_scores, -np.inf).astype(np.float32)
         else:
-            scores = scores.copy()
+            scores = base_scores.copy()
 
         if len(mem.hidden_rows):
             scores[mem.hidden_rows] = -np.inf
-        if exclude_tag:
-            excl_tag_rows = mem.of(exclude_tag)
+        if eff_exclude_tag:
+            excl_tag_rows = mem.of(eff_exclude_tag)
             if len(excl_tag_rows):
                 scores[excl_tag_rows] = -np.inf
         if exclude_ids:
@@ -1179,7 +1564,7 @@ class SuggestionEngine:
         Returns {ready: bool, tags?: [...], groups?: [...]}."""
         if mat is None or len(mat) == 0:
             return {"ready": False}
-        self.mtl.ensure_warm_async(get_snapshot, self.geom_cache)
+        self.mtl.ensure_warm_async(get_snapshot, self.geom_cache, debounce_s=20.0)
         geom = self.geom_cache.get(mat, mat_stamp)
 
         if vectors is not None:

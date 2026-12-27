@@ -234,6 +234,133 @@ class SuggestEngineTest(unittest.TestCase):
             )
             self.assertEqual(len(res_fb), 10)
 
+    def test_in_ram_scopes_and_caches(self):
+        rng = np.random.default_rng(7)
+        X = suggest_engine.unit_rows(rng.normal(size=(24, 16)).astype(np.float32))
+        ids = [f"s{i:02d}" for i in range(len(X))]
+        index = {fid: i for i, fid in enumerate(ids)}
+
+        # Hierarchy under sibroot/par:
+        #   0,1: sibroot/par/a (self)
+        #   2:   sibroot/par/a/leaf (self subtag)
+        #   3,4: sibroot/par (bare parent; 4 is hidden duplicate!)
+        #   5:   sibroot/par/b (direct sibling)
+        #   6:   sibroot/par/b/sub (sibling subtag)
+        #   7:   both sibroot/par/b AND sibroot/par/a (excluded from siblings)
+        #   8:   sibroot/other/c (cousin)
+        #   9..23: untagged outside root
+        direct = {
+            "sibroot/par": np.array([3, 4], dtype=np.int64),
+            "sibroot/par/a": np.array([0, 1, 7], dtype=np.int64),
+            "sibroot/par/a/leaf": np.array([2], dtype=np.int64),
+            "sibroot/par/b": np.array([5, 7], dtype=np.int64),
+            "sibroot/par/b/sub": np.array([6], dtype=np.int64),
+            "sibroot/other/c": np.array([8], dtype=np.int64),
+        }
+        rows = {
+            "sibroot": np.array([0, 1, 2, 3, 5, 6, 7, 8], dtype=np.int64),
+            "sibroot/par": np.array([0, 1, 2, 3, 5, 6, 7], dtype=np.int64),
+            "sibroot/par/a": np.array([0, 1, 2, 7], dtype=np.int64),
+            "sibroot/par/a/leaf": np.array([2], dtype=np.int64),
+            "sibroot/par/b": np.array([5, 6, 7], dtype=np.int64),
+            "sibroot/par/b/sub": np.array([6], dtype=np.int64),
+            "sibroot/other": np.array([8], dtype=np.int64),
+            "sibroot/other/c": np.array([8], dtype=np.int64),
+        }
+        mem = FakeMembership(rows, direct, hidden=np.array([4], dtype=np.int64))
+        engine = suggest_engine.SuggestionEngine("m__v1", "cpu", None, None)
+        stamp = (len(X), 1, 1)
+        snap_fn = lambda: (X, index, stamp, mem)
+        text_fn = lambda texts: np.stack([suggest_engine.unit_vec(X[0]) for _ in texts])
+
+        def run(tag: str, scope: str, mem_stamp: int = 1):
+            return engine.suggest_images(
+                tag=tag,
+                mode="local",
+                mat=X,
+                ids=ids,
+                index=index,
+                mat_stamp=stamp,
+                mem=mem,
+                mem_stamp=mem_stamp,
+                get_snapshot=snap_fn,
+                encode_text_fn=text_fn,
+                k=60,
+                scope=scope,
+            )
+
+        # withinParent: only bare parent (row 3), hidden dup (row 4) excluded
+        self.assertEqual([r["fileId"] for r in run("sibroot/par/a", "withinParent")], ["s03"])
+        # siblings: direct sibling (5) + sibling subtag (6), excludes self/sub/both/bare/cousin
+        self.assertEqual(sorted(r["fileId"] for r in run("sibroot/par/a", "siblings")), ["s05", "s06"])
+        # cousin has no siblings under sibroot/other
+        self.assertEqual(run("sibroot/other/c", "siblings"), [])
+        # excludeParent: excludes 0..7 (and hidden 4), includes cousin (8) + untagged (9..23)
+        excl_par = {r["fileId"] for r in run("sibroot/par/a", "excludeParent")}
+        self.assertIn("s08", excl_par)
+        self.assertNotIn("s05", excl_par)
+        self.assertNotIn("s03", excl_par)
+        # excludeRoot: excludes cousin (8) too
+        excl_root = {r["fileId"] for r in run("sibroot/par/a", "excludeRoot")}
+        self.assertNotIn("s08", excl_root)
+        self.assertIn("s09", excl_root)
+
+        # Per-tag M5 cache & TagScoreCache survive unrelated tag edits (mem_stamp changes)
+        orig_fit = suggest_engine.fit_m5_model
+        fit_calls = 0
+
+        def counting_fit(*args, **kwargs):
+            nonlocal fit_calls
+            fit_calls += 1
+            return orig_fit(*args, **kwargs)
+
+        suggest_engine.fit_m5_model = counting_fit
+        try:
+            # Scope switch + unrelated mem_stamp bump must hit caches without re-fitting M5
+            res_global = run("sibroot/par/a", "global", mem_stamp=999)
+            self.assertGreater(len(res_global), 0)
+            self.assertEqual(fit_calls, 0)
+        finally:
+            suggest_engine.fit_m5_model = orig_fit
+
+    def test_incremental_geometry_and_mtl_logits_append(self):
+        X, ids, index, mem, _ = make_anisotropic_dataset(seed=23)
+        base_n = len(X) - 10
+        X_base = X[:base_n]
+        stamp1 = (base_n, 100, 1)
+        stamp2 = (len(X), 110, 1)  # same base_gen=1 -> incremental append
+
+        gc = suggest_engine.GeometryCache(drift_ratio=0.20)
+        g1 = gc.get(X_base, stamp1)
+        g2 = gc.get(X, stamp2)
+        self.assertEqual(g2.base_stamp, stamp1)
+        self.assertEqual(g2.n, len(X))
+        self.assertTrue(np.allclose(g2.inv_norm[:base_n], g1.inv_norm))
+        # Folded dot product stays exact on newly appended rows
+        rng = np.random.default_rng(3)
+        w = suggest_engine.unit_vec(rng.normal(size=X.shape[1]).astype(np.float32))
+        self.assertLess(float(np.max(np.abs(g2.dot_z(X, w) - g2.transform_zca(X) @ w))), 1e-5)
+
+        # SharedMTL incremental logit append matches full forward pass
+        mtl = suggest_engine.SharedMTLManager(None, "m__v1", "cpu")
+        snap_fn = lambda: (X_base, {f: i for i, f in enumerate(ids[:base_n])}, stamp1, FakeMembership(
+            {k: v[v < base_n] for k, v in mem.rows.items()},
+            {k: v[v < base_n] for k, v in mem.direct_rows.items()},
+        ))
+        mtl.ensure_warm_async(snap_fn, gc, debounce_s=0.0)
+        deadline = time.time() + 15.0
+        while mtl.status()["training"] and time.time() < deadline:
+            time.sleep(0.05)
+        mtl.prewarm_logits(X_base, g1, stamp1)
+        self.assertIsNotNone(mtl._logits_fp16)
+        assert mtl._logits_fp16 is not None
+        self.assertEqual(mtl._logits_fp16.shape[0], base_n)
+        s_appended = mtl.score_tag_all("art/alpha", X, g2, stamp2)
+        self.assertIsNotNone(s_appended)
+        assert s_appended is not None
+        self.assertEqual(s_appended.shape[0], len(X))
+        self.assertEqual(mtl._logits_fp16.shape[0], len(X))
+
 
 if __name__ == "__main__":
     unittest.main()
