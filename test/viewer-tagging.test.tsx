@@ -17,10 +17,17 @@ const vState = vi.hoisted(() => ({
     { root: "lighting", tags: [{ tag: "lighting/warm", score: 0.7 }] },
   ] as SuggestedTagGroup[],
   setTagsMutate: vi.fn(),
-  tagInputOnCommit: null as null | ((v: string) => void),
+  tagInputProps: null as null | {
+    autoFocus?: boolean;
+    onCommit: (v: string) => void;
+    onEmptyEnter?: () => void;
+    onEmptyArrow?: (dir: -1 | 1) => void;
+    onEscape?: () => void;
+  },
   buttons: new Map<string, () => void>(),
   cleanups: [] as (() => void)[],
   isPhone: false,
+  isCoarse: false,
 }));
 
 vi.mock("react", async (original) => {
@@ -79,7 +86,12 @@ vi.mock("next/navigation", () => ({
 
 vi.mock("refr/lib/media-query", async (original) => {
   const mod = await original<typeof import("refr/lib/media-query")>();
-  return { ...mod, useMediaQuery: (q: string) => q === mod.PHONE_MEDIA_QUERY && vState.isPhone };
+  return {
+    ...mod,
+    useMediaQuery: (q: string) =>
+      (q === mod.PHONE_MEDIA_QUERY && vState.isPhone) ||
+      (q === "(pointer: coarse)" && vState.isCoarse),
+  };
 });
 
 vi.mock("refr/lib/persistent-state", () => ({
@@ -101,8 +113,14 @@ vi.mock("refr/app/_components/action-feedback", () => ({
 }));
 
 vi.mock("refr/app/_components/tag-input", () => ({
-  TagInput: (props: { onCommit: (v: string) => void }) => {
-    vState.tagInputOnCommit = props.onCommit;
+  TagInput: (props: {
+    autoFocus?: boolean;
+    onCommit: (v: string) => void;
+    onEmptyEnter?: () => void;
+    onEmptyArrow?: (dir: -1 | 1) => void;
+    onEscape?: () => void;
+  }) => {
+    vState.tagInputProps = props;
     return <input data-testid="viewer-tag-input" />;
   },
 }));
@@ -143,6 +161,7 @@ beforeEach(() => {
   vState.buttons.clear();
   vState.cleanups = [];
   vState.isPhone = false;
+  vState.isCoarse = false;
   vi.stubGlobal("window", {
     location: { search: "?v=v1", pathname: "/search" },
     history: { replaceState: vi.fn() },
@@ -165,8 +184,8 @@ describe("Viewer sidebar tag queuing", () => {
     expect(initialHtml).toContain("+ warm");
 
     // Queue two tags — no server mutation fires yet
-    vState.tagInputOnCommit!("art/portrait");
-    vState.tagInputOnCommit!("lighting/warm");
+    vState.tagInputProps!.onCommit("art/portrait");
+    vState.tagInputProps!.onCommit("lighting/warm");
     expect(vState.setTagsMutate).not.toHaveBeenCalled();
 
     const queuedHtml = render();
@@ -192,7 +211,7 @@ describe("Viewer sidebar tag queuing", () => {
     // Queue a tag on v2, then close viewer → flushes queued tags for v2 automatically
     vState.setTagsMutate.mockClear();
     render();
-    vState.tagInputOnCommit!("lighting/warm");
+    vState.tagInputProps!.onCommit("lighting/warm");
     expect(vState.setTagsMutate).not.toHaveBeenCalled();
     render();
     vState.buttons.get("Close viewer")!();
@@ -204,6 +223,47 @@ describe("Viewer sidebar tag queuing", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("auto-focuses the tag input on open, closes & applies on empty Enter, and navigates on empty arrow keys", () => {
+    const onClose = vi.fn();
+    const render = () => {
+      vState.sIdx = 0;
+      vState.rIdx = 0;
+      vState.buttons.clear();
+      return renderToStaticMarkup(<Viewer fileId="v1" onClose={onClose} />);
+    };
+
+    render();
+    expect(vState.tagInputProps!.autoFocus).toBe(true);
+
+    // Queue a tag, then press Right arrow on empty box → flushes and moves to v2
+    vState.tagInputProps!.onCommit("art/portrait");
+    render();
+    vState.tagInputProps!.onEmptyArrow!(1);
+    expect(vState.setTagsMutate).toHaveBeenCalledExactlyOnceWith({
+      fileIds: ["v1"],
+      add: ["art/portrait"],
+      remove: [],
+    });
+
+    // On v2, queue a tag and hit Enter on empty box → flushes and closes viewer
+    vState.setTagsMutate.mockClear();
+    render();
+    vState.tagInputProps!.onCommit("lighting/warm");
+    render();
+    vState.tagInputProps!.onEmptyEnter!();
+    expect(vState.setTagsMutate).toHaveBeenCalledExactlyOnceWith({
+      fileIds: ["v2"],
+      add: ["lighting/warm"],
+      remove: [],
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Touch / coarse pointer avoids auto-popping the virtual keyboard
+    vState.isCoarse = true;
+    render();
+    expect(vState.tagInputProps!.autoFocus).toBe(false);
+  });
+
   it("does not flush prematurely when pressing Previous on the first image", () => {
     const render = () => {
       vState.sIdx = 0;
@@ -213,7 +273,7 @@ describe("Viewer sidebar tag queuing", () => {
     };
 
     render();
-    vState.tagInputOnCommit!("art/portrait");
+    vState.tagInputProps!.onCommit("art/portrait");
     render();
     vState.buttons.get("Previous image")!();
     expect(vState.setTagsMutate).not.toHaveBeenCalled();

@@ -14,6 +14,7 @@ export function TagInput({
   placeholder = "Add tag…",
   onCommit,
   onEmptyEnter,
+  onEmptyArrow,
   onRawChange,
   onEscape,
   semanticFallback = false,
@@ -33,6 +34,8 @@ export function TagInput({
   onCommit: (raw: string, suggestion?: string) => void;
   /** called when Enter is pressed with nothing in the input and no autocomplete row chosen */
   onEmptyEnter?: () => void;
+  /** called when ArrowLeft / ArrowRight is pressed with nothing in the input */
+  onEmptyArrow?: (dir: -1 | 1) => void;
   onRawChange?: (raw: string) => void;
   /** called on Escape when the autocomplete dropdown is already closed (or suppressed) */
   onEscape?: () => void;
@@ -308,6 +311,10 @@ export function TagInput({
               const el = inputRef.current;
               if (el) { el.focus(); el.setSelectionRange(filled.length, filled.length); }
             });
+          }
+          else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && raw.length === 0 && onEmptyArrow) {
+            e.preventDefault();
+            onEmptyArrow(e.key === "ArrowLeft" ? -1 : 1);
           }
           else if (e.key === "Enter") {
             e.preventDefault();

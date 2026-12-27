@@ -61,7 +61,9 @@ export function Viewer({
   const [uiHidden, setUiHidden] = useState(false);
 
   const isPhone = useMediaQuery(PHONE_MEDIA_QUERY);
+  const isCoarsePointer = useMediaQuery("(pointer: coarse)");
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const rightSideRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!isPhone) {
       setStudyMenuOpen(false);
@@ -231,6 +233,13 @@ export function Viewer({
     setTagsRef.current.mutate({ fileIds: [targetId], add: tags, remove: [] });
   }, []);
 
+  const focusTagInput = () => {
+    if (isCoarsePointer || typeof requestAnimationFrame !== "function") return;
+    requestAnimationFrame(() => {
+      rightSideRef.current?.querySelector<HTMLInputElement>(".taginput")?.focus({ preventScroll: true });
+    });
+  };
+
   const stageTag = (raw: string) => {
     const tag = cleanPromptTag(raw);
     if (!tag) return;
@@ -242,6 +251,7 @@ export function Viewer({
       stagedRef.current = next;
       return next;
     });
+    focusTagInput();
   };
 
   const unstageTag = (tag: string) => {
@@ -251,6 +261,7 @@ export function Viewer({
       stagedRef.current = next;
       return next;
     });
+    focusTagInput();
   };
 
   // Flush queued tags whenever the viewed image changes externally (e.g. session auto-advance,
@@ -794,7 +805,7 @@ export function Viewer({
       </div>
 
       {rightOpen && (
-        <div className="vside" onClick={(e) => e.stopPropagation()}>
+        <div ref={rightSideRef} className="vside" onClick={(e) => e.stopPropagation()}>
           <div className="vside-mobile-head">
             <span>Tags</span>
             <button type="button" className="btn ghost sm" aria-label="Close tags panel" onClick={() => setRightOpen(false)}>
@@ -804,8 +815,15 @@ export function Viewer({
           <h3>Tags</h3>
           <TagInput
             key={currentId}
+            autoFocus={!isCoarsePointer}
             placeholder="Add tag…"
             onCommit={stageTag}
+            onEmptyEnter={handleClose}
+            onEmptyArrow={(dir) => { nav(dir); }}
+            onEscape={() => {
+              if (isPhone) setRightOpen(false);
+              else handleClose();
+            }}
           />
           <div className="mt-3 flex flex-wrap gap-1.5">
             {(tagsQ.data ?? []).map((t) => (
