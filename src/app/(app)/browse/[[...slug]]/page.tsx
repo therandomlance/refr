@@ -24,6 +24,13 @@ import {
   visualGroupTitle,
   type VisualGroupNode,
 } from "refr/lib/clusters";
+import {
+  availableSuggestionScopes,
+  resolveSuggestionScope,
+  SUGGESTION_SCOPES,
+  type SuggestionScope,
+  type SuggestionScopeOption,
+} from "refr/lib/suggestion-scopes";
 import type { Sort, Token } from "refr/server/services/search";
 
 type BrowseMode = "tags" | "folders" | "visual";
@@ -430,24 +437,25 @@ export default function BrowsePage() {
 
   const childCards = mode === "tags" ? tagChildCards : mode === "folders" ? folderChildCards : [];
 
-  // suggested strips for tag mode.
-  const suggestions = api.ml.suggestImagesForTag.useQuery(
-    { tag: selected ?? "" },
-    { ...staticSuggestionOptions, enabled: mode === "tags" && selected !== null && mlStatus.data?.state === "ready" },
-  );
-  const parentTag = selected ? (selected.includes("/") ? selected.slice(0, selected.lastIndexOf("/")) : null) : null;
-  const withinParent = api.ml.suggestImagesWithinParent.useQuery(
-    { tag: selected ?? "" },
-    { ...staticSuggestionOptions, enabled: mode === "tags" && selected !== null && parentTag !== null && mlStatus.data?.state === "ready" },
-  );
-  const outsideRoot = api.ml.suggestImagesOutsideRoot.useQuery(
-    { tag: selected ?? "" },
-    { ...staticSuggestionOptions, enabled: mode === "tags" && selected !== null && parentTag !== null && mlStatus.data?.state === "ready" },
-  );
+  // suggested strip for tag mode (single collapsible strip with scope selector).
   const [suggestionsOpen, setSuggestionsOpen] = usePersistentBoolean("refr:browse:suggestions-open", () => true);
-  const [stripOpen, setStripOpen] = usePersistentBoolean("refr:browse:strip-suggested", () => true);
-  const [parentStripOpen, setParentStripOpen] = usePersistentBoolean("refr:browse:strip-parent", () => true);
-  const [outsideStripOpen, setOutsideStripOpen] = usePersistentBoolean("refr:browse:strip-outside", () => true);
+  const [suggestionScope, setSuggestionScope] = usePersistentString<SuggestionScope>(
+    "refr:browse:suggestion-scope",
+    "global",
+    SUGGESTION_SCOPES,
+  );
+  const scopeOptions = useMemo(() => availableSuggestionScopes(mode === "tags" ? selected : null), [mode, selected]);
+  const effectiveScope = useMemo(
+    () => resolveSuggestionScope(suggestionScope, mode === "tags" ? selected : null),
+    [suggestionScope, mode, selected],
+  );
+  const suggestions = api.ml.suggestImages.useQuery(
+    { tag: selected ?? "", scope: effectiveScope },
+    {
+      ...staticSuggestionOptions,
+      enabled: mode === "tags" && selected !== null && suggestionsOpen && mlStatus.data?.state === "ready",
+    },
+  );
   const openWith = useCallback((items: { fileId: string }[], id: string) => {
     publishViewerList({ items: items.map((s) => ({ id: s.fileId, mediaType: "image", width: null, height: null, duration: null, mtime: 0 })), loadMore: null, hasMore: false });
     const p = new URLSearchParams(window.location.search);
@@ -456,11 +464,6 @@ export default function BrowsePage() {
   }, []);
 
   const suggestedItems = (suggestions.data ?? []).filter((s) => !decisions.hiddenIds.has(s.fileId));
-  const parentItems = (withinParent.data ?? []).filter((s) => !decisions.hiddenIds.has(s.fileId));
-  const outsideItems = (outsideRoot.data ?? []).filter((s) => !decisions.hiddenIds.has(s.fileId));
-  const anySuggestionData =
-    (suggestions.data?.length ?? 0) > 0 || (withinParent.data?.length ?? 0) > 0 || (outsideRoot.data?.length ?? 0) > 0;
-  const totalSuggestions = suggestedItems.length + parentItems.length + outsideItems.length;
 
   // Breadcrumbs for all 3 modes
   const visualCrumbs = useMemo(() => {
@@ -1030,62 +1033,27 @@ export default function BrowsePage() {
                     </div>
                   </div>
                 )}
-                {mode === "tags" && anySuggestionData && (
-                  <div className="mb-2 mt-1 rounded card">
-                    <div className="flex w-full items-center gap-2 px-3 py-2 text-xs font-semibold">
-                      <button className="hover:underline" aria-expanded={suggestionsOpen} onClick={() => setSuggestionsOpen(!suggestionsOpen)}>
-                        <Icon name={suggestionsOpen ? "down" : "right"} /> Image suggestions
-                      </button>
-                      <span className="font-normal text-fg-subtle">{totalSuggestions}</span>
-                    </div>
-                    {suggestionsOpen && (
-                      <div className="px-1 pb-1">
-                        <SuggestionStrip
-                          title="Suggested for this tag"
-                          items={suggestedItems}
-                          hasData={(suggestions.data?.length ?? 0) > 0}
-                          refreshKey={suggestions.dataUpdatedAt}
-                          open={stripOpen}
-                          setOpen={setStripOpen}
-                          onRefresh={() => void suggestions.refetch()}
-                          onOpen={(id) => openWith(suggestedItems, id)}
-                          onAccept={decisions.accept}
-                          onDeny={decisions.deny}
-                          isPending={decisions.isPending}
-                        />
-                        {parentTag !== null && (
-                          <SuggestionStrip
-                            title="Suggested within parent tag"
-                            items={parentItems}
-                            hasData={(withinParent.data?.length ?? 0) > 0}
-                            refreshKey={withinParent.dataUpdatedAt}
-                            open={parentStripOpen}
-                            setOpen={setParentStripOpen}
-                            onRefresh={() => void withinParent.refetch()}
-                            onOpen={(id) => openWith(parentItems, id)}
-                            onAccept={decisions.accept}
-                            onDeny={decisions.deny}
-                            isPending={decisions.isPending}
-                          />
-                        )}
-                        {parentTag !== null && (
-                          <SuggestionStrip
-                            title="Suggested outside root tag"
-                            items={outsideItems}
-                            hasData={(outsideRoot.data?.length ?? 0) > 0}
-                            refreshKey={outsideRoot.dataUpdatedAt}
-                            open={outsideStripOpen}
-                            setOpen={setOutsideStripOpen}
-                            onRefresh={() => void outsideRoot.refetch()}
-                            onOpen={(id) => openWith(outsideItems, id)}
-                            onAccept={decisions.accept}
-                            onDeny={decisions.deny}
-                            isPending={decisions.isPending}
-                          />
-                        )}
-                      </div>
-                    )}
-                  </div>
+                {mode === "tags" && selected !== null && mlStatus.data?.state === "ready" && (
+                  <SuggestionStrip
+                    items={suggestedItems}
+                    hasRawData={(suggestions.data?.length ?? 0) > 0}
+                    isLoading={suggestions.isLoading}
+                    isFetching={suggestions.isFetching}
+                    refreshKey={`${selected}\0${effectiveScope}\0${suggestions.dataUpdatedAt}`}
+                    open={suggestionsOpen}
+                    setOpen={setSuggestionsOpen}
+                    scope={effectiveScope}
+                    scopeOptions={scopeOptions}
+                    onScopeChange={(nextScope) => {
+                      setSuggestionScope(nextScope);
+                      if (!suggestionsOpen) setSuggestionsOpen(true);
+                    }}
+                    onRefresh={() => void suggestions.refetch()}
+                    onOpen={(id) => openWith(suggestedItems, id)}
+                    onAccept={decisions.accept}
+                    onDeny={decisions.deny}
+                    isPending={decisions.isPending}
+                  />
                 )}
                 {mode !== "visual" && childCards.length > 0 && (
                   <div className="folder-card-grid pb-3 pt-1">
@@ -1237,24 +1205,32 @@ export default function BrowsePage() {
 }
 
 function SuggestionStrip({
-  title,
   items,
-  hasData,
+  hasRawData,
+  isLoading,
+  isFetching,
   refreshKey,
   open,
   setOpen,
+  scope,
+  scopeOptions,
+  onScopeChange,
   onRefresh,
   onOpen,
   onAccept,
   onDeny,
   isPending,
 }: {
-  title: string;
   items: { fileId: string; score: number }[];
-  hasData: boolean;
-  refreshKey: number;
+  hasRawData: boolean;
+  isLoading: boolean;
+  isFetching: boolean;
+  refreshKey: string;
   open: boolean;
   setOpen: (v: boolean | ((p: boolean) => boolean)) => void;
+  scope: SuggestionScope;
+  scopeOptions: SuggestionScopeOption[];
+  onScopeChange: (scope: SuggestionScope) => void;
   onRefresh: () => void;
   onOpen: (id: string) => void;
   onAccept: (id: string) => void;
@@ -1280,18 +1256,46 @@ function SuggestionStrip({
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollLeft = 0;
   }, [refreshKey, tilesMounted]);
-  if (!hasData) return null;
   return (
-    <div className="mx-1 mb-2 flex-none rounded card">
-      <div className="flex w-full items-center gap-2 px-3 py-2 text-xs font-semibold">
-        <button className="hover:underline" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <Icon name={open ? "down" : "right"} /> {title}
+    <div className="mb-2 mt-1 flex-none rounded card">
+      <div className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-xs font-semibold">
+        <button type="button" className="hover:underline" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <Icon name={open ? "down" : "right"} /> Image suggestions
         </button>
-        <button title="Refresh suggestions" onClick={onRefresh} className="text-fg-muted">↻</button>
-        <span className="font-normal text-fg-subtle">{items.length}</span>
+        <select
+          aria-label="Suggestion scope"
+          className="suggestion-scope-select"
+          value={scope}
+          disabled={scopeOptions.length <= 1}
+          onChange={(e) => onScopeChange(e.target.value as SuggestionScope)}
+        >
+          {scopeOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        {open && (
+          <>
+            <button
+              type="button"
+              title="Refresh suggestions"
+              disabled={isFetching}
+              onClick={onRefresh}
+              className="text-fg-muted hover:text-fg disabled:opacity-50"
+            >
+              ↻
+            </button>
+            <span className="font-normal tabular-nums text-fg-subtle">
+              {isLoading ? "…" : items.length}
+            </span>
+          </>
+        )}
       </div>
       {open && (
-        items.length > 0 ? (
+        isLoading ? (
+          <div role="status" className="px-3 pb-3 text-xs text-fg-subtle">Loading suggestions…</div>
+        ) : items.length > 0 ? (
           <div ref={scrollRef} className="scroll-thin flex gap-3 overflow-x-auto px-3 pb-3">
             {items.map((s) => (
               <div key={s.fileId} className="tile" style={{ width: thumbSize, height: thumbSize }}>
@@ -1318,8 +1322,10 @@ function SuggestionStrip({
               </div>
             ))}
           </div>
-        ) : (
+        ) : hasRawData ? (
           <div className="px-3 pb-3 text-xs text-fg-subtle">All done ✓</div>
+        ) : (
+          <div className="px-3 pb-3 text-xs text-fg-subtle">No suggestions in this scope.</div>
         )
       )}
     </div>

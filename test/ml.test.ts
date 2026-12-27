@@ -519,6 +519,64 @@ describe("ml (stub sidecar)", () => {
     }
   });
 
+  it("suggestImagesOutsideParent and suggestImagesInSiblings enforce hierarchy scopes", async () => {
+    const model = mlModel();
+    const ids = [
+      "ml-sib-self",
+      "ml-sib-selfsub",
+      "ml-sib-bareparent",
+      "ml-sib-direct",
+      "ml-sib-subtag",
+      "ml-sib-both",
+      "ml-sib-dup",
+      "ml-sib-unembedded",
+      "ml-sib-cousin",
+    ];
+    const tags = [
+      "sibroot/par",
+      "sibroot/par/a",
+      "sibroot/par/a/leaf",
+      "sibroot/par/b",
+      "sibroot/par/b/sub",
+      "sibroot/other/c",
+    ];
+    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.fileEmbedding.createMany({
+      data: ids
+        .filter((id) => id !== "ml-sib-unembedded")
+        .map((id, i) => ({ fileId: id, vector: Buffer.from(new Float32Array(vec(50 + i)).buffer), model })),
+    });
+    await setTags(["ml-sib-self"], ["sibroot/par/a"], []);
+    await setTags(["ml-sib-selfsub"], ["sibroot/par/a/leaf"], []);
+    await setTags(["ml-sib-bareparent"], ["sibroot/par"], []);
+    await setTags(["ml-sib-direct"], ["sibroot/par/b"], []);
+    await setTags(["ml-sib-subtag"], ["sibroot/par/b/sub"], []);
+    await setTags(["ml-sib-both"], ["sibroot/par/b", "sibroot/par/a"], []);
+    await setTags(["ml-sib-dup"], ["sibroot/par/b"], []);
+    await setTags(["ml-sib-unembedded"], ["sibroot/par/b"], []);
+    await setTags(["ml-sib-cousin"], ["sibroot/other/c"], []);
+    await db.fileMeta.create({ data: { fileId: "ml-sib-dup", duplicateOf: "ml-sib-direct" } });
+    try {
+      // Exclude parent tag passes parent (sibroot/par) as excludeTag, not root (sibroot)
+      lastSuggestImages = undefined;
+      await ml.suggestImagesByScope("sibroot/par/a", "excludeParent");
+      expect(lastSuggestImages!.excludeTag).toBe("sibroot/par");
+      expect(await ml.suggestImagesOutsideParent("sibroot")).toEqual([]);
+
+      // Sibling tags only: includes direct sibling + sibling subtag, excludes self, self-sub, bare parent, both, hidden dup, unembedded, cousin
+      lastSuggestImages = undefined;
+      const sibRes = await ml.suggestImagesByScope("sibroot/par/a", "siblings");
+      expect(sibRes.map((r) => r.fileId).sort()).toEqual(["ml-sib-direct", "ml-sib-subtag"]);
+      expect(lastSuggestImages!.excludeTag).toBe("sibroot/par/a");
+      expect(await ml.suggestImagesInSiblings("sibroot")).toEqual([]);
+      // Cousin has no siblings under sibroot/other
+      expect(await ml.suggestImagesInSiblings("sibroot/other/c")).toEqual([]);
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: { in: tags } } });
+    }
+  });
+
   it("supports non-768-dim models without NaN in tag vectors and suggestions", async () => {
     const prevModel = config.get().ml.model;
     vecDim = 512;

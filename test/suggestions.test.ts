@@ -1,6 +1,30 @@
 import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
 import { staticSuggestionOptions } from "refr/app/_components/tag-actions";
+import { availableSuggestionScopes, resolveSuggestionScope } from "refr/lib/suggestion-scopes";
+
+it("computes available suggestion scopes by tag depth and resolves fallbacks", () => {
+  expect(availableSuggestionScopes(null).map((o) => o.value)).toEqual(["global"]);
+  expect(availableSuggestionScopes("art").map((o) => o.value)).toEqual(["global"]);
+  expect(availableSuggestionScopes("art/pose").map((o) => o.value)).toEqual([
+    "global",
+    "withinParent",
+    "siblings",
+    "excludeRoot",
+  ]);
+  expect(availableSuggestionScopes("art/pose/standing").map((o) => o.value)).toEqual([
+    "global",
+    "withinParent",
+    "siblings",
+    "excludeParent",
+    "excludeRoot",
+  ]);
+
+  expect(resolveSuggestionScope("excludeParent", "art/pose/standing")).toBe("excludeParent");
+  expect(resolveSuggestionScope("excludeParent", "art/pose")).toBe("excludeRoot");
+  expect(resolveSuggestionScope("siblings", "art")).toBe("global");
+  expect(resolveSuggestionScope("withinParent", "art/pose")).toBe("withinParent");
+});
 
 it("keeps suggestion candidates fixed during invalidation but allows manual refresh", async () => {
   const client = new QueryClient();

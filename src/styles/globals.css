@@ -533,6 +533,33 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 .input::placeholder, .taginput::placeholder { color: var(--fg-subtle); }
 .input:focus, .taginput:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 select.input { cursor: pointer; }
+.suggestion-scope-select {
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  color: var(--fg);
+  border-radius: var(--r-sm);
+  padding: 2px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  outline: none;
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast), background var(--dur-fast);
+}
+.suggestion-scope-select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.suggestion-scope-select:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+@media (hover: hover) {
+  .suggestion-scope-select:hover:not(:disabled) {
+    background: var(--surface-3);
+    border-color: var(--line-strong);
+  }
+}
 input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color: var(--accent); }
 
 .btn {

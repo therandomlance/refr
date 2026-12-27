@@ -11,6 +11,7 @@ import * as config from "./config";
 import { paths } from "./dataDir";
 import { thumbPath, hasThumb, thumbStatus } from "./thumbs";
 import type { TagModelMode } from "refr/lib/ml-models";
+import type { SuggestionScope } from "refr/lib/suggestion-scopes";
 
 const execFileP = promisify(execFile);
 
@@ -1390,6 +1391,68 @@ export async function suggestImagesOutsideRoot(tagName: string) {
   if (root === tagName) return [];
   if (!(await isReady())) return [];
   return suggestImagesViaEngine(tagName, { k: 60, excludeTag: root });
+}
+
+/** Suggested images for a tag, excluding files tagged with the parent tag
+ *  or any descendant of the parent. */
+export async function suggestImagesOutsideParent(tagName: string) {
+  const parent = parentOf(tagName);
+  if (!parent) return [];
+  if (!(await isReady())) return [];
+  return suggestImagesViaEngine(tagName, { k: 60, excludeTag: parent });
+}
+
+/** Suggested images for a tag, limited to files carrying any sibling tag
+ *  (a direct descendant of the parent tag, including its subtags), excluding
+ *  files already carrying `tagName` or its descendants. */
+export async function suggestImagesInSiblings(tagName: string) {
+  const parent = parentOf(tagName);
+  if (!parent) return [];
+  if (!(await isReady())) return [];
+  const escParent = parent.replace(/[\\%_]/g, (c) => "\\" + c);
+  const escTag = tagName.replace(/[\\%_]/g, (c) => "\\" + c);
+  const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
+    `SELECT DISTINCT ft.fileId AS fileId
+     FROM Tag t
+     JOIN FileTag ft ON ft.tagId = t.id
+     JOIN FileEmbedding fe ON fe.fileId = ft.fileId AND fe.model = ?
+     WHERE t.name LIKE ? ESCAPE '\\'
+       AND t.name != ?
+       AND t.name NOT LIKE ? ESCAPE '\\'
+       AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = ft.fileId AND m.duplicateOf IS NOT NULL)
+       AND NOT EXISTS (
+         SELECT 1 FROM FileTag ft2 JOIN Tag t2 ON t2.id = ft2.tagId
+         WHERE ft2.fileId = ft.fileId AND (t2.name = ? OR t2.name LIKE ? ESCAPE '\\')
+       )`,
+    currentModelId(),
+    escParent + "/%",
+    tagName,
+    escTag + "/%",
+    tagName,
+    escTag + "/%",
+  );
+  if (idRows.length === 0) return [];
+  return suggestImagesViaEngine(tagName, {
+    k: 60,
+    excludeTag: tagName,
+    includeIds: idRows.map((r) => r.fileId),
+  });
+}
+
+/** Dispatch image suggestions for a tag by scope. */
+export async function suggestImagesByScope(tagName: string, scope: SuggestionScope) {
+  switch (scope) {
+    case "global":
+      return suggestImagesForTag(tagName);
+    case "withinParent":
+      return suggestImagesWithinParent(tagName);
+    case "siblings":
+      return suggestImagesInSiblings(tagName);
+    case "excludeParent":
+      return suggestImagesOutsideParent(tagName);
+    case "excludeRoot":
+      return suggestImagesOutsideRoot(tagName);
+  }
 }
 
 /** Cold-start fallback matrix served immediately while the shared model warms. */

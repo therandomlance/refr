@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import * as ml from "refr/server/services/ml";
+import { SUGGESTION_SCOPES } from "refr/lib/suggestion-scopes";
 
 export const mlRouter = createTRPCRouter({
   status: protectedProcedure.query(() => ml.status()),
@@ -15,6 +16,10 @@ export const mlRouter = createTRPCRouter({
     .input(z.object({ fileId: z.string() }))
     .query(({ input }) => ml.similar(input.fileId)),
 
+  suggestImages: protectedProcedure
+    .input(z.object({ tag: z.string(), scope: z.enum(SUGGESTION_SCOPES) }))
+    .query(({ input }) => ml.suggestImagesByScope(input.tag, input.scope)),
+
   suggestImagesForTag: protectedProcedure
     .input(z.object({ tag: z.string() }))
     .query(({ input }) => ml.suggestImagesForTag(input.tag)),
@@ -26,6 +31,14 @@ export const mlRouter = createTRPCRouter({
   suggestImagesOutsideRoot: protectedProcedure
     .input(z.object({ tag: z.string() }))
     .query(({ input }) => ml.suggestImagesOutsideRoot(input.tag)),
+
+  suggestImagesOutsideParent: protectedProcedure
+    .input(z.object({ tag: z.string() }))
+    .query(({ input }) => ml.suggestImagesOutsideParent(input.tag)),
+
+  suggestImagesInSiblings: protectedProcedure
+    .input(z.object({ tag: z.string() }))
+    .query(({ input }) => ml.suggestImagesInSiblings(input.tag)),
 
   /** moodboard suggestions: like the combined embedding of these files */
   suggestImagesForFiles: protectedProcedure
