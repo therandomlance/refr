@@ -13,6 +13,7 @@ import { parseValueKeyword } from "refr/lib/keywords";
 export function TagInput({
   placeholder = "Add tag…",
   onCommit,
+  onEmptyEnter,
   onRawChange,
   onEscape,
   semanticFallback = false,
@@ -30,6 +31,8 @@ export function TagInput({
 }: {
   placeholder?: string;
   onCommit: (raw: string, suggestion?: string) => void;
+  /** called when Enter is pressed with nothing in the input and no autocomplete row chosen */
+  onEmptyEnter?: () => void;
   onRawChange?: (raw: string) => void;
   /** called on Escape when the autocomplete dropdown is already closed (or suppressed) */
   onEscape?: () => void;
@@ -310,7 +313,8 @@ export function TagInput({
             e.preventDefault();
             if (suppressDropdown && isFillRow(stripModifiers(raw).toLowerCase())) return;
             const action = resolveEnter({ raw, debounced, open: dropdownVisible, rows, highlight, showSemantic, navigated, pending });
-            if (action.kind === "literal") commit(action.value);
+            if (action.kind === "none") onEmptyEnter?.();
+            else if (action.kind === "literal") commit(action.value);
             else if (action.kind === "semantic") commitSemantic();
             else if (action.kind === "fill") fillKeyword(action.prefix);
             else if (action.kind === "pick") choose(action.name);

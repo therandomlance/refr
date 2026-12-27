@@ -5,14 +5,16 @@ import { afterEach, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   path: "/browse/folder",
   open: true,
+  setOpen: vi.fn(),
   keys: [] as string[],
   handle: null as HTMLAttributes<HTMLDivElement> | null,
+  aside: null as HTMLAttributes<HTMLElement> | null,
 }));
 vi.mock("next/navigation", () => ({ usePathname: () => state.path }));
 vi.mock("refr/lib/persistent-state", () => ({
   usePersistentBoolean: (key: string) => {
     state.keys.push(key);
-    return [state.open, vi.fn()];
+    return [state.open, state.setOpen];
   },
 }));
 vi.mock("react/jsx-dev-runtime", async (original) => {
@@ -20,6 +22,7 @@ vi.mock("react/jsx-dev-runtime", async (original) => {
   const capture: typeof runtime.jsxDEV = (type, props, key, isStatic, source, self) => {
     const attributes = props as HTMLAttributes<HTMLDivElement>;
     if (attributes.role === "separator") state.handle = attributes;
+    if (type === "aside") state.aside = props as HTMLAttributes<HTMLElement>;
     return runtime.jsxDEV(type, props, key, isStatic, source, self);
   };
   return { ...runtime, jsxDEV: capture };
@@ -59,4 +62,26 @@ it("scopes collapsed state and resized widths to the app section, not browse fol
   }
   state.open = false;
   expect(renderToStaticMarkup(<SidePanel head="Sidebar">Contents</SidePanel>)).toContain('aria-label="Show sidebar"');
+});
+
+it("keeps the sidebar open on tablet viewports when clicking items, and auto-closes only on phones", () => {
+  state.open = true;
+  state.setOpen.mockClear();
+  renderToStaticMarkup(<SidePanel head="Sidebar">Contents</SidePanel>);
+  const clickDrawerItem = () => {
+    const target = {
+      closest: (sel: string) => (sel === "[data-close-drawer='true']" ? {} : null),
+    } as unknown as HTMLElement;
+    state.aside!.onClick!({ target } as unknown as React.MouseEvent<HTMLElement>);
+  };
+
+  // Tablet width (768px): behaves like desktop — stays open
+  vi.stubGlobal("window", { innerWidth: 768 });
+  clickDrawerItem();
+  expect(state.setOpen).not.toHaveBeenCalled();
+
+  // Phone width (390px): closes drawer on item tap
+  vi.stubGlobal("window", { innerWidth: 390 });
+  clickDrawerItem();
+  expect(state.setOpen).toHaveBeenCalledExactlyOnceWith(false);
 });

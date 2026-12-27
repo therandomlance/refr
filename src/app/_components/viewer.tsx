@@ -1,7 +1,7 @@
 "use client";
 import { Icon } from "./icon";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "refr/trpc/react";
 import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
@@ -21,7 +21,8 @@ import { studyFilter, useStudyTools } from "./study-tools";
 import { StudyFilterDefs, StudyImage } from "./study-image";
 import { Markdown } from "./markdown";
 import { thumbUrl } from "refr/lib/thumbs";
-import { NARROW_MAX_WIDTH, NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
+import { appendStagedTag, cleanPromptTag, excludedSuggestionSet } from "refr/lib/tag-prompt";
+import { PHONE_MAX_WIDTH, PHONE_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { createSwipeController, type SwipeController, type SwipeDir } from "refr/lib/viewer-swipe";
 
 /**
@@ -47,19 +48,19 @@ export function Viewer({
   const notify = useActionFeedback();
   // ponytail: side panels + carousel remember their open/closed state across viewer
   // reopens and reloads. Defaults: left closed, right open on tablet+, closed on phone,
-  // carousel open.
+  // carousel open on tablet+, closed on phone.
   const [leftOpen, setLeftOpen] = usePersistentBoolean("refr:viewer-left", () => false);
   const [rightOpen, setRightOpen] = usePersistentBoolean("refr:viewer-right", () =>
-    typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
+    typeof window === "undefined" || window.innerWidth > PHONE_MAX_WIDTH,
   );
   const [carouselOpen, setCarouselOpen] = usePersistentBoolean("refr:viewer-carousel", () =>
-    typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
+    typeof window === "undefined" || window.innerWidth > PHONE_MAX_WIDTH,
   );
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [studyMenuOpen, setStudyMenuOpen] = useState(false);
   const [uiHidden, setUiHidden] = useState(false);
 
-  const isPhone = useMediaQuery(NARROW_MEDIA_QUERY);
+  const isPhone = useMediaQuery(PHONE_MEDIA_QUERY);
   const reduceMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   useEffect(() => {
     if (!isPhone) {
@@ -187,12 +188,17 @@ export function Viewer({
   /** what the info panel shows: the current file, or the previous one until it loads */
   const panelFile = file.data;
   const settings = api.settings.get.useQuery();
-  const mlStatus = api.ml.ready.useQuery();
+  const mlStatus = api.ml.ready.useQuery(undefined, { staleTime: 60_000 });
 
-  const tagsQ = api.tags.forFiles.useQuery({ fileIds: [currentId] });
+  const tagsQ = api.tags.forFiles.useQuery({ fileIds: [currentId] }, { staleTime: 60_000 });
+  // Load suggestions immediately when the Tags sidebar is open without waiting on ml.ready
+  // (server serves from cached embeddings + in-RAM tag matrix without hitting the sidecar).
   const suggestedQ = api.ml.suggestTagGroupsForFile.useQuery(
     { fileId: currentId },
-    { enabled: mlStatus.data?.state === "ready" },
+    {
+      enabled: rightOpen && mlStatus.data?.enabled !== false,
+      staleTime: 60_000,
+    },
   );
   const hasVisualGroupsQ = api.clusters.hasGroups.useQuery(undefined, { staleTime: 60_000 });
   const visualGroupsQ = api.clusters.forFile.useQuery(
@@ -200,6 +206,71 @@ export function Viewer({
     { enabled: hasVisualGroupsQ.data === true },
   );
   const setTags = useTagEdit();
+  const [staged, setStaged] = useState<{ fileId: string; tags: string[] }>({ fileId: currentId, tags: [] });
+  const stagedRef = useRef(staged);
+  stagedRef.current = staged;
+  const currentIdRef = useRef(currentId);
+  currentIdRef.current = currentId;
+  const setTagsRef = useRef(setTags);
+  setTagsRef.current = setTags;
+
+  const queuedTags = useMemo(
+    () => (staged.fileId === currentId ? staged.tags : []),
+    [staged, currentId],
+  );
+  const excludedSuggestions = useMemo(
+    () => excludedSuggestionSet([...(tagsQ.data ?? []), ...queuedTags]),
+    [tagsQ.data, queuedTags],
+  );
+
+  const flushQueued = useCallback(() => {
+    const { fileId: targetId, tags } = stagedRef.current;
+    if (tags.length === 0) return;
+    stagedRef.current = { fileId: targetId, tags: [] };
+    setStaged({ fileId: currentIdRef.current, tags: [] });
+    setTagsRef.current.mutate({ fileIds: [targetId], add: tags, remove: [] });
+  }, []);
+
+  const stageTag = (raw: string) => {
+    const tag = cleanPromptTag(raw);
+    if (!tag) return;
+    if ((tagsQ.data ?? []).includes(tag)) return;
+    setStaged((prev) => {
+      const base = prev.fileId === currentId ? prev.tags : [];
+      const nextTags = appendStagedTag(base, tag);
+      const next = { fileId: currentId, tags: nextTags };
+      stagedRef.current = next;
+      return next;
+    });
+  };
+
+  const unstageTag = (tag: string) => {
+    setStaged((prev) => {
+      if (prev.fileId !== currentId) return prev;
+      const next = { fileId: currentId, tags: prev.tags.filter((t) => t !== tag) };
+      stagedRef.current = next;
+      return next;
+    });
+  };
+
+  // Flush queued tags whenever the viewed image changes externally (e.g. session auto-advance,
+  // browser Back/Forward) or when the viewer unmounts for any reason.
+  useEffect(() => {
+    if (stagedRef.current.fileId !== currentId) {
+      flushQueued();
+      const reset = { fileId: currentId, tags: [] };
+      stagedRef.current = reset;
+      setStaged(reset);
+    }
+  }, [currentId, flushQueued]);
+
+  useEffect(() => () => flushQueued(), [flushQueued]);
+
+  const handleClose = useCallback(() => {
+    flushQueued();
+    onClose();
+  }, [flushQueued, onClose]);
+
   const utils = api.useUtils();
   const favorite = api.files.setFavorite.useMutation({
     meta: { customFeedback: true },
@@ -223,13 +294,31 @@ export function Viewer({
   const baseIndex = onNavigate && controlledIndex !== undefined ? controlledIndex : listIndex;
   const prevItem = baseIndex > 0 ? items[baseIndex - 1] : undefined;
   const nextItem = baseIndex >= 0 ? items[baseIndex + 1] : undefined;
+
+  // Prefetch next & previous images' tags and suggested tags while viewing the current image
+  // so stepping/swiping through images populates the sidebar in 0ms.
+  const nextId = nextItem?.id;
+  const prevId = prevItem?.id;
+  const mlNotDisabled = mlStatus.data?.enabled !== false;
+  useEffect(() => {
+    if (!rightOpen) return;
+    const neighborIds = [nextId, prevId].filter((id): id is string => Boolean(id && id !== currentId));
+    for (const id of neighborIds) {
+      void utils.tags.forFiles.prefetch({ fileIds: [id] }, { staleTime: 60_000 });
+      if (mlNotDisabled) {
+        void utils.ml.suggestTagGroupsForFile.prefetch({ fileId: id }, { staleTime: 60_000 });
+      }
+    }
+  }, [rightOpen, nextId, prevId, currentId, mlNotDisabled, utils]);
   const nav = (delta: number): boolean => {
     if (onNavigate && controlledIndex !== undefined) {
+      flushQueued();
       onNavigate(controlledIndex + delta);
       return true;
     }
     const next = items[listIndex + delta];
     if (!next || next.id === currentId) return false;
+    flushQueued();
     setId(next.id);
     if (listIndex + delta > items.length - 10) loadMore?.();
     return true;
@@ -262,7 +351,7 @@ export function Viewer({
           setLeftOpen(false);
           setRightOpen(false);
         } else {
-          onClose();
+          handleClose();
         }
         break;
       case "panels":
@@ -304,8 +393,8 @@ export function Viewer({
   swipeHooksRef.current = {
     hasNeighbor: (dir) => Boolean(dir > 0 ? nextItem : prevItem),
     onCommit: (dir) => nav(dir),
-    canDismiss: () => !leftOpen && !rightOpen,
-    onDismiss: () => onClose(),
+    canDismiss: () => !isPhone || (!leftOpen && !rightOpen),
+    onDismiss: () => handleClose(),
     reduceMotion: () => reduceMotion,
   };
 
@@ -360,15 +449,17 @@ export function Viewer({
       tapRef.current = null;
       if (!tap.moved && !tap.multi && e.timeStamp - tap.t < 350) {
         lastTouchTapAt.current = performance.now();
-        setUiHidden((v) => {
-          const next = !v;
-          if (next) {
-            setStudyMenuOpen(false);
-            setLeftOpen(false);
-            setRightOpen(false);
-          }
-          return next;
-        });
+        if (isPhone) {
+          setUiHidden((v) => {
+            const next = !v;
+            if (next) {
+              setStudyMenuOpen(false);
+              setLeftOpen(false);
+              setRightOpen(false);
+            }
+            return next;
+          });
+        }
       }
     }
   };
@@ -386,8 +477,15 @@ export function Viewer({
     carouselStart,
     Math.min(items.length, baseIndex + 21),
   );
-  const jumpTo = (id: string, index = items.findIndex((x) => x.id === id)) =>
-    onNavigate ? onNavigate(index) : setId(id);
+  const jumpTo = (id: string, index = items.findIndex((x) => x.id === id)) => {
+    if (onNavigate) {
+      if (index !== controlledIndex) flushQueued();
+      onNavigate(index);
+    } else {
+      if (id !== currentId) flushQueued();
+      setId(id);
+    }
+  };
 
   // Keep the active thumbnail centered in the carousel strip on open and navigation.
   const carouselRef = useRef<HTMLDivElement>(null);
@@ -498,7 +596,7 @@ export function Viewer({
         data-backdrop=""
         onClick={(e) => {
           if (performance.now() - lastTouchTapAt.current < 500) return;
-          if (!onNavigate && (e.target as HTMLElement).dataset.backdrop !== undefined) onClose();
+          if (!onNavigate && (e.target as HTMLElement).dataset.backdrop !== undefined) handleClose();
         }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
@@ -584,7 +682,7 @@ export function Viewer({
         {!onNavigate && listIndex >= 0 && items.length > 1 && (
           <div className="vpos" aria-live="polite">{listIndex + 1} / {items.length}{hasMore ? "+" : ""}</div>
         )}
-        <button className="vbtn vbtn-close" aria-label="Close viewer" onClick={onClose}><Icon name="close" /></button>
+        <button className="vbtn vbtn-close" aria-label="Close viewer" onClick={handleClose}><Icon name="close" /></button>
         <button className="vbtn vbtn-info" onClick={toggleLeft} title="Info" aria-label="Toggle file information" aria-expanded={leftOpen}><Icon name="info" /></button>
         <button className="vbtn vbtn-tags" onClick={toggleRight} title="Tags" aria-label="Toggle tags" aria-expanded={rightOpen}><Icon name="tag" /></button>
         <button
@@ -705,26 +803,41 @@ export function Viewer({
           </div>
           <h3>Tags</h3>
           <TagInput
+            key={currentId}
             placeholder="Add tag…"
-            onCommit={(raw) => {
-              const tag = raw.replace(/^[-~=]+/, "");
-              if (tag) setTags.mutate({ fileIds: [currentId], add: [tag], remove: [] });
-            }}
+            onCommit={stageTag}
           />
-          <div className="mt-3">
+          <div className="mt-3 flex flex-wrap gap-1.5">
             {(tagsQ.data ?? []).map((t) => (
               <span key={t} className="chip">
                 {t}
                 <button className="x" aria-label={`Remove tag ${t}`} onClick={() => removeTag(t)}><Icon name="close" /></button>
               </span>
             ))}
+            {queuedTags.map((t) => (
+              <span
+                key={`queued:${t}`}
+                className="chip border border-dashed border-accent bg-accent-soft"
+                title="Queued — applies on close or next/previous image"
+              >
+                {t}
+                <button
+                  type="button"
+                  className="x"
+                  aria-label={`Remove queued tag ${t}`}
+                  onClick={() => unstageTag(t)}
+                >
+                  <Icon name="close" />
+                </button>
+              </span>
+            ))}
           </div>
-          {mlStatus.data?.state === "ready" && (suggestedQ.data?.length ?? 0) > 0 && (
+          {mlStatus.data?.enabled !== false && (suggestedQ.data?.length ?? 0) > 0 && (
             <SuggestedTagGroups
               groups={suggestedQ.data!}
+              excludeTags={excludedSuggestions}
               heading={<h3>Suggested</h3>}
-              onPick={(tag) => setTags.mutate({ fileIds: [currentId], add: [tag], remove: [] })}
-              disabled={setTags.isPending}
+              onPick={stageTag}
             />
           )}
           {(visualGroupsQ.data?.length ?? 0) > 0 && (() => {

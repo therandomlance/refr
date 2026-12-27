@@ -607,6 +607,51 @@ describe("ml (stub sidecar)", () => {
       for (const id of ids) fs.rmSync(thumbPath(id), { force: true });
     }
   });
+
+  it("keeps the in-RAM tag matrix hot across single-tag edits without reloading TagVector from SQLite", async () => {
+    const id = "ml-cache-hot-1";
+    const otherId = "ml-cache-hot-2";
+    await db.file.createMany({
+      data: [
+        { id, size: 1, mtime: new Date(), mediaType: "image" },
+        { id: otherId, size: 1, mtime: new Date(), mediaType: "image" },
+      ],
+    });
+    await db.fileEmbedding.create({
+      data: { fileId: id, vector: Buffer.from(new Float32Array(vec(31)).buffer), model: mlModel() },
+    });
+    try {
+      await setTags([otherId], ["hotcache/keep", "hotcache/drop"], []);
+      await ml.enqueueTagVectors();
+
+      // Warm the in-RAM matrix
+      const before = await ml.suggestTagGroupsForFile(id);
+      expect(before.some((g) => g.root === "hotcache")).toBe(true);
+
+      const rawSpy = vi.spyOn(db, "$queryRawUnsafe");
+      try {
+        // Second call serves from RAM without querying TagVector or TagClassifier
+        await ml.suggestTagGroupsForFile(id);
+        const tagVecReads1 = rawSpy.mock.calls.filter(([sql]) => String(sql).includes("FROM TagVector"));
+        expect(tagVecReads1).toHaveLength(0);
+
+        // Editing one unrelated tag evicts only that tag — matrix stays warm (no TagVector reload)
+        await setTags([otherId], [], ["hotcache/drop"]);
+        rawSpy.mockClear();
+        const after = await ml.suggestTagGroupsForFile(id);
+        const tagVecReads2 = rawSpy.mock.calls.filter(([sql]) => String(sql).includes("FROM TagVector"));
+        expect(tagVecReads2).toHaveLength(0);
+        const hotGroup = after.find((g) => g.root === "hotcache");
+        expect(hotGroup?.tags.some((t) => t.tag === "hotcache/keep")).toBe(true);
+        expect(hotGroup?.tags.some((t) => t.tag === "hotcache/drop")).toBe(false);
+      } finally {
+        rawSpy.mockRestore();
+      }
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: [id, otherId] } } });
+      await db.tag.deleteMany({ where: { name: { startsWith: "hotcache" } } });
+    }
+  });
 });
 
 function mlModel(): string {

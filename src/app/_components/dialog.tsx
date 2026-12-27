@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
-import { appendStagedTag, collectPendingTags, excludedSuggestionSet } from "refr/lib/tag-prompt";
+import { appendStagedTag, collectPendingTags, excludedSuggestionSet, sampleSuggestFileIds } from "refr/lib/tag-prompt";
 import { Icon } from "./icon";
 import { SuggestedTagGroups } from "./suggested-tag-groups";
 import { TagInput } from "./tag-input";
@@ -163,10 +163,19 @@ export function TagPromptDialog({
   const [confirmClose, setConfirmClose] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
 
-  const mlStatus = api.ml.ready.useQuery(undefined, { enabled: !!suggestFor?.length });
+  const sampledSuggestFor = useMemo(() => sampleSuggestFileIds(suggestFor, 64), [suggestFor]);
+  const mlStatus = api.ml.ready.useQuery(undefined, {
+    enabled: sampledSuggestFor.length > 0,
+    staleTime: 60_000,
+  });
+  // Fire suggestions immediately without waiting for ml.ready to resolve (server
+  // returns [] in <1ms if ML is disabled, and reads cached embeddings/vectors directly).
   const suggestedQ = api.ml.suggestTagGroupsForFiles.useQuery(
-    { fileIds: suggestFor ?? [] },
-    { enabled: !!suggestFor?.length && mlStatus.data?.state === "ready" },
+    { fileIds: sampledSuggestFor },
+    {
+      enabled: sampledSuggestFor.length > 0 && mlStatus.data?.enabled !== false,
+      staleTime: 60_000,
+    },
   );
 
   const pendingTags = useMemo(() => collectPendingTags(staged, draft), [staged, draft]);
@@ -177,7 +186,7 @@ export function TagPromptDialog({
     requestAnimationFrame(() => {
       const dialog = bodyRef.current?.closest<HTMLElement>("[role='dialog']");
       if (dialog && !dialog.contains(document.activeElement)) {
-        dialog.focus({ preventScroll: true });
+        bodyRef.current?.focus({ preventScroll: true });
       }
     });
   };
@@ -204,6 +213,11 @@ export function TagPromptDialog({
     onClose();
   };
 
+  const confirmOrClose = () => {
+    if (pendingTags.length > 0) confirm();
+    else discard();
+  };
+
   const requestClose = () => {
     if (pendingTags.length === 0) onClose();
     else setConfirmClose(true);
@@ -218,10 +232,23 @@ export function TagPromptDialog({
       <Dialog title={title} onClose={requestClose} wide={480}>
         <div
           ref={bodyRef}
+          tabIndex={-1}
+          className="outline-none"
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && pendingTags.length > 0) {
               e.preventDefault();
               confirm();
+            } else if (
+              e.key === "Enter" &&
+              !e.ctrlKey &&
+              !e.metaKey &&
+              !e.altKey &&
+              !e.shiftKey &&
+              draft.trim() === "" &&
+              !(e.target as HTMLElement | null)?.closest("button, a, input, select, textarea")
+            ) {
+              e.preventDefault();
+              confirmOrClose();
             }
           }}
         >
@@ -235,6 +262,7 @@ export function TagPromptDialog({
             }
             onRawChange={setDraft}
             onCommit={stageTag}
+            onEmptyEnter={confirmOrClose}
           />
           {staged.length > 0 && (
             <div className="mt-3 flex flex-wrap gap-1.5" aria-label="Queued tags">

@@ -5,7 +5,7 @@ import { api } from "refr/trpc/react";
 import { Icon } from "refr/app/_components/icon";
 import { staticSuggestionOptions } from "refr/app/_components/tag-actions";
 import { usePersistentBoolean, usePersistentNumber } from "refr/lib/persistent-state";
-import { NARROW_MAX_WIDTH, NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
+import { PHONE_MAX_WIDTH, PHONE_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { thumbUrl } from "refr/lib/thumbs";
 
 const MIN_W = 160;
@@ -32,23 +32,23 @@ export function BoardSuggestions({
 }) {
   const ml = api.ml.ready.useQuery();
   const ready = ml.data?.state === "ready";
-  const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
+  const isPhone = useMediaQuery(PHONE_MEDIA_QUERY);
   const [open, setOpen] = usePersistentBoolean(
     "refr:boards:suggestions-open",
-    () => typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
+    () => typeof window === "undefined" || window.innerWidth > PHONE_MAX_WIDTH,
   );
   const [width, setWidth] = usePersistentNumber("refr:boards:suggestions-width", 220, MIN_W, MAX_W);
   const resize = (w: number) => setWidth(Math.round(Math.max(MIN_W, Math.min(MAX_W, w))));
   const drag = useRef<{ x: number; width: number } | null>(null);
 
   useEffect(() => {
-    if (!open || !isNarrow) return;
+    if (!open || !isPhone) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, isNarrow, setOpen]);
+  }, [open, isPhone, setOpen]);
 
   // order-independent key: restacking items shouldn't refetch
   const key = useMemo(() => [...fileIds].sort(), [fileIds]);
@@ -72,7 +72,7 @@ export function BoardSuggestions({
   }
   return (
     <>
-      {isNarrow && <div className="board-suggest-backdrop" onClick={() => setOpen(false)} />}
+      {isPhone && <div className="board-suggest-backdrop" onClick={() => setOpen(false)} />}
       <aside className="board-suggest" aria-label="Suggested images" style={{ "--suggest-width": `${width}px` } as CSSProperties}>
         {/* left-edge handle: dragging left widens the pane */}
         <div

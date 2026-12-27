@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { usePathname } from "next/navigation";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
-import { NARROW_MAX_WIDTH } from "refr/lib/media-query";
+import { PHONE_MAX_WIDTH } from "refr/lib/media-query";
 import { Icon } from "./icon";
 
 /** Compact 28×28 header button for creating a root folder in a sidebar tree. */
@@ -23,8 +23,8 @@ export function NewFolderButton({ onClick, disabled }: { onClick: () => void; di
 }
 
 /** Collapsible left sidebar. Collapsed = slim expand strip.
- *  ponytail: on narrow screens (<=960px) the open state is a fixed drawer with a backdrop;
- *  on desktop it stays in-flow. State persists independently for each app section. */
+ *  ponytail: on phone screens (<=640px) the open state is a fixed drawer with a backdrop;
+ *  on tablet and desktop it stays open in-flow. State persists independently for each app section. */
 export function SidePanel({
   head,
   title,
@@ -48,7 +48,7 @@ export function SidePanel({
 
 function PageSidePanel({ page, head, children }: { page: string; head: React.ReactNode; children: React.ReactNode }) {
   const [open, setOpen] = usePersistentBoolean(`refr:sidepanel:${page}:open`, () =>
-    typeof window === "undefined" || window.innerWidth > NARROW_MAX_WIDTH,
+    typeof window === "undefined" || window.innerWidth > PHONE_MAX_WIDTH,
   );
   const widthKey = `refr:sidepanel:${page}:width`;
   const [width, setWidth] = useState(240);
@@ -67,7 +67,7 @@ function PageSidePanel({ page, head, children }: { page: string; head: React.Rea
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && window.innerWidth <= NARROW_MAX_WIDTH) setOpen(false);
+      if (e.key === "Escape" && window.innerWidth <= PHONE_MAX_WIDTH) setOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -96,7 +96,7 @@ function PageSidePanel({ page, head, children }: { page: string; head: React.Rea
         className="sidepanel sidepanel-surface flex min-h-0 flex-none"
         style={{ "--sidebar-width": `${width}px` } as CSSProperties}
         onClick={(e) => {
-          if (typeof window !== "undefined" && window.innerWidth <= NARROW_MAX_WIDTH) {
+          if (typeof window !== "undefined" && window.innerWidth <= PHONE_MAX_WIDTH) {
             const target = e.target as HTMLElement;
             if (target.closest("[data-close-drawer='true']") && !target.closest(".caret, .tree-actions")) {
               setOpen(false);

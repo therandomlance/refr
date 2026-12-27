@@ -6,6 +6,7 @@ import {
   collectPendingTags,
   excludedSuggestionSet,
   filterSuggestedTagGroups,
+  sampleSuggestFileIds,
   type SuggestedTagGroup,
 } from "refr/lib/tag-prompt";
 
@@ -55,13 +56,24 @@ describe("tag-prompt helpers", () => {
     expect(filtered.map((g) => g.root)).toEqual(["lighting", null]);
     expect(filtered[0]!.tags.map((t) => t.tag)).toEqual(["lighting/warm"]);
   });
+
+  it("dedupes, sorts, and deterministically samples large file selections for tag suggestions", () => {
+    expect(sampleSuggestFileIds(["b", "a", "b"])).toEqual(["a", "b"]);
+    const large = Array.from({ length: 600 }, (_, i) => `f-${String(i).padStart(4, "0")}`);
+    const sampled = sampleSuggestFileIds([...large].reverse(), 64);
+    expect(sampled).toHaveLength(64);
+    expect(new Set(sampled).size).toBe(64);
+    expect(sampled[0]).toBe("f-0000");
+    // Stable regardless of input order
+    expect(sampleSuggestFileIds(large, 64)).toEqual(sampled);
+  });
 });
 
 const uiState = vi.hoisted(() => ({
   states: [] as unknown[],
   idx: 0,
   groups: [] as SuggestedTagGroup[],
-  tagInputProps: null as null | { onCommit: (v: string) => void; onRawChange?: (v: string) => void },
+  tagInputProps: null as null | { onCommit: (v: string) => void; onEmptyEnter?: () => void; onRawChange?: (v: string) => void },
   dialogClosers: [] as (() => void)[],
 }));
 
@@ -92,7 +104,7 @@ vi.mock("refr/trpc/react", () => ({
 }));
 
 vi.mock("refr/app/_components/tag-input", () => ({
-  TagInput: (props: { onCommit: (v: string) => void; onRawChange?: (v: string) => void }) => {
+  TagInput: (props: { onCommit: (v: string) => void; onEmptyEnter?: () => void; onRawChange?: (v: string) => void }) => {
     uiState.tagInputProps = props;
     return <input data-testid="tag-input" />;
   },
@@ -153,5 +165,41 @@ describe("TagPromptDialog", () => {
     expect(withDraftHtml).toContain("Add 3 tags");
     expect(onSubmit).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("confirms and closes when Enter is pressed with an empty text box", () => {
+    uiState.states = [];
+    uiState.groups = groups;
+    const onSubmit = vi.fn();
+    const onClose = vi.fn();
+
+    const render = () => {
+      uiState.idx = 0;
+      return renderToStaticMarkup(
+        <TagPromptDialog
+          title="Add tags"
+          label="Tags to add"
+          onSubmit={onSubmit}
+          onClose={onClose}
+        />,
+      );
+    };
+
+    // Empty box with no staged tags → closes cleanly without submitting
+    render();
+    uiState.tagInputProps!.onEmptyEnter?.();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Stage tags, then hit Enter on empty box → submits staged tags and closes
+    onClose.mockClear();
+    uiState.states = [];
+    render();
+    uiState.tagInputProps!.onCommit("art/portrait");
+    uiState.tagInputProps!.onCommit("sketch");
+    render();
+    uiState.tagInputProps!.onEmptyEnter?.();
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(["art/portrait", "sketch"]);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

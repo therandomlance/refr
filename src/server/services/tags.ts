@@ -2,7 +2,7 @@ import "server-only";
 import path from "node:path";
 import { db } from "refr/server/db";
 import type { Prisma } from "../../../generated/prisma";
-import { invalidateTagVectors, invalidateAllTagVectors } from "./ml";
+import { finishTagVectorInvalidation, invalidateAllTagVectors, invalidateTagVectorsInTx } from "./ml";
 
 import { ancestors, isUnder, normalize } from "refr/lib/tag-names";
 import { matchTier } from "refr/lib/match";
@@ -27,18 +27,74 @@ function changedTagNames(changes: TagChange[]): string[] {
   return [...out];
 }
 
-function invalidateTagsForChanges(changes: TagChange[]) {
+function finishTagMutations(changes: TagChange[]) {
   applyChangesToTreeCache(changes);
-  const affected = new Set(changedTagNames(changes).flatMap((name) => ancestors(name)));
-  return invalidateTagVectors([...affected]);
+  finishTagVectorInvalidation(affectedAncestors(changes));
+}
+
+function affectedAncestors(changes: TagChange[]): string[] {
+  return [...new Set(changedTagNames(changes).flatMap((name) => ancestors(name)))];
 }
 
 async function namesFor(tx: Prisma.TransactionClient, fileIds: string[]) {
-  const links = await tx.fileTag.findMany({ where: { fileId: { in: fileIds } }, include: { tag: true } });
   const names = new Map(fileIds.map((id) => [id, [] as string[]]));
-  for (const { fileId, tag } of links) names.get(fileId)?.push(tag.name);
-  for (const values of names.values()) values.sort();
+  for (let i = 0; i < fileIds.length; i += 400) {
+    const batch = fileIds.slice(i, i + 400);
+    const rows = await tx.$queryRawUnsafe<{ fileId: string; name: string }[]>(
+      `SELECT ft.fileId AS fileId, t.name AS name
+       FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+       WHERE ft.fileId IN (${batch.map(() => "?").join(",")})
+       ORDER BY t.name ASC`,
+      ...batch,
+    );
+    for (const r of rows) names.get(r.fileId)?.push(r.name);
+  }
   return names;
+}
+
+/** Resolve tag IDs for normalized names in 1 SELECT (plus 1 batched INSERT only
+ *  when any tag doesn't exist yet), avoiding per-tag Prisma upsert round-trips. */
+async function resolveTagIds(tx: Prisma.TransactionClient, names: string[]): Promise<Map<string, number>> {
+  const unique = [...new Set(names.map(normalize).filter(Boolean))];
+  const ids = new Map<string, number>();
+  if (unique.length === 0) return ids;
+  for (let i = 0; i < unique.length; i += 400) {
+    const batch = unique.slice(i, i + 400);
+    const rows = await tx.$queryRawUnsafe<{ id: number; name: string }[]>(
+      `SELECT id, name FROM Tag WHERE name IN (${batch.map(() => "?").join(",")})`,
+      ...batch,
+    );
+    for (const r of rows) ids.set(normalize(r.name), Number(r.id));
+  }
+  const missing = unique.filter((n) => !ids.has(n));
+  if (missing.length > 0) {
+    for (let i = 0; i < missing.length; i += 400) {
+      const batch = missing.slice(i, i + 400);
+      await tx.$executeRawUnsafe(
+        `INSERT OR IGNORE INTO Tag (name) VALUES ${batch.map(() => "(?)").join(",")}`,
+        ...batch,
+      );
+      const rows = await tx.$queryRawUnsafe<{ id: number; name: string }[]>(
+        `SELECT id, name FROM Tag WHERE name IN (${batch.map(() => "?").join(",")})`,
+        ...batch,
+      );
+      for (const r of rows) ids.set(normalize(r.name), Number(r.id));
+    }
+  }
+  return ids;
+}
+
+/** Refresh a stale tree cache timestamp before a write if SQLite hasn't drifted,
+ *  so `applyChangesToTreeCache` can patch it in O(1) instead of forcing a full
+ *  recursive-CTE scan after 5s of idle browsing. */
+async function refreshFreshTreeCacheBeforeWrite() {
+  const cached = tagTreeState.cache;
+  if (!cached || tagTreeState.pending || Date.now() - cached.checkedAt < TREE_STAMP_INTERVAL) return;
+  if (!cached.stamp) return;
+  const stamp = await readTreeStamp(tagTreeState.generation);
+  if (tagTreeState.cache === cached && cached.stamp === stamp) {
+    cached.checkedAt = Date.now();
+  }
 }
 
 async function getOrCreateTag(name: string): Promise<number> {
@@ -64,67 +120,137 @@ export async function setTags(fileIds: string[], add: string[], remove: string[]
 async function applyTags(fileIds: string[], add: string[], remove: string[], implied: string[]) {
   if (fileIds.length === 0) return { changes: [] as TagChange[] };
   fileIds = [...new Set(fileIds)];
+  const addNorm = [...new Set(add.map(normalize).filter(Boolean))];
+  const impliedNorm = [...new Set(implied.map(normalize).filter(Boolean))];
+  const removeNorm = [...new Set(remove.map(normalize).filter(Boolean))];
+  if (addNorm.length === 0 && impliedNorm.length === 0 && removeNorm.length === 0) {
+    return { changes: [] as TagChange[] };
+  }
+  await refreshFreshTreeCacheBeforeWrite();
   const changes = await db.$transaction(async (tx) => {
     const before = await namesFor(tx, fileIds);
-    const presentNames = new Set([...before.values()].flat());
-    for (const [names, onlyUncovered] of [[add, false], [implied, true]] as const) for (const name of names) {
-      const n = normalize(name);
-      if (!n) continue;
-      const tag = await tx.tag.upsert({ where: { name: n }, create: { name: n }, update: {} });
-      // Limit bind parameters and skip only duplicate links; FK errors still
-      // roll back the entire edit, including its undo snapshots.
-      for (let i = 0; i < fileIds.length; i += 400) {
-        const batch = fileIds.slice(i, i + 400);
-        if (onlyUncovered) {
-          await tx.$executeRawUnsafe(
-            `INSERT INTO FileTag (fileId, tagId)
-             SELECT f.id, ? FROM File f WHERE f.id IN (${batch.map(() => "?").join(",")})
-               AND NOT EXISTS (SELECT 1 FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-                               WHERE ft.fileId = f.id AND (t.name = ? OR t.name LIKE ? ESCAPE '\\'))
-             ON CONFLICT (fileId, tagId) DO NOTHING`,
-            tag.id, ...batch, n, escapeLike(n) + "/%",
-          );
-        } else {
-          await tx.$executeRawUnsafe(
-            `INSERT INTO FileTag (fileId, tagId) VALUES ${batch.map(() => "(?, ?)").join(",")}
-             ON CONFLICT (fileId, tagId) DO NOTHING`,
-            ...batch.flatMap((fileId) => [fileId, tag.id]),
-          );
+    const presentNames = new Set<string>();
+    // Compute which files actually need each implied tag (after accounting for `addNorm`).
+    const effectiveByFile = new Map<string, Set<string>>();
+    for (const [fid, tags] of before) {
+      const s = new Set(tags);
+      for (const t of tags) presentNames.add(t);
+      for (const n of addNorm) s.add(n);
+      effectiveByFile.set(fid, s);
+    }
+    const impliedTargets = new Map<string, string[]>();
+    for (const n of impliedNorm) {
+      const uncovered: string[] = [];
+      for (const fid of fileIds) {
+        const cur = effectiveByFile.get(fid)!;
+        let covered = false;
+        for (const existing of cur) {
+          if (isUnder(existing, n)) { covered = true; break; }
+        }
+        if (!covered) {
+          uncovered.push(fid);
+          cur.add(n);
         }
       }
-      presentNames.add(n);
-      // the new tag implies its ancestors — remove explicit ancestor links when present
-      const redundant = ancestors(n).slice(0, -1).filter((ancestor) => presentNames.has(ancestor));
-      if (redundant.length > 0) {
-        await tx.fileTag.deleteMany({
-          where: { fileId: { in: fileIds }, tag: { name: { in: redundant } } },
-        });
+      if (uncovered.length > 0) impliedTargets.set(n, uncovered);
+    }
+
+    const tagIds = await resolveTagIds(tx, [...addNorm, ...impliedTargets.keys()]);
+
+    // Batch all explicit (fileId, tagId) inserts; FK errors roll back the entire tx.
+    if (addNorm.length > 0) {
+      const pairs: [string, number][] = [];
+      for (const n of addNorm) {
+        const tid = tagIds.get(n);
+        if (tid === undefined) continue;
+        for (const fid of fileIds) pairs.push([fid, tid]);
+        presentNames.add(n);
+      }
+      for (let i = 0; i < pairs.length; i += 400) {
+        const batch = pairs.slice(i, i + 400);
+        await tx.$executeRawUnsafe(
+          `INSERT INTO FileTag (fileId, tagId) VALUES ${batch.map(() => "(?, ?)").join(",")}
+           ON CONFLICT (fileId, tagId) DO NOTHING`,
+          ...batch.flatMap(([fid, tid]) => [fid, tid]),
+        );
       }
     }
-    const removedNames: string[] = [];
-    for (const name of remove) {
-      const n = normalize(name);
-      if (!presentNames.has(n)) continue;
-      await tx.fileTag.deleteMany({
-        where: { fileId: { in: fileIds }, tag: { name: n } },
-      });
-      removedNames.push(n);
+
+    // Implied tags: insert only for uncovered files that exist in File.
+    for (const [n, uncovered] of impliedTargets) {
+      const tid = tagIds.get(n);
+      if (tid === undefined) continue;
+      for (let i = 0; i < uncovered.length; i += 400) {
+        const batch = uncovered.slice(i, i + 400);
+        await tx.$executeRawUnsafe(
+          `INSERT INTO FileTag (fileId, tagId)
+           SELECT f.id, ? FROM File f WHERE f.id IN (${batch.map(() => "?").join(",")})
+           ON CONFLICT (fileId, tagId) DO NOTHING`,
+          tid,
+          ...batch,
+        );
+      }
+      presentNames.add(n);
     }
-    if (removedNames.length > 0) await pruneUnusedTags(tx, removedNames);
+
+    // Remove redundant strict ancestors of all added/implied tags in ONE query.
+    const redundantSet = new Set<string>();
+    for (const n of [...addNorm, ...impliedTargets.keys()]) {
+      for (const anc of ancestors(n).slice(0, -1)) {
+        if (presentNames.has(anc)) redundantSet.add(anc);
+      }
+    }
+    const redundant = [...redundantSet];
+    if (redundant.length > 0) {
+      const rPlaceholders = redundant.map(() => "?").join(",");
+      for (let i = 0; i < fileIds.length; i += 400) {
+        const batch = fileIds.slice(i, i + 400);
+        await tx.$executeRawUnsafe(
+          `DELETE FROM FileTag
+           WHERE fileId IN (${batch.map(() => "?").join(",")})
+             AND tagId IN (SELECT id FROM Tag WHERE name IN (${rPlaceholders}))`,
+          ...batch,
+          ...redundant,
+        );
+      }
+    }
+
+    const removedNames = removeNorm.filter((n) => presentNames.has(n));
+    if (removedNames.length > 0) {
+      const remPlaceholders = removedNames.map(() => "?").join(",");
+      for (let i = 0; i < fileIds.length; i += 400) {
+        const batch = fileIds.slice(i, i + 400);
+        await tx.$executeRawUnsafe(
+          `DELETE FROM FileTag
+           WHERE fileId IN (${batch.map(() => "?").join(",")})
+             AND tagId IN (SELECT id FROM Tag WHERE name IN (${remPlaceholders}))`,
+          ...batch,
+          ...removedNames,
+        );
+      }
+      await pruneUnusedTags(tx, removedNames);
+    }
+
     const after = await namesFor(tx, fileIds);
-    return [...before].flatMap(([fileId, tags]) => {
+    const diff = [...before].flatMap(([fileId, tags]) => {
       const next = after.get(fileId)!;
       return JSON.stringify(tags) === JSON.stringify(next) ? [] : [{ fileId, before: tags, after: next }];
     });
+    if (diff.length > 0) {
+      await invalidateTagVectorsInTx(tx, affectedAncestors(diff));
+    }
+    return diff;
   });
   if (changes.length) {
-    await invalidateTagsForChanges(changes);
+    finishTagMutations(changes);
   }
   return { changes };
 }
 
 export async function undoTags(changes: TagChange[]): Promise<void> {
   if (!changes.length) return;
+  await refreshFreshTreeCacheBeforeWrite();
+  const inverted = changes.map((c) => ({ fileId: c.fileId, before: c.after, after: c.before }));
   await db.$transaction(async (tx) => {
     const current = await namesFor(tx, [...new Set(changes.map((c) => c.fileId))]);
     for (const change of changes) {
@@ -132,21 +258,40 @@ export async function undoTags(changes: TagChange[]): Promise<void> {
         throw new TagUndoConflict(`Cannot undo tag change for ${change.fileId}: its tags have changed since the operation.`);
       }
     }
+    const allBeforeNames = changes.flatMap((c) => c.before);
+    const tagIds = await resolveTagIds(tx, allBeforeNames);
     const removedNames: string[] = [];
+    const fileIds = changes.map((c) => c.fileId);
+    for (let i = 0; i < fileIds.length; i += 400) {
+      const batch = fileIds.slice(i, i + 400);
+      await tx.$executeRawUnsafe(
+        `DELETE FROM FileTag WHERE fileId IN (${batch.map(() => "?").join(",")})`,
+        ...batch,
+      );
+    }
+    const pairs: [string, number][] = [];
     for (const change of changes) {
       const beforeSet = new Set(change.before);
       for (const name of change.after) {
         if (!beforeSet.has(name)) removedNames.push(name);
       }
-      await tx.fileTag.deleteMany({ where: { fileId: change.fileId } });
       for (const name of change.before) {
-        const tag = await tx.tag.upsert({ where: { name }, create: { name }, update: {} });
-        await tx.fileTag.create({ data: { fileId: change.fileId, tagId: tag.id } });
+        const tid = tagIds.get(normalize(name));
+        if (tid !== undefined) pairs.push([change.fileId, tid]);
       }
     }
+    for (let i = 0; i < pairs.length; i += 400) {
+      const batch = pairs.slice(i, i + 400);
+      await tx.$executeRawUnsafe(
+        `INSERT INTO FileTag (fileId, tagId) VALUES ${batch.map(() => "(?, ?)").join(",")}
+         ON CONFLICT (fileId, tagId) DO NOTHING`,
+        ...batch.flatMap(([fid, tid]) => [fid, tid]),
+      );
+    }
     if (removedNames.length > 0) await pruneUnusedTags(tx, removedNames);
+    await invalidateTagVectorsInTx(tx, affectedAncestors(inverted));
   });
-  await invalidateTagsForChanges(changes.map((c) => ({ fileId: c.fileId, before: c.after, after: c.before })));
+  finishTagMutations(inverted);
 }
 
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => "\\" + c);
@@ -385,15 +530,45 @@ export async function searchTags(term: string, limit = 20): Promise<TagSuggestio
 
 /** Intersection of tags across files (for viewer/multi-select). */
 export async function forFiles(fileIds: string[]): Promise<string[]> {
-  if (fileIds.length === 0) return [];
-  const groups = await db.fileTag.groupBy({
-    by: ["tagId"],
-    where: { fileId: { in: fileIds } },
-    _count: { fileId: true },
-  });
-  const common = groups.filter((g) => g._count.fileId === fileIds.length).map((g) => g.tagId);
-  const tags = await db.tag.findMany({ where: { id: { in: common } }, select: { name: true } });
-  return tags.map((t) => t.name).sort();
+  const unique = [...new Set(fileIds)];
+  if (unique.length === 0) return [];
+  if (unique.length === 1) {
+    const rows = await db.$queryRawUnsafe<{ name: string }[]>(
+      `SELECT t.name AS name FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+       WHERE ft.fileId = ? ORDER BY t.name ASC`,
+      unique[0]!,
+    );
+    return rows.map((r) => r.name);
+  }
+  if (unique.length <= 500) {
+    const rows = await db.$queryRawUnsafe<{ name: string }[]>(
+      `SELECT t.name AS name FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+       WHERE ft.fileId IN (${unique.map(() => "?").join(",")})
+       GROUP BY ft.tagId
+       HAVING COUNT(DISTINCT ft.fileId) = ?
+       ORDER BY t.name ASC`,
+      ...unique,
+      unique.length,
+    );
+    return rows.map((r) => r.name);
+  }
+  // Chunked intersection for >500 files (SQLite parameter limit)
+  const counts = new Map<string, number>();
+  for (let i = 0; i < unique.length; i += 500) {
+    const chunk = unique.slice(i, i + 500);
+    const rows = await db.$queryRawUnsafe<{ name: string; c: bigint | number }[]>(
+      `SELECT t.name AS name, COUNT(DISTINCT ft.fileId) AS c
+       FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+       WHERE ft.fileId IN (${chunk.map(() => "?").join(",")})
+       GROUP BY ft.tagId`,
+      ...chunk,
+    );
+    for (const r of rows) counts.set(r.name, (counts.get(r.name) ?? 0) + Number(r.c));
+  }
+  return [...counts.entries()]
+    .filter(([, c]) => c === unique.length)
+    .map(([name]) => name)
+    .sort();
 }
 
 function resolveFolderRuleDir(folder: string, aliases: Record<string, string>): string | null {

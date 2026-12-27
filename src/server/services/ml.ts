@@ -62,6 +62,18 @@ type MlRuntime = {
   tagRefreshRequested: boolean;
   tagRefreshTimer?: NodeJS.Timeout | null;
   tagGeneration: number;
+  tagWarmCleanKey?: string | null;
+  matrixCache?: {
+    key: string;
+    byTagId: Map<number, CachedTagEntry>;
+    rows: MatrixRow[] | null;
+  } | null;
+};
+
+type CachedTagEntry = {
+  name: string;
+  centroid?: Float32Array;
+  classifier?: { weights: Float32Array; bias: number };
 };
 
 const globalForMl = globalThis as typeof globalThis & {
@@ -73,6 +85,8 @@ const runtime = globalForMl.refrMl ??= {
   state: "disabled", bootLog: [], child: null, healthInfo: {}, healthCache: null,
   restarts: 0, stopping: false, starting: null, restartTimer: null, exitRegistered: false,
   tagRefresh: null, tagRefreshRequested: false, tagRefreshTimer: null, tagGeneration: 0,
+  tagWarmCleanKey: null,
+  matrixCache: null,
 };
 
 // Kill the sidecar when the Node process exits so it doesn't orphan and squat
@@ -747,12 +761,14 @@ async function hiddenDuplicateIds(): Promise<string[]> {
 }
 
 export async function fileVector(fileId: string): Promise<Float32Array | null> {
-  const row = await db.fileEmbedding.findUnique({
-    where: { fileId },
-    select: { vector: true, model: true },
-  });
-  if (row?.model === currentModelId()) {
-    return new Float32Array(row.vector.buffer, row.vector.byteOffset, row.vector.length / 4);
+  const modelId = currentModelId();
+  const rows = await db.$queryRawUnsafe<{ vector: Uint8Array }[]>(
+    `SELECT vector FROM FileEmbedding WHERE fileId = ? AND model = ? LIMIT 1`,
+    fileId,
+    modelId,
+  );
+  if (rows[0]) {
+    return toVecCopy(rows[0].vector);
   }
   // on-demand single embed for unembedded files (§13.6: allowed in request path)
   if (!(await isReady()) || !hasThumb(fileId)) return null;
@@ -761,8 +777,8 @@ export async function fileVector(fileId: string): Promise<Float32Array | null> {
   if (!v) return null;
   await db.fileEmbedding.upsert({
     where: { fileId },
-    create: { fileId, vector: vecToBytes(v), model: currentModelId() },
-    update: { vector: vecToBytes(v), model: currentModelId() },
+    create: { fileId, vector: vecToBytes(v), model: modelId },
+    update: { vector: vecToBytes(v), model: modelId },
   });
   return v;
 }
@@ -784,10 +800,11 @@ async function loadEmbeddingsForFiles(fileIds: string[], model: string): Promise
   const rows: { vector: Uint8Array }[] = [];
   for (let i = 0; i < fileIds.length; i += QUERY_CHUNK) {
     const chunk = fileIds.slice(i, i + QUERY_CHUNK);
-    const part = await db.fileEmbedding.findMany({
-      where: { fileId: { in: chunk }, model },
-      select: { vector: true },
-    });
+    const part = await db.$queryRawUnsafe<{ vector: Uint8Array }[]>(
+      `SELECT vector FROM FileEmbedding WHERE model = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
+      model,
+      ...chunk,
+    );
     rows.push(...part);
   }
   return rows;
@@ -839,17 +856,98 @@ export async function restoreSuggestion(tagName: string, fileId: string) {
 
 // ---------------------------------------------------------------- tag vectors
 
+/** Delete cached vectors and classifiers for `tagNames` inside an existing
+ *  transaction (used by setTags/undoTags to avoid extra autocommit transactions).
+ *  Caller must invoke `finishTagVectorInvalidation()` once the transaction commits. */
+export async function invalidateTagVectorsInTx(
+  tx: { $executeRawUnsafe: typeof db.$executeRawUnsafe },
+  tagNames: string[],
+) {
+  if (tagNames.length === 0) return;
+  for (let i = 0; i < tagNames.length; i += QUERY_CHUNK) {
+    const chunk = tagNames.slice(i, i + QUERY_CHUNK);
+    const placeholders = chunk.map(() => "?").join(",");
+    await tx.$executeRawUnsafe(
+      `DELETE FROM TagVector WHERE tagId IN (SELECT id FROM Tag WHERE name IN (${placeholders}))`,
+      ...chunk,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM TagClassifier WHERE tagId IN (SELECT id FROM Tag WHERE name IN (${placeholders}))`,
+      ...chunk,
+    );
+  }
+}
+
+function evictMatrixTagNames(tagNames: readonly string[]) {
+  const mc = runtime.matrixCache;
+  if (!mc || tagNames.length === 0) return;
+  const drop = new Set(tagNames);
+  let removed = false;
+  for (const [id, entry] of mc.byTagId) {
+    if (drop.has(entry.name)) {
+      mc.byTagId.delete(id);
+      removed = true;
+    }
+  }
+  if (removed) mc.rows = null;
+}
+
+function patchMatrixCentroid(tagId: number, tagName: string, paramsKey: string, v: Float32Array) {
+  const mc = runtime.matrixCache;
+  if (!mc?.key.includes(`|${paramsKey}|`)) return;
+  const existing = mc.byTagId.get(tagId);
+  if (existing) {
+    existing.centroid = v;
+  } else {
+    mc.byTagId.set(tagId, { name: tagName, centroid: v });
+  }
+  mc.rows = null;
+}
+
+function patchMatrixClassifier(
+  tagId: number,
+  tagName: string,
+  modelId: string,
+  variant: string,
+  c: Classifier,
+) {
+  const mc = runtime.matrixCache;
+  if (!mc || !mc.key.startsWith(`${modelId}|`) || !mc.key.endsWith(`|${variant}`)) return;
+  const existing = mc.byTagId.get(tagId);
+  if (c) {
+    if (existing) {
+      existing.classifier = c;
+    } else {
+      mc.byTagId.set(tagId, { name: tagName, classifier: c });
+    }
+    mc.rows = null;
+  } else if (existing?.classifier) {
+    delete existing.classifier;
+    mc.rows = null;
+  }
+}
+
+/** Bump in-memory generation, evict only the changed tags from the cached matrix
+ *  (keeping untouched vectors hot in RAM), and schedule debounced background warming. */
+export function finishTagVectorInvalidation(tagNames?: string[]) {
+  runtime.tagGeneration++;
+  runtime.tagWarmCleanKey = null;
+  if (tagNames) evictMatrixTagNames(tagNames);
+  else runtime.matrixCache = null;
+  scheduleTagVectors();
+}
+
 /** Invalidate cached vectors and classifiers for the given tag names. Called
- *  from setTags on the hot path — only the touched tag + its ancestors need
+ *  standalone or from tests — only the touched tag + its ancestors need
  *  recompute, not the whole matrix. Unknown names (no Tag row) are skipped. */
 export async function invalidateTagVectors(tagNames: string[]) {
   if (tagNames.length === 0) return;
   runtime.tagGeneration++;
-  const tags = await db.tag.findMany({ where: { name: { in: tagNames } }, select: { id: true } });
-  if (tags.length === 0) return;
-  const tagIds = tags.map((t) => t.id);
-  await db.tagVector.deleteMany({ where: { tagId: { in: tagIds } } });
-  await db.tagClassifier.deleteMany({ where: { tagId: { in: tagIds } } });
+  runtime.tagWarmCleanKey = null;
+  evictMatrixTagNames(tagNames);
+  await db.$transaction(async (tx) => {
+    await invalidateTagVectorsInTx(tx, tagNames);
+  });
   scheduleTagVectors();
 }
 
@@ -858,6 +956,8 @@ export async function invalidateTagVectors(tagNames: string[]) {
  *  worth. Rebuild in the background; readers can use a partial matrix. */
 export async function invalidateAllTagVectors() {
   runtime.tagGeneration++;
+  runtime.tagWarmCleanKey = null;
+  runtime.matrixCache = null;
   await db.tagVector.deleteMany({});
   await db.tagClassifier.deleteMany({});
   void enqueueTagVectors();
@@ -866,6 +966,16 @@ export async function invalidateAllTagVectors() {
 /** A denial changes only that tag's classifier negatives (not its centroid). */
 async function invalidateClassifier(tagName: string) {
   runtime.tagGeneration++;
+  runtime.tagWarmCleanKey = null;
+  const mc = runtime.matrixCache;
+  if (mc) {
+    for (const entry of mc.byTagId.values()) {
+      if (entry.name === tagName && entry.classifier) {
+        delete entry.classifier;
+        mc.rows = null;
+      }
+    }
+  }
   await db.tagClassifier.deleteMany({ where: { tag: { name: tagName } } });
   scheduleTagVectors();
 }
@@ -885,6 +995,12 @@ function dot(a: Float32Array, b: Float32Array): number {
 }
 
 const toVec = (b: Uint8Array) => new Float32Array(b.buffer, b.byteOffset, b.length / 4);
+/** Owned aligned Float32Array copy so cached rows never pin Buffer pool slabs or hit alignment faults. */
+function toVecCopy(b: Uint8Array): Float32Array {
+  const copy = new Uint8Array(b.byteLength);
+  copy.set(b);
+  return new Float32Array(copy.buffer);
+}
 
 function prettify(tag: string): string {
   return tag.split("/").join(" ");
@@ -958,13 +1074,15 @@ async function computeTagVector(
   return { v: normalize(combined), fileCount: matched };
 }
 
-async function writeTagVector(tagId: number, params: VectorParams, v: Float32Array, fileCount: number) {
+async function writeTagVector(tagId: number, params: VectorParams, v: Float32Array, fileCount: number, tagName?: string) {
   const vector = vecToBytes(v);
   await db.tagVector.upsert({
     where: { tagId },
     create: { tagId, vector, fileCount, linksVersion: 0, model: params.key },
     update: { vector, fileCount, model: params.key },
   });
+  if (tagName) patchMatrixCentroid(tagId, tagName, params.key, v);
+  else runtime.matrixCache = null;
 }
 
 /** Cached centroid tag vector keyed by tagId; invalidated by deletion
@@ -980,7 +1098,7 @@ export async function tagVector(tagId: number): Promise<Float32Array | null> {
   const [textEmb] = await embedText([prettify(tag.name)]);
   if (!textEmb) return null;
   const { v, fileCount } = await computeTagVector(tag.name, textEmb, modelId, params);
-  await writeTagVector(tagId, params, v, fileCount);
+  await writeTagVector(tagId, params, v, fileCount, tag.name);
   return v;
 }
 
@@ -1058,6 +1176,7 @@ async function trainClassifier(
     c,
     write: async () => {
       await db.tagClassifier.upsert({ where: { tagId_variant_model: key }, create: { ...key, ...data }, update: data });
+      patchMatrixClassifier(tag.id, tag.name, modelId, variant, c);
     },
   };
 }
@@ -1105,9 +1224,10 @@ async function refreshTagVectors(tags: { id: number; name: string }[], modelId: 
     if (!textEmb) continue;
     const { v, fileCount } = await computeTagVector(tags[i]!.name, textEmb, modelId, params);
     if (stale()) return false;
-    await writeTagVector(tags[i]!.id, params, v, fileCount);
+    await writeTagVector(tags[i]!.id, params, v, fileCount, tags[i]!.name);
     if (stale()) {
       await db.tagVector.deleteMany({ where: { tagId: tags[i]!.id } });
+      evictMatrixTagNames([tags[i]!.name]);
       return false;
     }
   }
@@ -1187,7 +1307,10 @@ export function enqueueTagVectors(): Promise<void> {
         continue;
       }
 
-      if (!classifierEnabled()) return;
+      if (!classifierEnabled()) {
+        runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|`;
+        return;
+      }
       const variant = classifierVariant();
       const untrained = await db.tag.findMany({
         where: { id: { gt: classifierCursor }, classifiers: { none: { variant, model: modelId } } },
@@ -1198,7 +1321,10 @@ export function enqueueTagVectors(): Promise<void> {
         restart();
         continue;
       }
-      if (!untrained.length) return;
+      if (!untrained.length) {
+        runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|${variant}`;
+        return;
+      }
       if (await refreshClassifiers(untrained, modelId, variant, stale)) classifierCursor = untrained[untrained.length - 1]!.id;
       else if (runtime.tagRefreshTimer) return;
       else restart();
@@ -1280,28 +1406,68 @@ export async function suggestImagesOutsideRoot(tagName: string) {
 /** Serve the available cache immediately; missing vectors warm off the request path. */
 type MatrixRow = { name: string; vector: Float32Array; bias?: number };
 
+function buildMatrixRows(byTagId: Map<number, CachedTagEntry>): MatrixRow[] {
+  const out: MatrixRow[] = [];
+  for (const entry of byTagId.values()) {
+    if (entry.classifier) {
+      out.push({ name: entry.name, vector: entry.classifier.weights, bias: entry.classifier.bias });
+    } else if (entry.centroid) {
+      out.push({ name: entry.name, vector: entry.centroid });
+    }
+  }
+  return out;
+}
+
 async function tagMatrix(): Promise<MatrixRow[]> {
   const modelId = currentModelId();
   // Only suggest tags currently attached to at least one file (directly or via a
   // descendant) so orphaned Tag rows from removed typos / deleted files never surface.
   const active = new Set((await tree()).map((t) => t.name));
   if (active.size === 0) return [];
-  const include = { tag: { select: { name: true } } };
-  const rows = new Map<number, MatrixRow>();
-  for (const r of await db.tagVector.findMany({ where: { model: vectorParams(modelId).key }, include })) {
-    if (active.has(r.tag.name)) rows.set(r.tagId, { name: r.tag.name, vector: toVec(r.vector) });
-  }
-  if (classifierEnabled()) {
-    const trained = await db.tagClassifier.findMany({
-      where: { variant: classifierVariant(), model: modelId, weights: { not: null }, bias: { not: null } }, include,
-    });
-    for (const r of trained) {
-      if (active.has(r.tag.name)) rows.set(r.tagId, { name: r.tag.name, vector: toVec(r.weights!), bias: r.bias! });
+  const vpKey = vectorParams(modelId).key;
+  const clsOn = classifierEnabled();
+  const clsVariant = clsOn ? classifierVariant() : "";
+  const cacheKey = `${modelId}|${vpKey}|${clsVariant}`;
+  const warmKey = `${runtime.tagGeneration}|${cacheKey}`;
+
+  let mc = runtime.matrixCache;
+  if (mc?.key !== cacheKey) {
+    const byTagId = new Map<number, CachedTagEntry>();
+    const vecRows = await db.$queryRawUnsafe<{ tagId: number; name: string; vector: Uint8Array }[]>(
+      `SELECT tv.tagId AS tagId, t.name AS name, tv.vector AS vector
+       FROM TagVector tv JOIN Tag t ON t.id = tv.tagId
+       WHERE tv.model = ?`,
+      vpKey,
+    );
+    for (const r of vecRows) {
+      byTagId.set(Number(r.tagId), { name: r.name, centroid: toVecCopy(r.vector) });
     }
+    if (clsOn) {
+      const clsRows = await db.$queryRawUnsafe<{ tagId: number; name: string; weights: Uint8Array; bias: number }[]>(
+        `SELECT tc.tagId AS tagId, t.name AS name, tc.weights AS weights, tc.bias AS bias
+         FROM TagClassifier tc JOIN Tag t ON t.id = tc.tagId
+         WHERE tc.variant = ? AND tc.model = ? AND tc.weights IS NOT NULL AND tc.bias IS NOT NULL`,
+        clsVariant,
+        modelId,
+      );
+      for (const r of clsRows) {
+        const id = Number(r.tagId);
+        const cls = { weights: toVecCopy(r.weights), bias: Number(r.bias) };
+        const existing = byTagId.get(id);
+        if (existing) existing.classifier = cls;
+        else byTagId.set(id, { name: r.name, classifier: cls });
+      }
+    }
+    mc = { key: cacheKey, byTagId, rows: buildMatrixRows(byTagId) };
+    runtime.matrixCache = mc;
   }
-  // ponytail: partial suggestions until the next query; add completion-driven refetch if live refresh matters.
-  void enqueueTagVectors();
-  return [...rows.values()];
+  const rows = (mc.rows ??= buildMatrixRows(mc.byTagId));
+  // Never cancel an active per-edit debounce timer (scheduleTagVectors), and skip
+  // background warmup scans completely when every vector/classifier is already warm.
+  if (!runtime.tagRefreshTimer && runtime.tagWarmCleanKey !== warmKey) {
+    void enqueueTagVectors();
+  }
+  return rows.filter((r) => active.has(r.name));
 }
 
 /** Rank tag matrix rows for image vector `v`, minus excluded names. Centroid rows
@@ -1375,21 +1541,21 @@ function scoreTagsByRoot(
 }
 
 async function excludedTagsForFile(fileId: string): Promise<Set<string>> {
-  const existing = await db.fileTag.findMany({
-    where: { fileId },
-    select: { tag: { select: { name: true } } },
-  });
+  const existing = await db.$queryRawUnsafe<{ name: string }[]>(
+    `SELECT t.name AS name FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ft.fileId = ?`,
+    fileId,
+  );
   // exclude existing tags AND their ancestors — a specific tag implies its parents
   const excludeNames = new Set<string>();
   for (const e of existing) {
-    for (const a of ancestors(e.tag.name)) excludeNames.add(a);
+    for (const a of ancestors(e.name)) excludeNames.add(a);
   }
   return excludeNames;
 }
 
 /** Suggested tags for a file: file vector vs TagVector matrix, top 5. */
 export async function suggestTagsForFile(fileId: string): Promise<{ tag: string; score: number }[]> {
-  if (!(await isReady())) return [];
+  if (!config.get().ml.enabled) return [];
   const v = await fileVector(fileId);
   if (!v) return [];
   return scoreTags(v, await tagMatrix(), await excludedTagsForFile(fileId));
@@ -1397,17 +1563,34 @@ export async function suggestTagsForFile(fileId: string): Promise<{ tag: string;
 
 /** Suggested tags for a file split into subsections by top-level tag. */
 export async function suggestTagGroupsForFile(fileId: string, perGroup = 5): Promise<SuggestedTagGroup[]> {
-  if (!(await isReady())) return [];
+  if (!config.get().ml.enabled) return [];
   const v = await fileVector(fileId);
   if (!v) return [];
   return scoreTagsByRoot(v, await tagMatrix(), await excludedTagsForFile(fileId), perGroup);
 }
 
+const MAX_CENTROID_EMBEDDINGS = 64;
+
+function sampleIds(ids: string[], max: number): string[] {
+  if (ids.length <= max) return ids;
+  const out: string[] = [];
+  const step = ids.length / max;
+  for (let i = 0; i < max; i++) out.push(ids[Math.floor(i * step)]!);
+  return out;
+}
+
 async function selectionCentroidAndExclusions(
   fileIds: string[],
 ): Promise<{ v: Float32Array; excludeNames: Set<string> } | null> {
-  if (!(await isReady()) || fileIds.length === 0) return null;
-  const rows = await loadEmbeddingsForFiles(fileIds, currentModelId());
+  if (!config.get().ml.enabled || fileIds.length === 0) return null;
+  const unique = [...new Set(fileIds)];
+  if (unique.length === 1) {
+    const v = await fileVector(unique[0]!);
+    if (!v) return null;
+    return { v, excludeNames: await excludedTagsForFile(unique[0]!) };
+  }
+  const embedIds = sampleIds(unique, MAX_CENTROID_EMBEDDINGS);
+  const rows = await loadEmbeddingsForFiles(embedIds, currentModelId());
   if (rows.length === 0) return null;
   const dim = rows[0]!.vector.length / 4;
   if (dim <= 0) return null;
@@ -1422,7 +1605,7 @@ async function selectionCentroidAndExclusions(
   if (matched === 0) return null;
   for (let i = 0; i < dim; i++) v[i]! /= matched;
   // forFiles = intersection of tags across the selection — those are no-ops to add
-  const existing = await forFiles(fileIds);
+  const existing = await forFiles(unique);
   const excludeNames = new Set<string>();
   for (const name of existing) {
     for (const a of ancestors(name)) excludeNames.add(a);
@@ -1451,6 +1634,8 @@ export async function suggestTagGroupsForFiles(
 
 export async function reembedAll() {
   runtime.tagGeneration++;
+  runtime.tagWarmCleanKey = null;
+  runtime.matrixCache = null;
   const { cancelJob } = await import("./clusters");
   cancelJob();
   await db.fileEmbedding.deleteMany({});

@@ -45,3 +45,17 @@ export function filterSuggestedTagGroups(
   }
   return out;
 }
+
+/** Dedupe, sort (for stable cache keys), and evenly sample large file selections
+ *  so group tag-suggestion requests stay compact and well under URL / Zod limits. */
+export function sampleSuggestFileIds(fileIds: readonly string[] | undefined, max = 64): string[] {
+  if (!fileIds || fileIds.length === 0) return [];
+  const unique = [...new Set(fileIds)].sort();
+  if (unique.length <= max) return unique;
+  const out: string[] = [];
+  const step = unique.length / max;
+  for (let i = 0; i < max; i++) {
+    out.push(unique[Math.floor(i * step)]!);
+  }
+  return out;
+}
