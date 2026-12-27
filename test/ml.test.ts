@@ -26,6 +26,10 @@ let holdTexts = false;
 let releaseTexts: (() => void) | undefined;
 let textBatches = 0;
 let lastKnn: { vector: number[]; excludeIds?: string[] } | undefined;
+let lastSuggestImages: { tag: string; mode: string; k: number; skip: number; excludeTag?: string; excludeIds?: string[]; denyIds?: string[]; includeIds?: string[] } | undefined;
+let lastSuggestTags: { vector: number[]; excludeNames: string[]; limit?: number; perGroup?: number } | undefined;
+let sharedSuggestReady = true;
+let sharedWarmCount = 0;
 const trainRequests: { tag: string; denyIds: string[]; prior?: number[] }[] = [];
 const stub = http.createServer((req, res) => {
   let body = "";
@@ -66,6 +70,35 @@ const stub = http.createServer((req, res) => {
     } else if (req.url === "/knn") {
       lastKnn = parsed as unknown as typeof lastKnn;
       res.end(JSON.stringify([]));
+    } else if (req.url === "/suggest/images") {
+      const r = parsed as unknown as NonNullable<typeof lastSuggestImages>;
+      lastSuggestImages = r;
+      const pool = r.includeIds ?? ["mlf0", "mlf2", "mlf4", "mlf6", "mlf8"];
+      const excl = new Set(r.excludeIds ?? []);
+      const filtered = pool.filter((id) => !excl.has(id));
+      const slice = filtered.slice(r.skip ?? 0, (r.skip ?? 0) + (r.k ?? 60));
+      res.end(JSON.stringify(slice.map((fileId, i) => ({ fileId, score: 1 - i * 0.05 }))));
+    } else if (req.url === "/suggest/tags") {
+      const r = parsed as unknown as NonNullable<typeof lastSuggestTags>;
+      lastSuggestTags = r;
+      if (!sharedSuggestReady) {
+        res.end(JSON.stringify({ ready: false }));
+      } else if (r.perGroup !== undefined && r.perGroup !== null) {
+        res.end(JSON.stringify({
+          ready: true,
+          groups: [{ root: "shared", tags: [{ tag: "shared/hit", score: 0.94 }] }],
+        }));
+      } else {
+        res.end(JSON.stringify({
+          ready: true,
+          tags: [{ tag: "shared/hit", score: 0.94 }],
+        }));
+      }
+    } else if (req.url === "/shared/warm") {
+      sharedWarmCount++;
+      res.end(JSON.stringify({ started: false, ready: true, training: false, trainedTags: 4, graphLoaded: true, graphFileExists: true, graphFiles: 10 }));
+    } else if (req.url === "/shared/status") {
+      res.end(JSON.stringify({ ready: true, training: false, trainedTags: 4, graphLoaded: true, graphFileExists: true, graphFiles: 10 }));
     } else {
       res.statusCode = 404;
       res.end();
@@ -650,6 +683,64 @@ describe("ml (stub sidecar)", () => {
     } finally {
       await db.file.deleteMany({ where: { id: { in: [id, otherId] } } });
       await db.tag.deleteMany({ where: { name: { startsWith: "hotcache" } } });
+    }
+  });
+
+  it("supports Option 2b ('local') and Option 3 ('graph') suggestion modes end-to-end with fallback", async () => {
+    const id = "ml-shared-mode-file";
+    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.fileEmbedding.create({
+      data: { fileId: id, vector: Buffer.from(new Float32Array(vec(19)).buffer), model: mlModel() },
+    });
+    await setTags([id], ["mlshared/a"], []);
+    await ml.excludeSuggestion("mlshared/a", "ml1");
+    try {
+      // Option 2b ('local') routes suggestImagesForTag, suggestImagesOutsideRoot, and suggestTagsForFile
+      config.patch({ ml: { tagModel: "local" } });
+      lastSuggestImages = undefined;
+      const imgs = await ml.suggestImagesForTag("mlshared/a");
+      expect(imgs.length).toBeGreaterThan(0);
+      expect(lastSuggestImages!.mode).toBe("local");
+      expect(lastSuggestImages!.tag).toBe("mlshared/a");
+      expect(lastSuggestImages!.excludeTag).toBe("mlshared/a");
+      expect(lastSuggestImages!.denyIds).toContain("ml1");
+
+      lastSuggestImages = undefined;
+      await ml.suggestImagesOutsideRoot("mlshared/a");
+      expect(lastSuggestImages!.excludeTag).toBe("mlshared");
+
+      sharedSuggestReady = true;
+      const tags = await ml.suggestTagsForFile(id);
+      expect(tags[0]).toEqual({ tag: "shared/hit", score: 0.94 });
+      const groups = await ml.suggestTagGroupsForFile(id, 3);
+      expect(groups[0]?.root).toBe("shared");
+
+      // When shared model is still warming up ({ ready: false }), gracefully falls back to tagMatrix
+      sharedSuggestReady = false;
+      const fallbackTags = await ml.suggestTagsForFile(id);
+      expect(fallbackTags.every((t) => t.tag !== "shared/hit")).toBe(true);
+      sharedSuggestReady = true;
+
+      // Option 3 ('graph') passes mode='graph' and surfaces shared status in ml.status()
+      config.patch({ ml: { tagModel: "graph" } });
+      lastSuggestImages = undefined;
+      await ml.suggestImagesForTag("mlshared/a");
+      expect(lastSuggestImages!.mode).toBe("graph");
+
+      const warmBefore = sharedWarmCount;
+      await ml.enqueueTagVectors();
+      expect(sharedWarmCount).toBeGreaterThan(warmBefore);
+
+      const st = await ml.status();
+      expect(st.tags?.shared?.ready).toBe(true);
+      expect(st.tags?.shared?.graphLoaded).toBe(true);
+      expect(st.tags?.classifiers).toBeUndefined();
+    } finally {
+      sharedSuggestReady = true;
+      config.patch({ ml: { tagModel: "vector" } });
+      await ml.restoreSuggestion("mlshared/a", "ml1");
+      await db.file.deleteMany({ where: { id } });
+      await db.tag.deleteMany({ where: { name: "mlshared/a" } });
     }
   });
 });

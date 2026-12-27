@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { z } from "zod";
 import YAML from "yaml";
 import { THEMES, ACCENTS, DENSITIES, LEGACY_THEME_MAP } from "refr/lib/themes";
+import { TAG_MODEL_MODES } from "refr/lib/ml-models";
 import { NAV_PAGE_IDS, normalizeNavConfig } from "refr/lib/nav";
 import { normalize } from "refr/lib/tag-names";
 import { resolveAliasedPath } from "refr/lib/timeline";
@@ -85,9 +86,10 @@ const configObject = z.object({
       model: z.string().default("ViT-B-16-SigLIP2"),
       pretrained: z.string().default("webli"),
       tagSuggestionTextWeight: z.number().min(0).max(1).default(0.25),
-      /** "auto": per-tag classifiers (TagClassifier) for tags with enough images,
-       *  tag vector otherwise; "vector": tag vector only. */
-      tagModel: z.enum(["auto", "vector"]).default("auto"),
+      /** "local": Shared multi-label model + Mode-B ZCA linear + Stage-2 local polish (Option 2b);
+       *  "graph": Shared multi-label model + Mode-B ZCA linear + EVoC neighbor graph diffusion (Option 3);
+       *  "auto": legacy per-tag anchored-v3 classifier; "vector": tag vector only. */
+      tagModel: z.enum(TAG_MODEL_MODES).default("auto"),
       /** Refresh canonical visual groups automatically after nightly scans. */
       autoCluster: z.boolean().default(true),
       /** Visual grouping strictness preset (broad / balanced / tight). */

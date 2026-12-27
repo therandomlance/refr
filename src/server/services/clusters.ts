@@ -606,6 +606,7 @@ export async function rebuild(opts?: { strictness?: ClusterStrictness }): Promis
     "--strictness", strictness,
     "--max-levels", "3",
     "--write-db",
+    "--out-knn", paths.mlKnnGraph,
   ];
 
   const child = spawn(py, args, { stdio: ["ignore", "pipe", "pipe"] });

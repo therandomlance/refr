@@ -8,7 +8,8 @@ import { cancelScan, scanNow, scanStatus } from "refr/server/services/scanner";
 import { thumbStatus } from "refr/server/services/thumbs";
 import { colorStatus } from "refr/server/services/colors";
 import { listSnapshots, snapshotDb } from "refr/server/services/backup";
-import { enqueueTagVectors } from "refr/server/services/ml";
+import { enqueueTagVectors, onModelConfigChange } from "refr/server/services/ml";
+import { TAG_MODEL_MODES } from "refr/lib/ml-models";
 
 export const settingsRouter = createTRPCRouter({
   get: protectedProcedure.query(() => {
@@ -49,7 +50,7 @@ export const settingsRouter = createTRPCRouter({
               model: z.string(),
               pretrained: z.string(),
               tagSuggestionTextWeight: z.number().min(0).max(1),
-              tagModel: z.enum(["auto", "vector"]),
+              tagModel: z.enum(TAG_MODEL_MODES),
               autoCluster: z.boolean(),
               clusterStrictness: z.enum(["broad", "balanced", "tight"]),
             })
@@ -58,9 +59,18 @@ export const settingsRouter = createTRPCRouter({
         .partial(),
     )
     .mutation(({ input }) => {
+      const prevMl = config.get().ml;
       config.patch(input);
-      // a text-weight change makes tag vectors stale; enabling classifiers needs them trained
-      if (input.ml?.tagSuggestionTextWeight !== undefined || input.ml?.tagModel === "auto") void enqueueTagVectors();
+      const nextMl = config.get().ml;
+      const modelChanged = prevMl.model !== nextMl.model || prevMl.pretrained !== nextMl.pretrained;
+      if (modelChanged) {
+        void onModelConfigChange();
+      } else if (
+        input.ml?.tagSuggestionTextWeight !== undefined ||
+        (input.ml?.tagModel !== undefined && input.ml.tagModel !== "vector")
+      ) {
+        void enqueueTagVectors();
+      }
       const { passwordHash, ...rest } = config.get();
       return { ...rest, hasPassword: passwordHash !== null };
     }),

@@ -18,6 +18,7 @@ from PIL import Image
 from pydantic import BaseModel
 
 import tagmath
+import suggest_engine
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--db", required=True)
@@ -25,8 +26,12 @@ parser.add_argument("--thumbs", required=True)
 parser.add_argument("--port", type=int, default=3777)
 parser.add_argument("--model", default="ViT-B-16-SigLIP2")
 parser.add_argument("--pretrained", default="webli")
+parser.add_argument("--shared-model", default=None)
+parser.add_argument("--knn-graph", default=None)
 args = parser.parse_args()
 DB_URI = f"{Path(args.db).resolve().as_uri()}?mode=ro"
+SHARED_MODEL_PATH = Path(args.shared_model) if args.shared_model else Path(args.db).resolve().parent / "ml-shared-model.pt"
+KNN_GRAPH_PATH = Path(args.knn_graph) if args.knn_graph else Path(args.db).resolve().parent / "ml-knn-graph.npz"
 
 
 def ro_conn():
@@ -298,6 +303,7 @@ class Membership:
 
 
 membership = Membership()
+engine = suggest_engine.SuggestionEngine(MODEL_ID, device, SHARED_MODEL_PATH, KNN_GRAPH_PATH)
 
 
 def current_training_snapshot():
@@ -309,6 +315,23 @@ def current_training_snapshot():
         stamp = knn_cache.stamp
     mem = membership.snapshot(index, stamp)
     return mat, index, mem
+
+
+def current_full_snapshot():
+    """Return (matrix, ids, index, matrix_stamp, mem, mem_stamp)."""
+    knn_cache.refresh_if_needed()
+    with knn_cache.lock:
+        mat = knn_cache.matrix
+        ids = knn_cache.ids
+        index = knn_cache.index
+        stamp = knn_cache.stamp
+    mem = membership.snapshot(index, stamp)
+    return mat, ids, index, stamp, mem, membership.stamp
+
+
+def _shared_snapshot():
+    mat, _ids, index, stamp, mem, _mstamp = current_full_snapshot()
+    return mat, index, stamp, mem
 
 
 class Health(BaseModel):
@@ -566,6 +589,81 @@ def train(req: TrainReq):
         "positives": int(len(pos_all)),
         "negatives": int(n_neg),
     }
+
+
+# ------------------------------------------------------------------ Option 2b ('local') & Option 3 ('graph')
+
+
+class SuggestImagesReq(BaseModel):
+    tag: str
+    mode: str = "local"
+    k: int = 60
+    skip: int = 0
+    excludeTag: str | None = None
+    excludeIds: list[str] | None = None
+    denyIds: list[str] | None = None
+    includeIds: list[str] | None = None
+
+
+class SuggestTagsReq(BaseModel):
+    vector: list[float]
+    excludeNames: list[str] = []
+    limit: int = 5
+    perGroup: int | None = None
+
+
+@app.post("/suggest/images")
+def suggest_images(req: SuggestImagesReq):
+    mat, ids, index, mat_stamp, mem, mem_stamp = current_full_snapshot()
+    return engine.suggest_images(
+        tag=req.tag,
+        mode=req.mode,
+        mat=mat,
+        ids=ids,
+        index=index,
+        mat_stamp=mat_stamp,
+        mem=mem,
+        mem_stamp=mem_stamp,
+        get_snapshot=_shared_snapshot,
+        encode_text_fn=encode_text,
+        k=max(0, req.k),
+        skip=max(0, req.skip),
+        exclude_tag=req.excludeTag,
+        exclude_ids=req.excludeIds,
+        deny_ids=req.denyIds,
+        include_ids=req.includeIds,
+    )
+
+
+@app.post("/suggest/tags")
+def suggest_tags(req: SuggestTagsReq):
+    mat, _ids, _index, mat_stamp, mem, _mem_stamp = current_full_snapshot()
+    return engine.suggest_tags(
+        vector=np.asarray(req.vector, dtype=np.float32),
+        mat=mat,
+        mat_stamp=mat_stamp,
+        mem=mem,
+        get_snapshot=_shared_snapshot,
+        exclude_names=set(req.excludeNames),
+        limit=req.limit,
+        per_group=req.perGroup,
+    )
+
+
+@app.post("/shared/warm")
+def shared_warm():
+    started = engine.mtl.ensure_warm_async(_shared_snapshot, engine.geom_cache)
+    return {"started": started, **engine.status()}
+
+
+@app.get("/shared/status")
+def shared_status():
+    knn_cache.refresh_if_needed()
+    with knn_cache.lock:
+        index = knn_cache.index
+        n = 0 if knn_cache.matrix is None else len(knn_cache.matrix)
+        stamp = knn_cache.stamp
+    return engine.status(index=index, n=n, mat_stamp=stamp)
 
 
 if __name__ == "__main__":

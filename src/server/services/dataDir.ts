@@ -38,6 +38,10 @@ export const paths = {
   tagRules: path.join(DATA_DIR, "tag-rules.json"),
   /** refr.db snapshots (backup.ts) */
   backups: path.join(DATA_DIR, "backups"),
+  /** persisted shared multi-label tag model weights (ml/suggest_engine.py) */
+  mlSharedModel: path.join(DATA_DIR, "ml-shared-model.pt"),
+  /** EVoC kNN neighbor graph exported by ml/cluster.py for graph-based tag suggestions */
+  mlKnnGraph: path.join(DATA_DIR, "ml-knn-graph.npz"),
 };
 
 export function getSecret(): string {

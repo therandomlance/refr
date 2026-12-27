@@ -10,6 +10,7 @@ import { forFiles, tree } from "./tags";
 import * as config from "./config";
 import { paths } from "./dataDir";
 import { thumbPath, hasThumb, thumbStatus } from "./thumbs";
+import { isSharedTagModel } from "refr/lib/ml-models";
 
 const execFileP = promisify(execFile);
 
@@ -40,6 +41,16 @@ export type MlStatus = {
     vectors: number;
     /** present when ml.tagModel is "auto" */
     classifiers?: { trained: number; tooSmall: number };
+    /** present when ml.tagModel is "local" or "graph" */
+    shared?: {
+      ready: boolean;
+      training: boolean;
+      trainedTags: number;
+      graphLoaded: boolean;
+      graphFileExists: boolean;
+      graphFiles: number;
+      error?: string | null;
+    };
     warming: boolean;
   };
 };
@@ -173,7 +184,17 @@ async function tagStats(): Promise<MlStatus["tags"]> {
     ]);
     classifiers = { trained, tooSmall };
   }
-  return { total, vectors, classifiers, warming: runtime.tagRefresh !== null };
+  let shared: NonNullable<MlStatus["tags"]>["shared"];
+  if (sharedTagModelMode() !== null) {
+    shared = await fetchSharedStatus();
+  }
+  return {
+    total,
+    vectors,
+    classifiers,
+    shared,
+    warming: runtime.tagRefresh !== null || !!shared?.training,
+  };
 }
 
 async function pythonBin(): Promise<string> {
@@ -282,6 +303,8 @@ function spawnSidecar() {
     "--port", String(cfg.port),
     "--model", cfg.model,
     "--pretrained", cfg.pretrained,
+    "--shared-model", paths.mlSharedModel,
+    "--knn-graph", paths.mlKnnGraph,
   ];
   return new Promise<ChildProcess>((resolve, reject) => {
     void pythonBin().then((py) => {
@@ -689,6 +712,18 @@ export function _setStateForTest(s: MlStatus["state"]) {
 }
 
 export class SidecarError extends Error {}
+
+async function getJson<T>(endpoint: string, timeoutMs = 5_000): Promise<T> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${config.get().ml.port}${endpoint}`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`sidecar ${endpoint}: ${res.status}`);
+    return (await res.json()) as T;
+  } catch (cause) {
+    throw new SidecarError("Semantic search is unavailable. Please try again.", { cause });
+  }
+}
 
 async function post<T>(endpoint: string, body: unknown): Promise<T> {
   try {
@@ -1149,6 +1184,49 @@ function classifierEnabled() {
   return config.get().ml.tagModel === "auto";
 }
 
+export function sharedTagModelMode(): "local" | "graph" | null {
+  const mode = config.get().ml.tagModel;
+  return isSharedTagModel(mode) ? mode : null;
+}
+
+async function fetchSharedStatus(): Promise<NonNullable<MlStatus["tags"]>["shared"]> {
+  try {
+    return await getJson<NonNullable<NonNullable<MlStatus["tags"]>["shared"]>>("/shared/status", 3_000);
+  } catch {
+    return undefined;
+  }
+}
+
+async function warmSharedModel(): Promise<void> {
+  try {
+    await post("/shared/warm", {});
+  } catch {
+    // non-fatal: stub sidecars or booting sidecar can warm on next request
+  }
+}
+
+/** Called when ml.model or ml.pretrained changes in Settings: invalidate caches,
+ *  remove model-bound artifacts, and restart the sidecar immediately with the new model. */
+export async function onModelConfigChange(): Promise<void> {
+  runtime.tagGeneration++;
+  runtime.tagWarmCleanKey = null;
+  runtime.matrixCache = null;
+  runtime.healthCache = null;
+  fs.rmSync(paths.mlSharedModel, { force: true });
+  fs.rmSync(paths.mlKnnGraph, { force: true });
+  if (!config.get().ml.enabled || runtime.stopping) return;
+  const h = await health();
+  if (h?.model && h.model === currentModelId()) return;
+  if (runtime.child || h?.model) {
+    log(`model changed (${h?.model ?? "unknown"} → ${currentModelId()}); restarting sidecar…`);
+    const child = runtime.child;
+    runtime.child = null;
+    runtime.port = null;
+    child?.kill();
+    void start();
+  }
+}
+
 async function trainClassifier(
   tag: { id: number; name: string },
   modelId: string,
@@ -1308,7 +1386,10 @@ export function enqueueTagVectors(): Promise<void> {
       }
 
       if (!classifierEnabled()) {
-        runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|`;
+        if (sharedTagModelMode() !== null) {
+          await warmSharedModel();
+        }
+        runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|${sharedTagModelMode() ?? ""}`;
         return;
       }
       const variant = classifierVariant();
@@ -1339,10 +1420,41 @@ export function enqueueTagVectors(): Promise<void> {
   return pending;
 }
 
-/** Suggested images for a tag: kNN on the tag vector, excluding files already tagged
- *  or manually excluded via the ✕ button. */
+/** Query the sidecar's Option 2b ('local') or Option 3 ('graph') suggestion engine. */
+export async function suggestImagesViaEngine(
+  tagName: string,
+  opts: {
+    k?: number;
+    skip?: number;
+    excludeTag?: string;
+    excludeIds?: string[];
+    includeIds?: string[];
+  } = {},
+): Promise<{ fileId: string; score: number }[]> {
+  const mode = sharedTagModelMode();
+  if (!mode) return [];
+  const [excluded, hidden] = await Promise.all([getExclusions(tagName), hiddenDuplicateIds()]);
+  const denyIds = [...excluded];
+  const mergedExclude = [...(opts.excludeIds ?? []), ...denyIds, ...hidden];
+  return post("/suggest/images", {
+    tag: tagName,
+    mode,
+    k: opts.k ?? 60,
+    skip: opts.skip ?? 0,
+    ...(opts.excludeTag ? { excludeTag: opts.excludeTag } : {}),
+    ...(mergedExclude.length ? { excludeIds: mergedExclude } : {}),
+    ...(denyIds.length ? { denyIds } : {}),
+    ...(opts.includeIds ? { includeIds: opts.includeIds } : {}),
+  });
+}
+
+/** Suggested images for a tag: uses Option 2b/3 engine when enabled, else kNN on the
+ *  tag vector, excluding files already tagged or manually excluded via the ✕ button. */
 export async function suggestImagesForTag(tagName: string) {
   if (!(await isReady())) return [];
+  if (sharedTagModelMode() !== null) {
+    return suggestImagesViaEngine(tagName, { k: 60, excludeTag: tagName });
+  }
   const v = await tagVectorByName(tagName);
   if (!v) return [];
   const excluded = await getExclusions(tagName);
@@ -1360,9 +1472,33 @@ export async function suggestImagesWithinParent(tagName: string) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
+  const esc = parent.replace(/[\\%_]/g, (c) => "\\" + c);
+  if (sharedTagModelMode() !== null) {
+    const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
+      `SELECT fe.fileId AS fileId
+       FROM FileEmbedding fe
+       WHERE fe.model = ?
+         AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe.fileId AND m.duplicateOf IS NOT NULL)
+         AND fe.fileId IN (
+         SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+         WHERE t.name = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM FileTag ft2 JOIN Tag t2 ON t2.id = ft2.tagId
+             WHERE ft2.fileId = ft.fileId AND t2.name LIKE ? ESCAPE '\\'
+           )
+       )`,
+      currentModelId(),
+      parent,
+      esc + "/%",
+    );
+    if (idRows.length === 0) return [];
+    return suggestImagesViaEngine(tagName, {
+      k: 60,
+      includeIds: idRows.map((r) => r.fileId),
+    });
+  }
   const v = await tagVectorByName(tagName);
   if (!v) return [];
-  const esc = parent.replace(/[\\%_]/g, (c) => "\\" + c);
   const rows = await db.$queryRawUnsafe<{ fileId: string; vector: Buffer }[]>(
     `SELECT fe.fileId AS fileId, fe.vector
      FROM FileEmbedding fe
@@ -1397,6 +1533,9 @@ export async function suggestImagesOutsideRoot(tagName: string) {
   const root = tagName.split("/")[0]!;
   if (root === tagName) return [];
   if (!(await isReady())) return [];
+  if (sharedTagModelMode() !== null) {
+    return suggestImagesViaEngine(tagName, { k: 60, excludeTag: root });
+  }
   const v = await tagVectorByName(tagName);
   if (!v) return [];
   const excluded = await getExclusions(tagName);
@@ -1553,12 +1692,51 @@ async function excludedTagsForFile(fileId: string): Promise<Set<string>> {
   return excludeNames;
 }
 
-/** Suggested tags for a file: file vector vs TagVector matrix, top 5. */
+async function trySuggestTagsShared(
+  v: Float32Array,
+  excludeNames: Set<string>,
+  limit: number,
+): Promise<{ tag: string; score: number }[] | null> {
+  if (sharedTagModelMode() === null || !(await isReady())) return null;
+  try {
+    const r = await post<{ ready: boolean; tags?: { tag: string; score: number }[] }>("/suggest/tags", {
+      vector: Array.from(v),
+      excludeNames: [...excludeNames],
+      limit,
+    });
+    return r.ready && r.tags ? r.tags : null;
+  } catch {
+    return null;
+  }
+}
+
+async function trySuggestTagGroupsShared(
+  v: Float32Array,
+  excludeNames: Set<string>,
+  perGroup: number,
+): Promise<SuggestedTagGroup[] | null> {
+  if (sharedTagModelMode() === null || !(await isReady())) return null;
+  try {
+    const r = await post<{ ready: boolean; groups?: SuggestedTagGroup[] }>("/suggest/tags", {
+      vector: Array.from(v),
+      excludeNames: [...excludeNames],
+      perGroup,
+    });
+    return r.ready && r.groups ? r.groups : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Suggested tags for a file: Shared MTL when active & ready, else file vector vs TagVector matrix, top 5. */
 export async function suggestTagsForFile(fileId: string): Promise<{ tag: string; score: number }[]> {
   if (!config.get().ml.enabled) return [];
   const v = await fileVector(fileId);
   if (!v) return [];
-  return scoreTags(v, await tagMatrix(), await excludedTagsForFile(fileId));
+  const excludeNames = await excludedTagsForFile(fileId);
+  const shared = await trySuggestTagsShared(v, excludeNames, 5);
+  if (shared) return shared;
+  return scoreTags(v, await tagMatrix(), excludeNames);
 }
 
 /** Suggested tags for a file split into subsections by top-level tag. */
@@ -1566,7 +1744,10 @@ export async function suggestTagGroupsForFile(fileId: string, perGroup = 5): Pro
   if (!config.get().ml.enabled) return [];
   const v = await fileVector(fileId);
   if (!v) return [];
-  return scoreTagsByRoot(v, await tagMatrix(), await excludedTagsForFile(fileId), perGroup);
+  const excludeNames = await excludedTagsForFile(fileId);
+  const shared = await trySuggestTagGroupsShared(v, excludeNames, perGroup);
+  if (shared) return shared;
+  return scoreTagsByRoot(v, await tagMatrix(), excludeNames, perGroup);
 }
 
 const MAX_CENTROID_EMBEDDINGS = 64;
@@ -1619,6 +1800,8 @@ async function selectionCentroidAndExclusions(
 export async function suggestTagsForFiles(fileIds: string[]): Promise<{ tag: string; score: number }[]> {
   const ctx = await selectionCentroidAndExclusions(fileIds);
   if (!ctx) return [];
+  const shared = await trySuggestTagsShared(ctx.v, ctx.excludeNames, 5);
+  if (shared) return shared;
   return scoreTags(ctx.v, await tagMatrix(), ctx.excludeNames);
 }
 
@@ -1629,6 +1812,8 @@ export async function suggestTagGroupsForFiles(
 ): Promise<SuggestedTagGroup[]> {
   const ctx = await selectionCentroidAndExclusions(fileIds);
   if (!ctx) return [];
+  const shared = await trySuggestTagGroupsShared(ctx.v, ctx.excludeNames, perGroup);
+  if (shared) return shared;
   return scoreTagsByRoot(ctx.v, await tagMatrix(), ctx.excludeNames, perGroup);
 }
 
@@ -1636,6 +1821,8 @@ export async function reembedAll() {
   runtime.tagGeneration++;
   runtime.tagWarmCleanKey = null;
   runtime.matrixCache = null;
+  fs.rmSync(paths.mlSharedModel, { force: true });
+  fs.rmSync(paths.mlKnnGraph, { force: true });
   const { cancelJob } = await import("./clusters");
   cancelJob();
   await db.fileEmbedding.deleteMany({});

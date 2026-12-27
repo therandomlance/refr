@@ -8,6 +8,13 @@ import { THEMES, ACCENTS, DENSITIES, type Theme, type Accent, type Density } fro
 import { DEFAULT_NAV_CONFIG, normalizeNavConfig, reorderNavPage, resolveAllNavPages, type NavConfig, type NavPageId } from "refr/lib/nav";
 import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { formatRelativeAge, type ClusterStrictness } from "refr/lib/clusters";
+import {
+  ML_MODEL_PRESETS,
+  findModelPreset,
+  modelPresetKey,
+  type MlModelPreset,
+  type TagModelMode,
+} from "refr/lib/ml-models";
 import { Icon } from "refr/app/_components/icon";
 import { Hint } from "refr/app/_components/hint";
 import { TagInput } from "refr/app/_components/tag-input";
@@ -858,7 +865,7 @@ function PasswordControls({ hasPassword }: { hasPassword: boolean }) {
 
 type MlSettings = {
   enabled: boolean; port: number; model: string; pretrained: string;
-  tagSuggestionTextWeight: number; tagModel: "auto" | "vector";
+  tagSuggestionTextWeight: number; tagModel: TagModelMode;
   autoCluster: boolean; clusterStrictness: ClusterStrictness;
 };
 
@@ -912,9 +919,12 @@ function MlControls({ ml }: { ml: MlSettings }) {
   }, [vgStatus.data?.running, utils.clusters.summary, utils.clusters.tree]);
 
   const [reembedConfirm, setReembedConfirm] = useState(false);
+  const [pendingPreset, setPendingPreset] = useState<MlModelPreset | null>(null);
   const st = status.data;
   const vg = vgSummary.data;
   const vgJob = vgStatus.data;
+  const currentPresetKey = modelPresetKey(ml.model, ml.pretrained);
+  const currentPreset = findModelPreset(ml.model, ml.pretrained);
 
   return (
     <div className="flex flex-col gap-3">
@@ -944,6 +954,33 @@ function MlControls({ ml }: { ml: MlSettings }) {
               </b>
             </div>
           )}
+          {st.tags?.shared && (
+            <>
+              <div className="kv">
+                <span>Shared model</span>
+                <b>
+                  {st.tags.shared.training
+                    ? "training…"
+                    : st.tags.shared.ready
+                      ? `${st.tags.shared.trainedTags} tags ready`
+                      : "warming up…"}
+                </b>
+              </div>
+              {st.tags.shared.error && (
+                <p className="mt-1 text-xs text-danger">{st.tags.shared.error}</p>
+              )}
+              {ml.tagModel === "graph" && (
+                <div className="kv">
+                  <span>Neighbor graph</span>
+                  <b>
+                    {st.tags.shared.graphLoaded
+                      ? `${st.tags.shared.graphFiles.toLocaleString()} files loaded`
+                      : "not built yet — rebuild visual groups below"}
+                  </b>
+                </div>
+              )}
+            </>
+          )}
           {vg && (
             <div className="kv">
               <span>Visual groups</span>
@@ -968,28 +1005,75 @@ function MlControls({ ml }: { ml: MlSettings }) {
       )}
       {ml.enabled && (
         <>
+          <div className="flex flex-col gap-1">
+            <label className="flex flex-wrap items-center gap-2 text-sm">
+              CLIP model
+              <select
+                className="input w-full max-w-full min-w-0 sm:w-auto"
+                title="Drop-in open_clip embedding model; switching restarts the sidecar and re-embeds in the background"
+                value={currentPresetKey}
+                onChange={(e) => {
+                  const next = ML_MODEL_PRESETS.find((p) => modelPresetKey(p.model, p.pretrained) === e.target.value);
+                  if (next && modelPresetKey(next.model, next.pretrained) !== currentPresetKey) {
+                    setPendingPreset(next);
+                  }
+                }}
+              >
+                {!currentPreset && (
+                  <option value={currentPresetKey}>
+                    Custom ({ml.model} / {ml.pretrained})
+                  </option>
+                )}
+                {ML_MODEL_PRESETS.map((p) => {
+                  const key = modelPresetKey(p.model, p.pretrained);
+                  return (
+                    <option key={key} value={key}>
+                      {p.label}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+            {currentPreset && (
+              <p className="text-xs text-fg-subtle">{currentPreset.note}</p>
+            )}
+          </div>
           <label className="flex flex-wrap items-center gap-2 text-sm">
             Tag suggestion text weight
             <input
               className="input w-20"
               type="number" inputMode="decimal" step={0.05} min={0} max={1}
-              title="0 = image centroid only, 1 = tag name only"
+              title="0 = image centroid only, 1 = tag name only (used by legacy auto & vector modes)"
               defaultValue={ml.tagSuggestionTextWeight}
               onBlur={(e) => patch.mutate({ ml: { tagSuggestionTextWeight: Number(e.target.value) } })}
             />
           </label>
-          <label className="flex flex-wrap items-center gap-2 text-sm">
-            Tag model
-            <select
-              className="input w-full max-w-full min-w-0 sm:w-auto"
-              title="Classifiers learn from each tag's images, ✕ rejections and sibling tags"
-              value={ml.tagModel}
-              onChange={(e) => patch.mutate({ ml: { tagModel: e.target.value as MlSettings["tagModel"] } }, { onSuccess: () => void utils.ml.status.invalidate() })}
-            >
-              <option value="auto">Auto — classifier when a tag has 10+ images</option>
-              <option value="vector">Tag vector only</option>
-            </select>
-          </label>
+          <div className="flex flex-col gap-1">
+            <label className="flex flex-wrap items-center gap-2 text-sm">
+              Tag model
+              <select
+                className="input w-full max-w-full min-w-0 sm:w-auto"
+                title="Controls how suggested images and suggested tags are scored"
+                value={ml.tagModel}
+                onChange={(e) =>
+                  patch.mutate(
+                    { ml: { tagModel: e.target.value as TagModelMode } },
+                    { onSuccess: () => void utils.ml.status.invalidate() },
+                  )
+                }
+              >
+                <option value="local">Shared model + local polish (Option 2b · Best all-rounder)</option>
+                <option value="graph">Shared model + neighbor graph (Option 3 · Uses visual groups)</option>
+                <option value="auto">Legacy per-tag classifier (anchored-v3)</option>
+                <option value="vector">Tag vector only</option>
+              </select>
+            </label>
+            {ml.tagModel === "graph" && st?.tags?.shared && !st.tags.shared.graphLoaded && (
+              <p className="text-xs text-fg-subtle">
+                Neighbor graph is exported automatically when you build or rebuild Visual groups below; until then, Option 3 falls back to the shared model.
+              </p>
+            )}
+          </div>
           <label className="flex flex-wrap items-center gap-2 text-sm">
             Visual grouping
             <select
@@ -1046,6 +1130,27 @@ function MlControls({ ml }: { ml: MlSettings }) {
           confirmLabel="Re-embed"
           onConfirm={() => reembed.mutate()}
           onClose={() => setReembedConfirm(false)}
+        />
+      )}
+      {pendingPreset && (
+        <ConfirmDialog
+          title={`Switch CLIP model to ${pendingPreset.label}?`}
+          body={`${pendingPreset.note}. Switching restarts the ML sidecar, downloads weights if not cached, and re-embeds your library in the background (existing embeddings will be replaced progressively).`}
+          confirmLabel="Switch model"
+          onConfirm={() => {
+            const target = pendingPreset;
+            setPendingPreset(null);
+            patch.mutate(
+              { ml: { model: target.model, pretrained: target.pretrained } },
+              {
+                onSuccess: () => {
+                  void utils.ml.status.invalidate();
+                  void utils.clusters.summary.invalidate();
+                },
+              },
+            );
+          }}
+          onClose={() => setPendingPreset(null)}
         />
       )}
     </div>

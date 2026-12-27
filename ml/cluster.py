@@ -110,6 +110,7 @@ def run_evoc(
     X: np.ndarray,
     params: dict[str, Any],
     on_progress=progress,
+    knn_out: dict[str, Any] | None = None,
 ) -> tuple[list[np.ndarray], dict[tuple[int, int], list[tuple[int, int]]] | None]:
     """Run EVoC and return label arrays ordered Coarse -> Fine plus remapped cluster_tree."""
     import evoc
@@ -126,6 +127,10 @@ def run_evoc(
         random_state=42,
     )
     clusterer.fit(X)
+    if knn_out is not None:
+        nn_inds = getattr(clusterer, "nn_inds_", None)
+        if nn_inds is not None:
+            knn_out["nn_inds"] = np.asarray(nn_inds, dtype=np.int32)
 
     raw_layers = list(getattr(clusterer, "cluster_layers_", []) or [])
     if not raw_layers:
@@ -805,6 +810,50 @@ def write_canonical_to_db(
         conn.close()
 
 
+def export_knn_graph(
+    out_path: str | Path,
+    model_id: str,
+    file_ids: list[str],
+    X: np.ndarray,
+    nn_inds: np.ndarray,
+) -> None:
+    """Save EVoC's neighbor indices with exact centered cosine similarities (atomic .npz).
+    Self-edges are masked to similarity 0 so downstream graph diffusion ignores them."""
+    n = X.shape[0]
+    if n == 0 or nn_inds.ndim != 2 or nn_inds.shape[0] != n:
+        return
+    # Compute centered unit vectors for cosine similarity weights (avoids SigLIP2 cone bias)
+    Xc = X - X.mean(axis=0, keepdims=True)
+    norms = np.linalg.norm(Xc, axis=1, keepdims=True)
+    Xc = Xc / np.maximum(norms, 1e-12)
+
+    k = nn_inds.shape[1]
+    inds = np.clip(nn_inds.astype(np.int32, copy=False), 0, n - 1)
+    sims = np.empty((n, k), dtype=np.float16)
+    row_ids = np.arange(n, dtype=np.int32)
+    chunk = 16384
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        xc_b = Xc[start:end]  # (B, D)
+        for col in range(k):
+            nbr = inds[start:end, col]
+            s = np.einsum("ij,ij->i", xc_b, Xc[nbr])
+            s = np.where(nbr == row_ids[start:end], 0.0, np.clip(s, 0.0, 1.0))
+            sims[start:end, col] = s.astype(np.float16)
+
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp.npz")
+    np.savez(
+        tmp,
+        model=np.array(model_id),
+        file_ids=np.array(file_ids, dtype="U"),
+        indices=inds,
+        sims=sims,
+    )
+    os.replace(tmp, target)
+
+
 def main() -> int:
     die_with_parent()
     parser = argparse.ArgumentParser(description="Build visual groups from CLIP embeddings with EVoC.")
@@ -817,6 +866,7 @@ def main() -> int:
     parser.add_argument("--max-levels", type=int, default=3)
     parser.add_argument("--write-db", action="store_true")
     parser.add_argument("--out-json", default=None)
+    parser.add_argument("--out-knn", default=None)
     args = parser.parse_args()
 
     if not args.write_db and not args.out_json:
@@ -848,7 +898,12 @@ def main() -> int:
 
     progress("loading", 15, f"Loaded {n:,} embeddings.")
     params = resolve_evoc_params(n, strictness=args.strictness, overrides=overrides)
-    layers, tree = run_evoc(X, params, on_progress=progress)
+    knn_out: dict[str, Any] | None = {} if args.out_knn else None
+    layers, tree = run_evoc(X, params, on_progress=progress, knn_out=knn_out)
+
+    if args.out_knn and knn_out and "nn_inds" in knn_out:
+        progress("saving", 80, "Saving neighbor graph…")
+        export_knn_graph(args.out_knn, args.model, file_ids, X, knn_out["nn_inds"])
 
     progress("summarizing", 82, "Building visual group tree…")
     nodes, members_by_id, unclustered_indices, level_count = build_clean_tree(
