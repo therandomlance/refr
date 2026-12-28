@@ -330,6 +330,17 @@ export default function SettingsPage() {
                         <label className="mt-1 flex items-center gap-2 text-sm">
                           <input
                             type="checkbox"
+                            checked={s.animatedVideoThumbnails}
+                            onChange={(e) => save({ animatedVideoThumbnails: e.target.checked })}
+                          />
+                          <span>
+                            <Highlight text="Animated video thumbnails" />
+                            <Hint text="Play a short looping preview on video tiles in the gallery. Generated on the fly without saving extra files to disk." />
+                          </span>
+                        </label>
+                        <label className="mt-1 flex items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
                             checked={s.showThumbnailTags}
                             onChange={(e) => save({ showThumbnailTags: e.target.checked })}
                           />

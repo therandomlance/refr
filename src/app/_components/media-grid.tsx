@@ -35,6 +35,8 @@ import { compileTagBlacklist, layoutTileTags, type TagBlacklist } from "refr/lib
 import type { GridMenuActions } from "./file-menu";
 import { moveQueueItemTo } from "refr/lib/queue-order";
 import { thumbUrl } from "refr/lib/thumbs";
+import { videoPreviewScheduler } from "refr/lib/video-preview";
+import { VideoThumbPreview } from "./video-thumb";
 
 export type GridSource =
   | { kind: "files"; pathPrefix?: string; tag?: string; clusterId?: number; untaggedOnly?: boolean }
@@ -116,7 +118,11 @@ export function MediaGrid({
   const [layout, setLayout] = useState<Layout>(() => settings.data?.defaultThumbnailLayout ?? "horizontal");
   const [size, setSize] = useState<TileSize>(() => settings.data?.defaultThumbnailSize ?? "medium");
   const [showThumbnailTags, setShowThumbnailTags] = useState<boolean>(() => settings.data?.showThumbnailTags ?? true);
+  const animatedVideoThumbnails = settings.data?.animatedVideoThumbnails ?? true;
   const tagHoverPanel = settings.data?.thumbnailTagHoverPanel ?? true;
+  useEffect(() => {
+    if (animatedVideoThumbnails) videoPreviewScheduler.clearFailures();
+  }, [animatedVideoThumbnails]);
   const tagBlacklist = useMemo(
     () => compileTagBlacklist(settings.data?.thumbnailTagExclude),
     [settings.data?.thumbnailTagExclude],
@@ -1113,6 +1119,9 @@ export function MediaGrid({
           onKeyUp={(e) => e.key === " " && e.preventDefault()}
         >
           <ThumbImg id={f.id} />
+          {f.mediaType === "video" && animatedVideoThumbnails && (
+            <VideoThumbPreview id={f.id} scrollRootRef={scrollRef} paused={Boolean(viewerId)} />
+          )}
           <span className="ovl" />
           {tagBadges && showThumbnailTags && (
             <TileTags

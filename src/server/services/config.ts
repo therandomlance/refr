@@ -48,6 +48,7 @@ const configObject = z.object({
     .default("03:00"),
   defaultThumbnailSize: z.enum(["small", "medium", "large"]).default("medium"),
   defaultThumbnailLayout: z.enum(["horizontal", "vertical", "square"]).default("horizontal"),
+  animatedVideoThumbnails: z.boolean().default(true),
   showThumbnailTags: z.boolean().default(true),
   thumbnailTagHoverPanel: z.boolean().default(true),
   /** Tags (and their descendants) hidden from thumbnail pill rows (still shown in the hover panel). */

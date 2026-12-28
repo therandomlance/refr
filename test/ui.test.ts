@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, showThumbnailTags: undefined as boolean | undefined, thumbnailTagHoverPanel: undefined as boolean | undefined, thumbnailTagExclude: undefined as string[] | undefined, customTags: undefined as string[] | undefined, customWidth: undefined as number | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
+const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, animatedVideoThumbnails: undefined as boolean | undefined, mediaType: "image" as "image" | "video", showThumbnailTags: undefined as boolean | undefined, thumbnailTagHoverPanel: undefined as boolean | undefined, thumbnailTagExclude: undefined as string[] | undefined, customTags: undefined as string[] | undefined, customWidth: undefined as number | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
 // Capture the rendered control to exercise its async handler without a DOM dependency.
 vi.mock("react/jsx-dev-runtime", async (original) => {
   const runtime = await original<typeof import("react/jsx-dev-runtime")>();
@@ -39,7 +39,7 @@ vi.mock("@tanstack/react-virtual", () => ({
   },
 }));
 vi.mock("refr/trpc/react", () => {
-  const makeFile = () => ({ id: "ui1", mediaType: "image", width: state.customWidth ?? 100, height: 100, duration: null, mtime: 0, tags: state.customTags ?? ["reference/pose"] });
+  const makeFile = () => ({ id: "ui1", mediaType: state.mediaType, width: state.customWidth ?? 100, height: 100, duration: state.mediaType === "video" ? 10 : null, mtime: 0, tags: state.customTags ?? ["reference/pose"] });
   const query = () => {
     const file = makeFile();
     return {
@@ -65,7 +65,7 @@ vi.mock("refr/trpc/react", () => {
     },
     files: { list: { useQuery: query, useInfiniteQuery: query }, timeline: { useQuery: timeline }, setFavorite: { useMutation: mutation } },
     search: { query: { useInfiniteQuery: (_input: unknown, options: { staleTime?: string }) => { state.searchOptions = options; return query(); } }, timeline: { useQuery: timeline } },
-    settings: { get: { useQuery: () => ({ data: (state.defaultLayout !== undefined || state.showThumbnailTags !== undefined || state.thumbnailTagHoverPanel !== undefined || state.thumbnailTagExclude !== undefined) ? { ...(state.defaultLayout ? { defaultThumbnailLayout: state.defaultLayout } : {}), ...(state.showThumbnailTags !== undefined ? { showThumbnailTags: state.showThumbnailTags } : {}), ...(state.thumbnailTagHoverPanel !== undefined ? { thumbnailTagHoverPanel: state.thumbnailTagHoverPanel } : {}), ...(state.thumbnailTagExclude !== undefined ? { thumbnailTagExclude: state.thumbnailTagExclude } : {}) } : undefined }) }, patch: { useMutation: () => ({ isPending: false, mutate: state.patchSettings }) } },
+    settings: { get: { useQuery: () => ({ data: (state.defaultLayout !== undefined || state.animatedVideoThumbnails !== undefined || state.showThumbnailTags !== undefined || state.thumbnailTagHoverPanel !== undefined || state.thumbnailTagExclude !== undefined) ? { ...(state.defaultLayout ? { defaultThumbnailLayout: state.defaultLayout } : {}), ...(state.animatedVideoThumbnails !== undefined ? { animatedVideoThumbnails: state.animatedVideoThumbnails } : {}), ...(state.showThumbnailTags !== undefined ? { showThumbnailTags: state.showThumbnailTags } : {}), ...(state.thumbnailTagHoverPanel !== undefined ? { thumbnailTagHoverPanel: state.thumbnailTagHoverPanel } : {}), ...(state.thumbnailTagExclude !== undefined ? { thumbnailTagExclude: state.thumbnailTagExclude } : {}) } : undefined }) }, patch: { useMutation: () => ({ isPending: false, mutate: state.patchSettings }) } },
     tags: {
       forFiles: { useQuery: (_input: unknown, options?: { enabled?: boolean }) => { state.tagQueryEnabled.push(options?.enabled ?? true); return { data: [] }; } },
       setTags: { useMutation: mutation },
@@ -366,5 +366,29 @@ it("renders cropped square thumbnails when selected and transitions automaticall
     state.extraFiles = false;
     state.narrow = false;
     state.defaultLayout = undefined;
+  }
+});
+
+it("mounts animated video thumbnail previews on video tiles only when enabled", () => {
+  const render = () =>
+    renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1"] },
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+  try {
+    state.mediaType = "image";
+    state.animatedVideoThumbnails = true;
+    expect(render()).not.toContain("video-thumb-sentinel");
+
+    state.mediaType = "video";
+    state.animatedVideoThumbnails = undefined; // default on
+    expect(render()).toContain("video-thumb-sentinel");
+
+    state.animatedVideoThumbnails = false;
+    expect(render()).not.toContain("video-thumb-sentinel");
+  } finally {
+    state.mediaType = "image";
+    state.animatedVideoThumbnails = undefined;
   }
 });

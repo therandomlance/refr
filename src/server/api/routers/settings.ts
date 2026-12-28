@@ -32,6 +32,7 @@ export const settingsRouter = createTRPCRouter({
           scanTime: z.string().regex(/^\d{2}:\d{2}$/).nullable(),
           defaultThumbnailSize: z.enum(["small", "medium", "large"]),
           defaultThumbnailLayout: z.enum(["horizontal", "vertical", "square"]),
+          animatedVideoThumbnails: z.boolean(),
           showThumbnailTags: z.boolean(),
           thumbnailTagHoverPanel: z.boolean(),
           thumbnailTagExclude: z.array(z.string()),
