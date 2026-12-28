@@ -10,7 +10,7 @@ const rulesInput = z.object({
   folderImplications: z.record(z.string(), z.array(z.string())).default({}),
 });
 
-/** Tag aliases + implications (data/tag-rules.json), edited on Tagging → Rules. */
+/** Tag aliases + implications (data/tag-rules.json), edited on Settings → Tag rules. */
 export const tagRulesRouter = createTRPCRouter({
   get: protectedProcedure.query(() => getRules()),
 

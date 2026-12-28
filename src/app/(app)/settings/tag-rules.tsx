@@ -8,6 +8,7 @@ import { Hint } from "refr/app/_components/hint";
 import { TagInput } from "refr/app/_components/tag-input";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
 import { normalize } from "refr/lib/tag-names";
+import { Highlight } from "./highlight";
 import {
   addFolderImplication,
   addImplication,
@@ -357,7 +358,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
     : "";
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="tag-rules-studio">
       <div className="tag-rules-toolbar">
         <div className="seg" role="tablist" aria-label="Tag rule type">
           <button
@@ -367,7 +368,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
             className={isImp ? "on" : ""}
             onClick={() => switchTab("implications")}
           >
-            Implications
+            <Highlight text="Implications" />
             <span className="ml-1.5 text-[11px] tabular-nums text-fg-subtle">{impGroupsAll.length}</span>
           </button>
           <button
@@ -377,7 +378,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
             className={!isImp ? "on" : ""}
             onClick={() => switchTab("aliases")}
           >
-            Aliases
+            <Highlight text="Aliases" />
             <span className="ml-1.5 text-[11px] tabular-nums text-fg-subtle">{aliasTotal}</span>
           </button>
         </div>
@@ -385,10 +386,17 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
         <div className="tag-rules-search">
           <Icon name="search" size={14} />
           <input
-            type="text"
+            type="search"
             className="input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            data-1p-ignore="true"
+            data-lpignore="true"
+            data-bwignore="true"
             placeholder={isImp ? "Filter tags or folders…" : "Filter…"}
             aria-label="Filter tag rules"
           />
@@ -410,7 +418,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
         <div className="tag-rules-targets">
           <div className="tag-rules-pane-head">
             <span className="tag-rules-pane-title">
-              {isImp ? "Implied tag" : "Target tag"}
+              <Highlight text={isImp ? "Implied tag" : "Target tag"} />
               <Hint
                 text={
                   isImp
@@ -497,7 +505,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
         <div className="tag-rules-sources">
           <div className="tag-rules-pane-head">
             <span className="tag-rules-pane-title">
-              {active ? <TagPath tag={active.target} /> : isImp ? "Triggers" : "Shorthands"}
+              {active ? <TagPath tag={active.target} /> : <Highlight text={isImp ? "Triggers" : "Shorthands"} />}
             </span>
             {paneMeta && <span className="tag-rules-pane-meta">{paneMeta}</span>}
           </div>
@@ -587,7 +595,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
                         <>
                           <div className="tag-rules-subhead">
                             <Icon name="folder" size={12} />
-                            <span>Folders</span>
+                            <span><Highlight text="Folders" /></span>
                             <span className="tag-rules-subhead-count">{active.folders.length}</span>
                           </div>
                           {active.folders.map((folder) => (
@@ -627,7 +635,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
                           {active.folders.length > 0 && (
                             <div className="tag-rules-subhead">
                               <Icon name="tag" size={12} />
-                              <span>Tags</span>
+                              <span><Highlight text="Tags" /></span>
                               <span className="tag-rules-subhead-count">{active.items.length}</span>
                             </div>
                           )}
@@ -696,7 +704,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
           disabled={apply.isPending || !hasAnyRules}
           onClick={() => setConfirmApply(true)}
         >
-          {apply.isPending ? "Applying…" : "Apply to existing files"}
+          {apply.isPending ? "Applying…" : <Highlight text="Apply to existing files" />}
         </button>
       </div>
 

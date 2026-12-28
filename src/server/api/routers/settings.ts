@@ -8,6 +8,7 @@ import { cancelScan, scanNow, scanStatus } from "refr/server/services/scanner";
 import { thumbStatus } from "refr/server/services/thumbs";
 import { colorStatus } from "refr/server/services/colors";
 import { listSnapshots, snapshotDb } from "refr/server/services/backup";
+import { getCatalogStats } from "refr/server/services/stats";
 import { enqueueTagVectors, onModelConfigChange } from "refr/server/services/ml";
 import { TAG_MODEL_MODES } from "refr/lib/ml-models";
 
@@ -85,6 +86,7 @@ export const settingsRouter = createTRPCRouter({
 
   thumbStatus: protectedProcedure.query(() => thumbStatus()),
   colorStatus: protectedProcedure.query(() => colorStatus()),
+  stats: protectedProcedure.query(() => getCatalogStats()),
 
   setPassword: protectedProcedure
     .input(z.object({ current: z.string().optional(), next: z.string().min(1) }))

@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
 import { ConfirmDialog } from "refr/app/_components/dialog";
 import { useActionFeedback } from "refr/app/_components/action-feedback";
+import { SidePanel } from "refr/app/_components/side-panel";
 import { THEMES, ACCENTS, DENSITIES, type Theme, type Accent, type Density } from "refr/lib/themes";
 import { DEFAULT_NAV_CONFIG, normalizeNavConfig, reorderNavPage, resolveAllNavPages, type NavConfig, type NavPageId } from "refr/lib/nav";
 import { useMobileChrome } from "refr/app/_components/mobile-chrome";
@@ -16,30 +17,22 @@ import {
   type MlModelPreset,
   type TagModelMode,
 } from "refr/lib/ml-models";
+import {
+  SETTINGS_SECTIONS,
+  filterSettingsSections,
+  resolveSettingsHash,
+  type SettingsGroupLabel,
+  type SettingsSectionId,
+} from "refr/lib/settings-search";
 import { Icon } from "refr/app/_components/icon";
 import { Hint } from "refr/app/_components/hint";
 import { TagInput } from "refr/app/_components/tag-input";
 import { normalize } from "refr/lib/tag-names";
 import { TagRulesEditor } from "./tag-rules";
+import { StatsPanel } from "./stats";
+import { Highlight, SelectOptionMatches, SettingsSearchProvider } from "./highlight";
 
-const SECTIONS = [
-  ["libraries", "Libraries"],
-  ["timeline", "Timeline"],
-  ["tags", "Tags"],
-  ["workspace", "Workspace"],
-  ["services", "Services & security"],
-  ["backup", "Backup"],
-  ["maintenance", "Maintenance"],
-] as const;
-
-function jumpTo(id: string, behavior: ScrollBehavior) {
-  const el = document.getElementById(id);
-  const scroller = el?.closest<HTMLElement>("[data-settings-scroller]");
-  if (!el || !scroller) return;
-  const margin = parseFloat(getComputedStyle(el).scrollMarginTop) || 0;
-  const top = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - margin;
-  scroller.scrollTo({ top, behavior });
-}
+const GROUP_ORDER: readonly SettingsGroupLabel[] = ["Catalog", "Organization", "Interface", "System"];
 
 export default function SettingsPage() {
   const settings = api.settings.get.useQuery();
@@ -56,154 +49,434 @@ export default function SettingsPage() {
     },
   });
 
-  // Scroll the page's own scroller instead of using native #hash jumps: those scroll
-  // every ancestor (including the overflow-hidden app shell) and push the rail off-screen.
-  const loaded = !!settings.data;
+  const [section, setSection] = useState<SettingsSectionId>("libraries");
+  const [pendingAnchor, setPendingAnchor] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  // Sync section from URL hash on mount and hashchange (preserving deep links like /settings#services).
   useEffect(() => {
-    if (loaded && location.hash) jumpTo(location.hash.slice(1), "instant");
-  }, [loaded]);
+    const syncFromHash = () => {
+      const { section: nextSection, anchorId } = resolveSettingsHash(location.hash);
+      setSection(nextSection);
+      setPendingAnchor(anchorId ?? null);
+    };
+    syncFromHash();
+    window.addEventListener("hashchange", syncFromHash);
+    return () => window.removeEventListener("hashchange", syncFromHash);
+  }, []);
+
+  const filtered = useMemo(() => filterSettingsSections(searchQuery), [searchQuery]);
+  const isSearching = searchQuery.trim().length > 0;
+
+  // When searching, auto-switch to the first matching section if the current one has no matches.
+  const activeSection: SettingsSectionId | null = useMemo(() => {
+    if (filtered.length === 0) return null;
+    if (filtered.some((m) => m.section.id === section)) return section;
+    return filtered[0]!.section.id;
+  }, [filtered, section]);
+
+  const activeMeta = useMemo(
+    () => (activeSection ? SETTINGS_SECTIONS.find((m) => m.id === activeSection) ?? null : null),
+    [activeSection],
+  );
+
+  // Scroll to hash anchor (e.g. #maintenance or #sessions) when arriving via deep link.
+  useEffect(() => {
+    if (!pendingAnchor || !settings.data) return;
+    const el = document.getElementById(pendingAnchor);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      setPendingAnchor(null);
+    }
+  }, [pendingAnchor, activeSection, settings.data]);
+
+  // When searching, scroll the first highlighted match inside the active pane into view.
+  useEffect(() => {
+    if (!isSearching || !activeSection) return;
+    const raf = requestAnimationFrame(() => {
+      const mark = contentRef.current?.querySelector<HTMLElement>("mark.settings-highlight");
+      mark?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [searchQuery, activeSection, isSearching]);
+
+  const selectSection = (id: SettingsSectionId) => {
+    setSection(id);
+    setPendingAnchor(null);
+    history.replaceState(null, "", `#${id}`);
+    contentRef.current?.scrollTo({ top: 0, behavior: "instant" });
+  };
 
   if (!settings.data) return <p className="p-6 text-sm text-fg-subtle">Loading…</p>;
   const s = settings.data;
-
   const save = (p: Parameters<typeof patch.mutate>[0]) => patch.mutate(p);
 
+  const libraryAliases = s.libraries.flatMap((l) => (l.alias ? [l.alias.toLowerCase()] : []));
+  const isFullBleed = activeSection === "tags";
+
   return (
-    <div
-      data-settings-scroller
-      className="scroll-thin flex-1 overflow-y-auto p-3 sm:p-6"
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
-      }}
-    >
-      <header className="page-header page-header-inset"><div><h1>Settings</h1></div></header>
-      <div className="settings-layout">
-      <nav className="settings-nav" aria-label="Settings sections">
-        {SECTIONS.map(([id, label]) => (
-          <a
-            key={id}
-            href={`#${id}`}
-            onClick={(e) => {
-              e.preventDefault();
-              history.replaceState(null, "", `#${id}`);
-              jumpTo(id, "smooth");
-            }}
-          >
-            {label}
-          </a>
-        ))}
-      </nav>
-      <div className="flex min-w-0 flex-col gap-6">
-        <div className="settings-group" id="libraries"><h2>Libraries</h2>
-        <Section title="Library paths" hint="Libraries are read-only. Removing a path keeps its files in the database until they vanish or you purge.">
-          <LibraryList values={s.libraries} onChange={(libraries) => save({ libraries })} />
-        </Section>
-
-        <Section title="Scanning">
-          <ScanControls scanTime={s.scanTime} onTimeChange={(scanTime) => save({ scanTime })} />
-        </Section>
-
-        <Section title="Background activity">
-          <BackgroundStatus />
-        </Section>
-        </div>
-
-        <div className="settings-group" id="timeline"><h2>Timeline</h2>
-        <TimelineExclusions
-          value={s.timelineExclude}
-          aliases={s.libraries.flatMap((l) => (l.alias ? [l.alias.toLowerCase()] : []))}
-          onChange={(timelineExclude) => save({ timelineExclude })}
-        />
-        </div>
-
-        <div className="settings-group" id="tags"><h2>Tags</h2>
-          <TagRulesEditor aliases={s.libraries.flatMap((l) => (l.alias ? [l.alias.toLowerCase()] : []))} />
-        </div>
-
-        <div className="settings-group" id="workspace"><h2>Workspace</h2>
-        <Section title="Appearance">
-          <AppearanceControls theme={s.theme} accent={s.accent} density={s.density} />
-          <label className="mt-5 flex flex-wrap items-center gap-2 text-sm">
-            Default thumbnail size
-            <select
-              className="input max-w-full min-w-0"
-              value={s.defaultThumbnailSize}
-              onChange={(e) => save({ defaultThumbnailSize: e.target.value as "small" | "medium" | "large" })}
+    <SettingsSearchProvider query={searchQuery}>
+      <div className="flex min-h-0 flex-1">
+        <SidePanel title="Settings">
+          <div className="settings-sidebar-body">
+            <form
+              role="search"
+              autoComplete="off"
+              className="settings-sidebar-search"
+              onSubmit={(e) => e.preventDefault()}
             >
-              <option value="small">Small</option>
-              <option value="medium">Medium</option>
-              <option value="large">Large</option>
-            </select>
-          </label>
-          <label className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-            Default thumbnail layout
-            <select
-              className="input max-w-full min-w-0"
-              value={s.defaultThumbnailLayout}
-              onChange={(e) => save({ defaultThumbnailLayout: e.target.value as "horizontal" | "vertical" | "square" })}
-            >
-              <option value="horizontal">Rows (full)</option>
-              <option value="vertical">Columns (full)</option>
-              <option value="square">Square (cropped)</option>
-            </select>
-          </label>
-          <label className="mt-2 flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={s.skipTagRemoveConfirm}
-              onChange={(e) => save({ skipTagRemoveConfirm: e.target.checked })}
-            />
-            Skip confirmation when removing tags
-          </label>
-        </Section>
+              <Icon name="search" size={14} />
+              <input
+                type="search"
+                name="settings-filter"
+                className="input"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && searchQuery) {
+                    e.stopPropagation();
+                    setSearchQuery("");
+                  }
+                }}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+                data-bwignore="true"
+                data-form-type="other"
+                placeholder="Search settings…"
+                aria-label="Search settings"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="settings-sidebar-search-clear"
+                  aria-label="Clear search"
+                  onClick={() => setSearchQuery("")}
+                >
+                  <Icon name="close" size={13} />
+                </button>
+              )}
+            </form>
 
-        <Section title="Navigation" hint="Reorder pages in the sidebar and mobile bar, or hide pages you don’t use. On mobile, the first four visible pages appear in the bottom bar.">
-          <NavigationControls value={s.nav} onChange={(nav) => save({ nav })} />
-        </Section>
+            <nav className="settings-sidebar-nav" aria-label="Settings sections">
+              {filtered.length === 0 ? (
+                <p className="px-2 py-4 text-xs text-fg-subtle">No matching settings.</p>
+              ) : (
+                GROUP_ORDER.map((group) => {
+                  const items = filtered.filter((m) => m.section.group === group);
+                  if (items.length === 0) return null;
+                  return (
+                    <div key={group} className="settings-sidebar-group">
+                      <div className="settings-sidebar-group-label">
+                        <Highlight text={group} />
+                      </div>
+                      {items.map(({ section: meta, matchCount }) => {
+                        const selected = activeSection === meta.id;
+                        return (
+                          <button
+                            key={meta.id}
+                            type="button"
+                            data-close-drawer="true"
+                            className={`settings-sidebar-item ${selected ? "on" : ""}`}
+                            aria-current={selected ? "page" : undefined}
+                            onClick={() => selectSection(meta.id)}
+                          >
+                            <Icon name={meta.icon} size={16} />
+                            <span className="settings-sidebar-label">
+                              <Highlight text={meta.label} />
+                            </span>
+                            {isSearching && (
+                              <span className="settings-sidebar-meta">
+                                <span className="settings-match-pill" title={`${matchCount} matching entries`}>
+                                  {matchCount}
+                                </span>
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })
+              )}
+            </nav>
+          </div>
+        </SidePanel>
 
-        <Section title="Send-to destinations" hint="Existing filenames are skipped, never overwritten or renamed.">
-          <DestinationList values={s.sendToPaths} onChange={(sendToPaths) => save({ sendToPaths })} />
-        </Section>
+        <main data-chrome-static className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {activeMeta ? (
+            <>
+              <header className="page-header settings-page-header">
+                <div>
+                  <h1>
+                    <Highlight text={activeMeta.title} />
+                  </h1>
+                </div>
+                {activeSection === "stats" && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => void utils.settings.stats.invalidate()}
+                  >
+                    Refresh
+                  </button>
+                )}
+              </header>
 
-        <section>
-          <label className="flex flex-wrap items-center gap-2 text-sm">
-            Session history per template
-            <input
-              className="input w-24"
-              type="number"
-              inputMode="numeric"
-              min={1}
-              defaultValue={s.sessionHistoryCap}
-              onBlur={(e) => save({ sessionHistoryCap: Math.max(1, Number(e.target.value) || 1000) })}
-            />
-          </label>
-        </section>
+              <div
+                ref={contentRef}
+                data-settings-scroller
+                className={
+                  isFullBleed
+                    ? "settings-pane-full"
+                    : "scroll-thin flex-1 overflow-y-auto px-4 pt-3 pb-8 sm:px-7"
+                }
+                onScroll={
+                  isFullBleed
+                    ? undefined
+                    : (e) => {
+                        const el = e.currentTarget;
+                        mobileChrome.reportScroll(el.scrollTop, el.clientHeight, el.scrollHeight);
+                      }
+                }
+              >
+                {activeSection === "libraries" && (
+                  <div className="settings-stack">
+                    <SettingsCard
+                      title="Library paths"
+                      hint="Libraries are read-only. Removing a path keeps its files in the database until they vanish or you purge."
+                    >
+                      <LibraryList values={s.libraries} onChange={(libraries) => save({ libraries })} />
+                    </SettingsCard>
 
-        </div>
-        <div className="settings-group" id="services"><h2>Services & security</h2>
-        <Section title="Password">
-          <PasswordControls hasPassword={s.hasPassword} />
-        </Section>
+                    <SettingsCard title="Scanning">
+                      <ScanControls scanTime={s.scanTime} onTimeChange={(scanTime) => save({ scanTime })} />
+                    </SettingsCard>
 
-        <Section title="Semantic search (CLIP)">
-          <MlControls ml={s.ml} />
-        </Section>
-        </div>
-        <div className="settings-group" id="backup"><h2>Backup</h2>
-        <Section title="Tags and notes" hint="Tags, favorites, sources and notes live only in the database. Export them as a .jsonl file; importing merges a file back in (matched by content, then path) and only ever adds.">
-          <TagExportControls />
-        </Section>
-        <Section title="Database snapshots">
-          <SnapshotControls enabled={s.backup.enabled} keep={s.backup.keep} onChange={(backup) => save({ backup })} />
-        </Section>
-        </div>
-        <div className="settings-group" id="maintenance"><h2>Maintenance</h2>
-          <MaintenanceControls />
-        </div>
+                    <SettingsCard title="Background activity">
+                      <BackgroundStatus />
+                    </SettingsCard>
+                  </div>
+                )}
+
+                {activeSection === "timeline" && (
+                  <div className="settings-stack">
+                    <TimelineExclusions
+                      value={s.timelineExclude}
+                      aliases={libraryAliases}
+                      onChange={(timelineExclude) => save({ timelineExclude })}
+                    />
+                  </div>
+                )}
+
+                {activeSection === "stats" && (
+                  <StatsPanel onOpenTagRules={() => selectSection("tags")} />
+                )}
+
+                {activeSection === "tags" && (
+                  <div className="settings-tags-canvas">
+                    <TagRulesEditor aliases={libraryAliases} />
+                  </div>
+                )}
+
+                {activeSection === "appearance" && (
+                  <div className="settings-stack">
+                    <SettingsCard title="Theme, accent & density">
+                      <AppearanceControls theme={s.theme} accent={s.accent} density={s.density} />
+                    </SettingsCard>
+
+                    <SettingsCard title="Gallery defaults">
+                      <div className="flex flex-col gap-3">
+                        <div className="flex flex-col gap-1">
+                          <label className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                            <span>
+                              <Highlight text="Default thumbnail size" />
+                            </span>
+                            <select
+                              className="input max-w-full min-w-0"
+                              value={s.defaultThumbnailSize}
+                              onChange={(e) => save({ defaultThumbnailSize: e.target.value as "small" | "medium" | "large" })}
+                            >
+                              <option value="small">Small</option>
+                              <option value="medium">Medium</option>
+                              <option value="large">Large</option>
+                            </select>
+                          </label>
+                          <SelectOptionMatches options={["Small", "Medium", "Large"]} />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <label className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                            <span>
+                              <Highlight text="Default thumbnail layout" />
+                            </span>
+                            <select
+                              className="input max-w-full min-w-0"
+                              value={s.defaultThumbnailLayout}
+                              onChange={(e) =>
+                                save({ defaultThumbnailLayout: e.target.value as "horizontal" | "vertical" | "square" })
+                              }
+                            >
+                              <option value="horizontal">Rows (full)</option>
+                              <option value="vertical">Columns (full)</option>
+                              <option value="square">Square (cropped)</option>
+                            </select>
+                          </label>
+                          <SelectOptionMatches options={["Rows (full)", "Columns (full)", "Square (cropped)"]} />
+                        </div>
+                        <label className="mt-1 flex items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={s.skipTagRemoveConfirm}
+                            onChange={(e) => save({ skipTagRemoveConfirm: e.target.checked })}
+                          />
+                          <span>
+                            <Highlight text="Skip confirmation when removing tags" />
+                          </span>
+                        </label>
+                      </div>
+                    </SettingsCard>
+                  </div>
+                )}
+
+                {activeSection === "navigation" && (
+                  <div className="settings-stack">
+                    <SettingsCard
+                      title="Tab order"
+                      hint="Reorder pages in the sidebar and mobile bar, or hide pages you don’t use. On mobile, the first four visible pages appear in the bottom bar."
+                    >
+                      <NavigationControls value={s.nav} onChange={(nav) => save({ nav })} />
+                    </SettingsCard>
+                  </div>
+                )}
+
+                {activeSection === "workflow" && (
+                  <div className="settings-stack">
+                    <SettingsCard
+                      id="send-to"
+                      title="Send-to destinations"
+                      hint="Existing filenames are skipped, never overwritten or renamed."
+                    >
+                      <DestinationList values={s.sendToPaths} onChange={(sendToPaths) => save({ sendToPaths })} />
+                    </SettingsCard>
+
+                    <SettingsCard id="sessions" title="Sessions">
+                      <label className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                        <span>
+                          <Highlight text="Session history per template" />
+                        </span>
+                        <input
+                          className="input w-24"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          defaultValue={s.sessionHistoryCap}
+                          onBlur={(e) => save({ sessionHistoryCap: Math.max(1, Number(e.target.value) || 1000) })}
+                        />
+                      </label>
+                    </SettingsCard>
+                  </div>
+                )}
+
+                {activeSection === "ml" && (
+                  <div className="settings-stack">
+                    <SettingsCard title="Semantic search (CLIP)">
+                      <MlControls ml={s.ml} />
+                    </SettingsCard>
+                  </div>
+                )}
+
+                {activeSection === "security" && (
+                  <div className="settings-stack">
+                    <SettingsCard title="Password">
+                      <PasswordControls hasPassword={s.hasPassword} />
+                    </SettingsCard>
+                  </div>
+                )}
+
+                {activeSection === "backup" && (
+                  <div className="settings-stack">
+                    <SettingsCard id="backup" title="Backup">
+                      <SubSection
+                        title="Tags and notes"
+                        hint="Tags, favorites, sources and notes live only in the database. Export them as a .jsonl file; importing merges a file back in (matched by content, then path) and only ever adds."
+                      >
+                        <TagExportControls />
+                      </SubSection>
+                      <SubSection title="Database snapshots">
+                        <SnapshotControls
+                          enabled={s.backup.enabled}
+                          keep={s.backup.keep}
+                          onChange={(backup) => save({ backup })}
+                        />
+                      </SubSection>
+                    </SettingsCard>
+
+                    <SettingsCard id="maintenance" title="Maintenance">
+                      <MaintenanceControls />
+                    </SettingsCard>
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="empty-state flex-1">
+              <p>No settings match &ldquo;{searchQuery}&rdquo;.</p>
+              <button type="button" className="btn sm mt-2" onClick={() => setSearchQuery("")}>
+                Clear search
+              </button>
+            </div>
+          )}
+        </main>
       </div>
+    </SettingsSearchProvider>
+  );
+}
+
+function SettingsCard({
+  id,
+  title,
+  hint,
+  children,
+}: {
+  id?: string;
+  title: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="settings-group" id={id}>
+      <div className="settings-card-head">
+        <h2>
+          <Highlight text={title} />
+          {hint && <Hint text={hint} />}
+        </h2>
       </div>
+      {children}
     </div>
+  );
+}
+
+function SubSection({
+  title,
+  hint,
+  children,
+}: {
+  title: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="settings-subsection">
+      <h3 className="mb-3 text-[13px] font-semibold text-fg-muted">
+        <Highlight text={title} />
+        {hint && <Hint text={hint} />}
+      </h3>
+      {children}
+    </section>
   );
 }
 
@@ -231,7 +504,9 @@ function AppearanceControls({ theme, accent, density }: { theme: Theme; accent: 
   return (
     <div className="flex flex-col gap-5">
       <fieldset>
-        <legend className="mb-2 text-xs text-fg-subtle">Theme</legend>
+        <legend className="mb-2 text-xs text-fg-subtle">
+          <Highlight text="Theme" />
+        </legend>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           {THEMES.map((t) => (
             <button
@@ -251,7 +526,9 @@ function AppearanceControls({ theme, accent, density }: { theme: Theme; accent: 
               </div>
               <div className="mt-2 px-1 pb-0.5">
                 <div className="flex items-center justify-between text-xs font-medium capitalize">
-                  <span>{t}</span>
+                  <span>
+                    <Highlight text={t} />
+                  </span>
                   {theme === t && <span className="text-accent"><Icon name="check" size={14} /></span>}
                 </div>
               </div>
@@ -260,7 +537,9 @@ function AppearanceControls({ theme, accent, density }: { theme: Theme; accent: 
         </div>
       </fieldset>
       <fieldset>
-        <legend className="mb-2 text-xs text-fg-subtle">Accent</legend>
+        <legend className="mb-2 text-xs text-fg-subtle">
+          <Highlight text="Accent" />
+        </legend>
         <div className="accent-swatches">
           {ACCENTS.map((a) => (
             <button
@@ -278,9 +557,12 @@ function AppearanceControls({ theme, accent, density }: { theme: Theme; accent: 
             </button>
           ))}
         </div>
+        <SelectOptionMatches options={ACCENTS} />
       </fieldset>
       <fieldset>
-        <legend className="mb-2 text-xs text-fg-subtle">Density</legend>
+        <legend className="mb-2 text-xs text-fg-subtle">
+          <Highlight text="Density" />
+        </legend>
         <div className="seg" role="group" aria-label="Density" title="Spacing between thumbnails, row height, and corner rounding">
           {DENSITIES.map((d) => (
             <button
@@ -290,7 +572,7 @@ function AppearanceControls({ theme, accent, density }: { theme: Theme; accent: 
               disabled={patch.isPending}
               onClick={() => apply("density", d, density)}
             >
-              {d}
+              <Highlight text={d} />
             </button>
           ))}
         </div>
@@ -359,7 +641,7 @@ function NavigationControls({ value, onChange }: { value: NavConfig; onChange: (
             <Icon name={p.icon} size={17} />
           </span>
           <span className={`min-w-0 flex-1 truncate font-medium ${p.hidden ? "text-fg-subtle line-through" : ""}`}>
-            {p.label}
+            <Highlight text={p.label} />
           </span>
           <div className="flex shrink-0 items-center gap-1">
             <button
@@ -399,23 +681,11 @@ function NavigationControls({ value, onChange }: { value: NavConfig; onChange: (
       {!isDefault && (
         <div className="mt-1">
           <button type="button" className="btn sm" onClick={() => onChange(DEFAULT_NAV_CONFIG)}>
-            Reset to default
+            <Highlight text="Reset to default" />
           </button>
         </div>
       )}
     </div>
-  );
-}
-
-function Section({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
-  return (
-    <section>
-      <h3 className="mb-3 text-[13px] font-semibold text-fg-muted">
-        {title}
-        {hint && <Hint text={hint} />}
-      </h3>
-      {children}
-    </section>
   );
 }
 
@@ -433,7 +703,7 @@ function DestinationList({ values, onChange }: { values: Destination[]; onChange
             e.preventDefault();
             const data = new FormData(e.currentTarget);
             const next = { path: (data.get("path") as string).trim(), alias: (data.get("alias") as string).trim() || undefined };
-            if (next.path) onChange(values.map((value, j) => j === i ? next : value));
+            if (next.path) onChange(values.map((value, j) => (j === i ? next : value)));
           }}
         >
           <input
@@ -452,19 +722,34 @@ function DestinationList({ values, onChange }: { values: Destination[]; onChange
             placeholder="alias"
             defaultValue={v.alias ?? ""}
           />
-          <button className="btn" type="submit">Save</button>
-          <button className="btn" type="button" aria-label={`Remove destination ${v.path}`} onClick={() => onChange(values.filter((_, j) => j !== i))}><Icon name="close" /></button>
+          <button className="btn" type="submit">
+            <Highlight text="Save" />
+          </button>
+          <button className="btn" type="button" aria-label={`Remove destination ${v.path}`} onClick={() => onChange(values.filter((_, j) => j !== i))}>
+            <Icon name="close" />
+          </button>
         </form>
       ))}
       <form
         className="flex gap-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (draft.trim()) { onChange([...values, { path: draft.trim() }]); setDraft(""); }
+          if (draft.trim()) {
+            onChange([...values, { path: draft.trim() }]);
+            setDraft("");
+          }
         }}
       >
-        <input className="input flex-1" aria-label="New destination path" placeholder="/absolute/path" value={draft} onChange={(e) => setDraft(e.target.value)} />
-        <button className="btn" type="submit">Add destination</button>
+        <input
+          className="input flex-1"
+          aria-label="New destination path"
+          placeholder="/absolute/path"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <button className="btn" type="submit">
+          <Highlight text="Add destination" />
+        </button>
       </form>
     </div>
   );
@@ -484,7 +769,7 @@ function LibraryList({
     <div className="flex flex-col gap-2">
       {values.map((v, i) => (
         <div key={i} className="flex flex-wrap items-center gap-2">
-          <code className="min-w-40 flex-1 overflow-hidden text-ellipsis rounded px-2 py-1 text-xs bg-fill">{v.path}</code>
+          <code className="min-w-40 flex-1 overflow-hidden text-ellipsis rounded bg-fill px-2 py-1 text-xs">{v.path}</code>
           <input
             className="input"
             style={{ width: 130, padding: "5px 8px" }}
@@ -496,18 +781,25 @@ function LibraryList({
               if (next !== v.alias) update(i, { alias: next });
             }}
           />
-          <button className="btn" aria-label={`Remove library ${v.path}`} onClick={() => onChange(values.filter((_, j) => j !== i))}><Icon name="close" /></button>
+          <button className="btn" aria-label={`Remove library ${v.path}`} onClick={() => onChange(values.filter((_, j) => j !== i))}>
+            <Icon name="close" />
+          </button>
         </div>
       ))}
       <form
         className="flex gap-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (draft.trim()) { onChange([...values, { path: draft.trim() }]); setDraft(""); }
+          if (draft.trim()) {
+            onChange([...values, { path: draft.trim() }]);
+            setDraft("");
+          }
         }}
       >
         <input className="input flex-1" placeholder="/absolute/path" value={draft} onChange={(e) => setDraft(e.target.value)} />
-        <button className="btn" type="submit">Add library path</button>
+        <button className="btn" type="submit">
+          <Highlight text="Add library path" />
+        </button>
       </form>
     </div>
   );
@@ -535,15 +827,26 @@ function TimelineExclusions({
 
   return (
     <>
-      <Section title="Excluded folders" hint="A whole library (its alias or root path) or any folder inside one. A file stays on the timeline if it also has a copy outside every excluded folder.">
+      <SettingsCard
+        title="Excluded folders"
+        hint="A whole library (its alias or root path) or any folder inside one. A file stays on the timeline if it also has a copy outside every excluded folder."
+      >
         <div className="flex flex-col gap-2">
           {value.paths.length > 0 && (
             <ul className="flex flex-col gap-1">
               {value.paths.map((p) => (
                 <li key={p} className="flex flex-wrap items-center gap-2">
-                  <code className="min-w-40 flex-1 overflow-hidden text-ellipsis rounded px-2 py-1 text-xs bg-fill">{p}</code>
-                  {unresolved(p) && <span className="text-xs text-danger" title="No library has this alias, so nothing is excluded">No such library</span>}
-                  <button className="btn" aria-label={`Show ${p} in the timeline again`} onClick={() => onChange({ ...value, paths: value.paths.filter((x) => x !== p) })}>
+                  <code className="min-w-40 flex-1 overflow-hidden text-ellipsis rounded bg-fill px-2 py-1 text-xs">{p}</code>
+                  {unresolved(p) && (
+                    <span className="text-xs text-danger" title="No library has this alias, so nothing is excluded">
+                      No such library
+                    </span>
+                  )}
+                  <button
+                    className="btn"
+                    aria-label={`Show ${p} in the timeline again`}
+                    onClick={() => onChange({ ...value, paths: value.paths.filter((x) => x !== p) })}
+                  >
                     <Icon name="close" />
                   </button>
                 </li>
@@ -558,9 +861,12 @@ function TimelineExclusions({
             />
           </div>
         </div>
-      </Section>
+      </SettingsCard>
 
-      <Section title="Excluded tags" hint="Files carrying one of these tags, or a tag beneath it, stay off the timeline. Tag aliases are followed.">
+      <SettingsCard
+        title="Excluded tags"
+        hint="Files carrying one of these tags, or a tag beneath it, stay off the timeline. Tag aliases are followed."
+      >
         <div className="flex flex-col gap-2">
           <div className="max-w-sm">
             <TagInput
@@ -576,25 +882,29 @@ function TimelineExclusions({
               {value.tags.map((t) => (
                 <span key={t} className="chip">
                   {t}
-                  <button className="x" aria-label={`Show ${t} in the timeline again`} onClick={() => onChange({ ...value, tags: value.tags.filter((x) => x !== t) })}>
+                  <button
+                    className="x"
+                    aria-label={`Show ${t} in the timeline again`}
+                    onClick={() => onChange({ ...value, tags: value.tags.filter((x) => x !== t) })}
+                  >
                     <Icon name="close" />
                   </button>
                 </span>
               ))}
             </div>
           ) : (
-            <p className="text-xs text-fg-subtle">No excluded tags.</p>
+            <p className="text-xs text-fg-subtle">
+              <Highlight text="No excluded tags." />
+            </p>
           )}
         </div>
-      </Section>
+      </SettingsCard>
     </>
   );
 }
 
 function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onTimeChange: (t: string | null) => void }) {
   const utils = api.useUtils();
-  // The mutation only kicks off the background job and returns immediately —
-  // suppress the generic "Done." and refetch status so polling picks it up.
   const scanNow = api.settings.scanNow.useMutation({
     meta: { customFeedback: true },
     onSuccess: () => {
@@ -626,7 +936,9 @@ function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onT
   return (
     <div className="flex flex-col gap-3">
       <label className="flex flex-wrap items-center gap-2 text-sm">
-        Nightly scan
+        <span>
+          <Highlight text="Nightly scan" />
+        </span>
         <select
           className="input"
           value={scanTime ?? "off"}
@@ -634,13 +946,15 @@ function ScanControls({ scanTime, onTimeChange }: { scanTime: string | null; onT
         >
           <option value="off">Off</option>
           {Array.from({ length: 24 }, (_, h) => (
-            <option key={h} value={`${String(h).padStart(2, "0")}:00`}>{String(h).padStart(2, "0")}:00</option>
+            <option key={h} value={`${String(h).padStart(2, "0")}:00`}>
+              {String(h).padStart(2, "0")}:00
+            </option>
           ))}
         </select>
       </label>
       <div className="flex flex-wrap items-center gap-3">
         <button className="btn" onClick={() => scanNow.mutate()} disabled={status.data?.running}>
-          {status.data?.running ? "Scanning…" : "Scan now"}
+          {status.data?.running ? "Scanning…" : <Highlight text="Scan now" />}
         </button>
         {status.data?.running && (
           <button
@@ -708,33 +1022,65 @@ function MaintenanceControls() {
   const [rebuildConfirm, setRebuildConfirm] = useState(false);
   return (
     <div className="maintenance-panel">
-      <div>
-        <button className="btn" onClick={() => setPurgeConfirm(true)} disabled={!orphans.data}>
-          Purge vanished files
+      <div className="maintenance-row">
+        <div>
+          <div className="text-sm font-medium text-fg">
+            <Highlight text="Purge vanished files" />
+          </div>
+          <div className="text-xs text-fg-subtle">
+            {orphans.data ?? 0} <Highlight text="files have no existing paths" />
+          </div>
+        </div>
+        <button className="btn sm" onClick={() => setPurgeConfirm(true)} disabled={!orphans.data}>
+          <Highlight text="Purge" />
         </button>
-        <span className="text-xs text-fg-subtle">
-          {orphans.data ?? 0} files have no existing paths
-        </span>
       </div>
-      <div>
-        <button className="btn" onClick={() => setExternalConfirm(true)} disabled={!external.data}>
-          Remove images outside libraries
+      <div className="maintenance-row">
+        <div>
+          <div className="text-sm font-medium text-fg">
+            <Highlight text="Remove images outside libraries" />
+          </div>
+          <div className="text-xs text-fg-subtle">
+            {external.data ?? 0} <Highlight text="images have no path in a current library" />
+          </div>
+        </div>
+        <button className="btn sm" onClick={() => setExternalConfirm(true)} disabled={!external.data}>
+          <Highlight text="Remove" />
         </button>
-        <span className="text-xs text-fg-subtle">
-          {external.data ?? 0} images have no path in a current library
-        </span>
       </div>
-      <div>
-        <button className="btn" onClick={() => setThumbsConfirm(true)}>Clear orphaned thumbnails</button>
-        <span className="text-xs text-fg-subtle">
-          {purgeThumbs.data !== undefined ? `Removed ${purgeThumbs.data} cached thumbnails` : "Deletes cached thumbnails with no matching image"}
-        </span>
+      <div className="maintenance-row">
+        <div>
+          <div className="text-sm font-medium text-fg">
+            <Highlight text="Clear orphaned thumbnails" />
+          </div>
+          <div className="text-xs text-fg-subtle">
+            {purgeThumbs.data !== undefined ? (
+              `Removed ${purgeThumbs.data} cached thumbnails`
+            ) : (
+              <Highlight text="Deletes cached thumbnails with no matching image" />
+            )}
+          </div>
+        </div>
+        <button className="btn sm" onClick={() => setThumbsConfirm(true)}>
+          <Highlight text="Clear" />
+        </button>
       </div>
-      <div>
-        <button className="btn" onClick={() => setRebuildConfirm(true)} disabled={rebuildThumbs.isPending}>Rebuild thumbnails</button>
-        <span className="text-xs text-fg-subtle">
-          {rebuildThumbs.isSuccess ? "Rebuilding thumbnails in the background" : "Re-reads photo orientation/dimensions and regenerates all thumbnails"}
-        </span>
+      <div className="maintenance-row">
+        <div>
+          <div className="text-sm font-medium text-fg">
+            <Highlight text="Rebuild thumbnails" />
+          </div>
+          <div className="text-xs text-fg-subtle">
+            {rebuildThumbs.isSuccess ? (
+              "Rebuilding thumbnails in the background"
+            ) : (
+              <Highlight text="Re-reads photo orientation/dimensions and regenerates all thumbnails" />
+            )}
+          </div>
+        </div>
+        <button className="btn sm" onClick={() => setRebuildConfirm(true)} disabled={rebuildThumbs.isPending}>
+          <Highlight text="Rebuild" />
+        </button>
       </div>
       {purgeConfirm && (
         <ConfirmDialog
@@ -820,12 +1166,19 @@ function BackgroundStatus() {
     rows.push({ label: "Visual groups", detail: `${clusters.data.percent}% — ${clusters.data.message ?? "building…"}` });
   }
   return (
-    <div className="rounded-lg p-3 text-xs card">
+    <div className="card rounded-lg p-3 text-xs">
       {rows.length === 0 ? (
-        <span className="text-fg-subtle">Idle</span>
+        <span className="text-fg-subtle">
+          <Highlight text="Idle" />
+        </span>
       ) : (
         rows.map((r) => (
-          <div key={r.label} className="kv"><span>{r.label}</span><b>{r.detail}</b></div>
+          <div key={r.label} className="kv">
+            <span>
+              <Highlight text={r.label} />
+            </span>
+            <b>{r.detail}</b>
+          </div>
         ))
       )}
     </div>
@@ -838,36 +1191,89 @@ function PasswordControls({ hasPassword }: { hasPassword: boolean }) {
   const utils = api.useUtils();
   const [msg, setMsg] = useState<string | null>(null);
   const setPw = api.settings.setPassword.useMutation({
-    onSuccess: () => { setMsg("Password updated"); setCurrent(""); setNext(""); void utils.settings.get.invalidate(); },
+    onSuccess: () => {
+      setMsg("Password updated");
+      setCurrent("");
+      setNext("");
+      void utils.settings.get.invalidate();
+    },
     onError: (e) => setMsg(e.message),
   });
   const clearPw = api.settings.clearPassword.useMutation({
-    onSuccess: () => { setMsg("Password cleared — app is open"); setCurrent(""); void utils.settings.get.invalidate(); },
+    onSuccess: () => {
+      setMsg("Password cleared — app is open");
+      setCurrent("");
+      void utils.settings.get.invalidate();
+    },
     onError: (e) => setMsg(e.message),
   });
   return (
-    <div className="flex max-w-sm flex-col gap-2">
+    <form
+      autoComplete="off"
+      className="flex max-w-sm flex-col gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (next) setPw.mutate({ current: current || undefined, next });
+      }}
+    >
+      {/* Keeps browser/password-manager username heuristics scoped to this form instead of autofilling the sidebar search bar. */}
+      <input
+        type="text"
+        name="username"
+        autoComplete="username"
+        value="refr"
+        readOnly
+        tabIndex={-1}
+        aria-hidden="true"
+        className="sr-only"
+      />
       {hasPassword && (
-        <input className="input" type="password" placeholder="Current password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+        <input
+          className="input"
+          type="password"
+          name="current-password"
+          autoComplete="current-password"
+          placeholder="Current password"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+        />
       )}
-      <input className="input" type="password" placeholder="New password" value={next} onChange={(e) => setNext(e.target.value)} />
+      <input
+        className="input"
+        type="password"
+        name="new-password"
+        autoComplete="new-password"
+        placeholder="New password"
+        value={next}
+        onChange={(e) => setNext(e.target.value)}
+      />
       <div className="flex gap-2">
-        <button className="btn" disabled={!next} onClick={() => setPw.mutate({ current: current || undefined, next })}>
-          {hasPassword ? "Change password" : "Set password"}
+        <button className="btn" type="submit" disabled={!next}>
+          <Highlight text={hasPassword ? "Change password" : "Set password"} />
         </button>
         {hasPassword && (
-          <button className="btn danger" onClick={() => clearPw.mutate({ current: current || undefined })}>Clear password</button>
+          <button
+            className="btn danger"
+            type="button"
+            onClick={() => clearPw.mutate({ current: current || undefined })}
+          >
+            <Highlight text="Clear password" />
+          </button>
         )}
       </div>
       {msg && <p className="text-xs text-fg-subtle">{msg}</p>}
-    </div>
+    </form>
   );
 }
 
 type MlSettings = {
-  enabled: boolean; port: number; model: string; pretrained: string;
+  enabled: boolean;
+  port: number;
+  model: string;
+  pretrained: string;
   tagModel: TagModelMode;
-  autoCluster: boolean; clusterStrictness: ClusterStrictness;
+  autoCluster: boolean;
+  clusterStrictness: ClusterStrictness;
 };
 
 function MlControls({ ml }: { ml: MlSettings }) {
@@ -936,18 +1342,36 @@ function MlControls({ ml }: { ml: MlSettings }) {
           checked={ml.enabled}
           onChange={(e) => setEnabled.mutate({ enabled: e.target.checked })}
         />
-        Enable semantic features (downloads several GB on first run)
+        <span>
+          <Highlight text="Enable semantic features (downloads several GB on first run)" />
+        </span>
       </label>
       {ml.enabled && st && (
-        <div className="rounded-lg p-3 text-xs card">
-          <div className="kv"><span>Status</span><b>{st.state}{st.error ? ` — ${st.error}` : ""}</b></div>
-          {st.device && <div className="kv"><span>Device</span><b>{st.device}</b></div>}
-          {st.model && <div className="kv"><span>Model</span><b>{st.model}</b></div>}
-          <div className="kv"><span>Embedded</span><b>{st.embedded} / {st.total}</b></div>
+        <div className="card rounded-lg p-3 text-xs">
+          <div className="kv">
+            <span><Highlight text="Status" /></span>
+            <b>{st.state}{st.error ? ` — ${st.error}` : ""}</b>
+          </div>
+          {st.device && (
+            <div className="kv">
+              <span><Highlight text="Device" /></span>
+              <b>{st.device}</b>
+            </div>
+          )}
+          {st.model && (
+            <div className="kv">
+              <span><Highlight text="Model" /></span>
+              <b>{st.model}</b>
+            </div>
+          )}
+          <div className="kv">
+            <span><Highlight text="Embedded" /></span>
+            <b>{st.embedded} / {st.total}</b>
+          </div>
           {st.tags?.shared && (
             <>
               <div className="kv">
-                <span>Suggestion model</span>
+                <span><Highlight text="Suggestion model" /></span>
                 <b>
                   {st.tags.shared.training
                     ? "training…"
@@ -961,7 +1385,7 @@ function MlControls({ ml }: { ml: MlSettings }) {
               )}
               {ml.tagModel === "graph" && (
                 <div className="kv">
-                  <span>Neighbor graph</span>
+                  <span><Highlight text="Neighbor graph" /></span>
                   <b>
                     {st.tags.shared.graphLoaded
                       ? `${st.tags.shared.graphFiles.toLocaleString()} files loaded`
@@ -973,7 +1397,7 @@ function MlControls({ ml }: { ml: MlSettings }) {
           )}
           {vg && (
             <div className="kv">
-              <span>Visual groups</span>
+              <span><Highlight text="Visual groups" /></span>
               <b>
                 {vgJob?.running
                   ? `building… ${vgJob.percent}%`
@@ -997,7 +1421,7 @@ function MlControls({ ml }: { ml: MlSettings }) {
         <>
           <div className="flex flex-col gap-1">
             <label className="flex flex-wrap items-center gap-2 text-sm">
-              CLIP model
+              <span><Highlight text="CLIP model" /></span>
               <select
                 className="input w-full max-w-full min-w-0 sm:w-auto"
                 title="Drop-in open_clip embedding model; switching restarts the sidecar and re-embeds in the background"
@@ -1025,12 +1449,14 @@ function MlControls({ ml }: { ml: MlSettings }) {
               </select>
             </label>
             {currentPreset && (
-              <p className="text-xs text-fg-subtle">{currentPreset.note}</p>
+              <p className="text-xs text-fg-subtle">
+                <Highlight text={currentPreset.note} />
+              </p>
             )}
           </div>
           <div className="flex flex-col gap-1">
             <label className="flex flex-wrap items-center gap-2 text-sm">
-              Suggestion mode
+              <span><Highlight text="Suggestion mode" /></span>
               <select
                 className="input w-full max-w-full min-w-0 sm:w-auto"
                 title="Controls how suggested images and tags are ranked"
@@ -1050,7 +1476,9 @@ function MlControls({ ml }: { ml: MlSettings }) {
               </select>
             </label>
             {currentTagOption && (
-              <p className="text-xs text-fg-subtle">{currentTagOption.description}</p>
+              <p className="text-xs text-fg-subtle">
+                <Highlight text={currentTagOption.description} />
+              </p>
             )}
             {ml.tagModel === "graph" && st?.tags?.shared && !st.tags.shared.graphLoaded && (
               <p className="text-xs text-fg-subtle">
@@ -1058,39 +1486,52 @@ function MlControls({ ml }: { ml: MlSettings }) {
               </p>
             )}
           </div>
-          <label className="flex flex-wrap items-center gap-2 text-sm">
-            Visual grouping
-            <select
-              className="input w-full max-w-full min-w-0 sm:w-auto"
-              title="Controls how strictly images are grouped in Browse → Visual and Search"
-              value={ml.clusterStrictness}
-              onChange={(e) =>
-                patch.mutate(
-                  { ml: { clusterStrictness: e.target.value as ClusterStrictness } },
-                  {
-                    onSuccess: () => {
-                      void utils.clusters.summary.invalidate();
-                      void utils.clusters.tree.invalidate();
+          <div className="flex flex-col gap-1">
+            <label className="flex flex-wrap items-center gap-2 text-sm">
+              <span><Highlight text="Visual grouping" /></span>
+              <select
+                className="input w-full max-w-full min-w-0 sm:w-auto"
+                title="Controls how strictly images are grouped in Browse → Visual and Search"
+                value={ml.clusterStrictness}
+                onChange={(e) =>
+                  patch.mutate(
+                    { ml: { clusterStrictness: e.target.value as ClusterStrictness } },
+                    {
+                      onSuccess: () => {
+                        void utils.clusters.summary.invalidate();
+                        void utils.clusters.tree.invalidate();
+                      },
                     },
-                  },
-                )
-              }
-            >
-              <option value="broad">Broad — include more images per group</option>
-              <option value="balanced">Balanced</option>
-              <option value="tight">Tight — cleaner groups, more unclustered</option>
-            </select>
-          </label>
+                  )
+                }
+              >
+                <option value="broad">Broad — include more images per group</option>
+                <option value="balanced">Balanced</option>
+                <option value="tight">Tight — cleaner groups, more unclustered</option>
+              </select>
+            </label>
+            <SelectOptionMatches
+              options={[
+                "Broad — include more images per group",
+                "Balanced",
+                "Tight — cleaner groups, more unclustered",
+              ]}
+            />
+          </div>
           <label className="flex items-center gap-2 text-sm">
             <input
               type="checkbox"
               checked={ml.autoCluster}
               onChange={(e) => patch.mutate({ ml: { autoCluster: e.target.checked } })}
             />
-            Refresh visual groups after nightly scan
+            <span>
+              <Highlight text="Refresh visual groups after nightly scan" />
+            </span>
           </label>
           <div className="flex flex-wrap gap-2">
-            <button className="btn" onClick={() => setReembedConfirm(true)}>Re-embed all</button>
+            <button className="btn" onClick={() => setReembedConfirm(true)}>
+              <Highlight text="Re-embed all" />
+            </button>
             {vgJob?.running ? (
               <button className="btn danger" disabled={cancelGroups.isPending} onClick={() => cancelGroups.mutate()}>
                 Cancel grouping
@@ -1101,7 +1542,7 @@ function MlControls({ ml }: { ml: MlSettings }) {
                 disabled={rebuildGroups.isPending || (vg?.currentModelEmbedded ?? 0) < 4}
                 onClick={() => rebuildGroups.mutate()}
               >
-                {vg?.built ? "Rebuild visual groups" : "Build visual groups"}
+                <Highlight text={vg?.built ? "Rebuild visual groups" : "Build visual groups"} />
               </button>
             )}
           </div>
@@ -1164,9 +1605,11 @@ function TagExportControls() {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap gap-2">
-        <a className="btn" href="/api/export" download>Export tags</a>
+        <a className="btn" href="/api/export" download>
+          <Highlight text="Export tags (json)" />
+        </a>
         <label className={`btn ${busy ? "pointer-events-none opacity-60" : ""}`}>
-          {busy ? "Importing…" : "Import tags…"}
+          {busy ? "Importing…" : <Highlight text="Import tags (json)" />}
           <input
             type="file"
             accept=".jsonl,.json,application/x-ndjson"
@@ -1195,10 +1638,12 @@ function SnapshotControls({ enabled, keep, onChange }: { enabled: boolean; keep:
     <div className="flex flex-col gap-2">
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={enabled} onChange={(e) => onChange({ enabled: e.target.checked })} />
-        Snapshot the database after each nightly scan
+        <span>
+          <Highlight text="Snapshot the database after each nightly scan" />
+        </span>
       </label>
       <label className="flex flex-wrap items-center gap-2 text-sm">
-        Keep the newest
+        <span><Highlight text="Keep the newest" /></span>
         <input
           className="input w-20"
           type="number"
@@ -1207,11 +1652,11 @@ function SnapshotControls({ enabled, keep, onChange }: { enabled: boolean; keep:
           defaultValue={keep}
           onBlur={(e) => onChange({ keep: Math.max(1, Math.min(100, Number(e.target.value) || 7)) })}
         />
-        snapshots
+        <span><Highlight text="snapshots" /></span>
       </label>
       <div className="flex flex-wrap items-center gap-3">
         <button className="btn" disabled={backupNow.isPending} onClick={() => backupNow.mutate()}>
-          {backupNow.isPending ? "Backing up…" : "Back up now"}
+          {backupNow.isPending ? "Backing up…" : <Highlight text="Back up now" />}
         </button>
         <span className="text-xs text-fg-subtle">
           {latest

@@ -671,6 +671,56 @@ export async function applyRulesToExisting(): Promise<{ renamedTags: number; cha
   return { renamedTags, changedFiles: changed.size };
 }
 
+/** Count distinct files living under any of the supplied folder triggers. */
+export async function countFolderRuleMatches(folders: string[]): Promise<number> {
+  if (folders.length === 0) return 0;
+  const aliases = config.libraryAliases();
+  const prefixes = new Set<string>();
+  for (const folder of folders) {
+    const dir = resolveFolderRuleDir(folder, aliases);
+    if (!dir) continue;
+    prefixes.add(dir.endsWith(path.sep) ? dir : dir + path.sep);
+  }
+  if (prefixes.size === 0) return 0;
+
+  const clauses: string[] = [];
+  const params: string[] = [];
+  for (const prefix of prefixes) {
+    const hi = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    clauses.push("(fp.path >= ? AND fp.path < ?)");
+    params.push(prefix, hi);
+  }
+  const [folderRow] = await db.$queryRawUnsafe<{ c: bigint | number }[]>(
+    `SELECT COUNT(DISTINCT fp.fileId) AS c
+     FROM FilePath fp
+     WHERE ${clauses.join(" OR ")}`,
+    ...params,
+  );
+  return Number(folderRow?.c ?? 0);
+}
+
+/** Counts of library files currently carrying `target` (or any descendant tag)
+ *  and files living under any of the supplied folder triggers. */
+export async function ruleCoverage(
+  target: string,
+  folders: string[] = [],
+): Promise<{ taggedFiles: number; folderMatches: number }> {
+  const norm = normalize(target);
+  if (!norm) return { taggedFiles: 0, folderMatches: 0 };
+
+  const [tagRow] = await db.$queryRawUnsafe<{ c: bigint | number }[]>(
+    `SELECT COUNT(DISTINCT ft.fileId) AS c
+     FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+     WHERE t.name = ? OR t.name LIKE ? ESCAPE '\\'`,
+    norm,
+    escapeLike(norm) + "/%",
+  );
+  const taggedFiles = Number(tagRow?.c ?? 0);
+  const folderMatches = await countFolderRuleMatches(folders);
+
+  return { taggedFiles, folderMatches };
+}
+
 /** Incrementally patch a fresh tag-tree cache for exact per-file tag diffs so
  *  rapid tagging doesn't trigger a full recursive-CTE FileTag scan on every
  *  browse.tagTree refetch. Falls back to invalidation when no fresh cache exists. */
