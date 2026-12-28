@@ -72,14 +72,26 @@ describe("layoutTileTags progressive tiers", () => {
     expect(res.groups).toEqual([]);
   });
 
+  it("packs pills across 2 rows before dropping prefixes when a wide middle pill would otherwise strand a short pill", () => {
+    // At 190px, sequential order wraps furry/bunny, canine -> pokemon/lopunny, lucario -> rating/safe (3 rows),
+    // while bin-packing pairs furry/bunny, canine + rating/safe on row 1 and pokemon/lopunny, lucario on row 2.
+    const res = layoutTileTags(pokemon, null, { availableWidth: 190 });
+    expect(res.tier).toBe(1);
+    expect(res.overflowCount).toBe(0);
+    expect(res.pills.map((p) => (p.prefix ? `${p.prefix}/${p.label}` : p.label))).toEqual([
+      "furry/bunny, canine",
+      "rating/safe",
+      "pokemon/lopunny, lucario",
+    ]);
+  });
+
   it("steps to tier 2 (grouped pills, no prefix, no overflow) when tier 1 does not fit in 2 rows", () => {
-    // At ~168px, pokemon's tier 1 (furry/bunny, canine + pokemon/lopunny, lucario + rating/safe) needs 3 rows,
-    // while tier 2 (bunny, canine + lopunny, lucario + safe) fits in 2 rows with no overflow.
-    const res = layoutTileTags(pokemon, null, { availableWidth: 168 });
+    // At 125px, pokemon/lopunny, lucario doesn't fit with its prefix, so it drops prefixes cleanly in tier 2.
+    const res = layoutTileTags(pokemon, null, { availableWidth: 125 });
     expect(res.tier).toBe(2);
     expect(res.overflowCount).toBe(0);
     expect(res.pills.every((p) => p.prefix === undefined)).toBe(true);
-    expect(res.pills.map((p) => p.label)).toEqual(["bunny, canine", "lopunny, lucario", "safe"]);
+    expect(res.pills.map((p) => p.label)).toEqual(["bunny, canine", "safe", "lopunny, lucario"]);
     expect(res.groups.map((g) => g.parent)).toEqual(["character/furry", "fanart/pokemon", "rating"]);
   });
 

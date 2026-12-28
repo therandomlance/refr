@@ -89,20 +89,20 @@ export function isTagBlacklisted(full: string, blacklist: TagBlacklist | null | 
   return false;
 }
 
-const PILL_PAD_X = 18; // 8px left + 8px right + slight border/subpixel buffer
-const OVERFLOW_PAD_X = 15;
+const PILL_PAD_X = 16; // 8px left + 8px right
+const OVERFLOW_PAD_X = 14;
 const PILL_GAP = 4;
 
 function estimateTextWidth(text: string): number {
   let w = 0;
   for (const ch of text) {
-    if ("ilI1.,:;/|!'` ".includes(ch)) w += 3.6;
-    else if ("fjrt()-[]".includes(ch)) w += 4.6;
-    else if ("mwMW…@#%&".includes(ch)) w += 9.2;
-    else if (ch >= "A" && ch <= "Z") w += 7.4;
-    else w += 6.2;
+    if ("ilI1.,:;/|!'` ".includes(ch)) w += 3.1;
+    else if ("fjrt()-[]".includes(ch)) w += 4.0;
+    else if ("mwMW…@#%&".includes(ch)) w += 8.1;
+    else if (ch >= "A" && ch <= "Z") w += 6.7;
+    else w += 5.5;
   }
-  return Math.ceil(w * 1.04);
+  return Math.ceil(w * 1.02);
 }
 
 function estimatePillWidth(pill: Pick<TileTagPill, "prefix" | "label" | "overflow">): number {
@@ -126,6 +126,40 @@ function fitsCleanly(widths: number[], availW: number, maxRows: number): boolean
     }
   }
   return true;
+}
+
+/**
+ * Return `pills` ordered so CSS `flex-wrap` fits them into `<= maxRows` without
+ * clipping, or `null` if they cannot fit. Keeps original order whenever it fits;
+ * otherwise tries 2-row bin-packing (widest-first, restoring original order within
+ * each row) so a wide middle pill doesn't strand a short pill onto row 3.
+ */
+function fitPillsInRows(pills: TileTagPill[], availW: number, maxRows: number): TileTagPill[] | null {
+  const widths = pills.map(estimatePillWidth);
+  if (fitsCleanly(widths, availW, maxRows)) return pills;
+  if (widths.some((w) => w > availW)) return null;
+
+  const indexed = pills.map((pill, idx) => ({ pill, idx, w: widths[idx]! }));
+  indexed.sort((a, b) => b.w - a.w || a.idx - b.idx);
+
+  const buckets: { items: typeof indexed; width: number }[] = Array.from({ length: maxRows }, () => ({
+    items: [],
+    width: 0,
+  }));
+  for (const item of indexed) {
+    const target = buckets.find((b) => (b.width === 0 ? item.w : b.width + PILL_GAP + item.w) <= availW);
+    if (!target) return null;
+    target.width = target.width === 0 ? item.w : target.width + PILL_GAP + item.w;
+    target.items.push(item);
+  }
+
+  // Restore natural order within each bucket, and order buckets by their earliest tag.
+  const nonEmpty = buckets.filter((b) => b.items.length > 0);
+  for (const b of nonEmpty) b.items.sort((a, b2) => a.idx - b2.idx);
+  nonEmpty.sort((a, b) => a.items[0]!.idx - b.items[0]!.idx);
+
+  const reordered = nonEmpty.flatMap((b) => b.items.map((x) => x.pill));
+  return fitsCleanly(reordered.map(estimatePillWidth), availW, maxRows) ? reordered : null;
 }
 
 type ParsedEntry = {
@@ -263,8 +297,9 @@ export function layoutTileTags(
     return { tier: 1, pills: tier1Pills, groups: tier1Groups, overflowCount: 0, hiddenCount };
   }
 
-  if (fitsCleanly(tier1Pills.map(estimatePillWidth), availW, maxRows)) {
-    return { tier: 1, pills: tier1Pills, groups: tier1Groups, overflowCount: 0, hiddenCount };
+  const tier1Fit = fitPillsInRows(tier1Pills, availW, maxRows);
+  if (tier1Fit) {
+    return { tier: 1, pills: tier1Fit, groups: tier1Groups, overflowCount: 0, hiddenCount };
   }
 
   // Tier 2: Grouped pills with no prefix (no overflow)
@@ -273,8 +308,9 @@ export function layoutTileTags(
     label: g.items.map((i) => i.leaf).join(", "),
     title: g.items.map((i) => i.full).join(", "),
   }));
-  if (fitsCleanly(tier2Pills.map(estimatePillWidth), availW, maxRows)) {
-    return { tier: 2, pills: tier2Pills, groups: hoverGroups, overflowCount: 0, hiddenCount };
+  const tier2Fit = fitPillsInRows(tier2Pills, availW, maxRows);
+  if (tier2Fit) {
+    return { tier: 2, pills: tier2Fit, groups: hoverGroups, overflowCount: 0, hiddenCount };
   }
 
   // Tier 3: Grouped pills with no prefix, with `+N` overflow (strictly <= maxRows)
