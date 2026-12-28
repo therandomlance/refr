@@ -24,6 +24,7 @@ import { thumbUrl } from "refr/lib/thumbs";
 import { appendStagedTag, cleanPromptTag, excludedSuggestionSet } from "refr/lib/tag-prompt";
 import { PHONE_MAX_WIDTH, PHONE_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { createSwipeController, type SwipeController, type SwipeDir } from "refr/lib/viewer-swipe";
+import { createWheelNavController, type WheelNavController } from "refr/lib/viewer-wheel";
 
 /**
  * Fullscreen viewer (§10.2). Left panel: metadata + options. Right: tag manager
@@ -100,7 +101,10 @@ export function Viewer({
   // Swipe track: prev / current / next panes slide horizontally; vertical swipe closes.
   // Transforms are written straight to the DOM during a drag so moves don't re-render React.
   const viewerRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
+  const wheelNavRef = useRef<WheelNavController | null>(null);
+  wheelNavRef.current ??= createWheelNavController();
   const swipeHooksRef = useRef<{
     hasNeighbor: (dir: SwipeDir) => boolean;
     onCommit: (dir: SwipeDir) => boolean;
@@ -334,6 +338,25 @@ export function Viewer({
     if (listIndex + delta > items.length - 10) loadMore?.();
     return true;
   };
+  const navRef = useRef(nav);
+  navRef.current = nav;
+
+  // Scroll down/up over the stage moves to the next/previous image;
+  // Ctrl/⌘ + scroll (and trackpad pinch) is left for StudyImage's zoom handler.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".carousel, .vbottom-dock, .vstudybar, .vui-overlay, [aria-modal='true']")) return;
+      e.preventDefault();
+      const dir = wheelNavRef.current?.step(e);
+      if (dir) navRef.current(dir);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   const copyPath = (path: string) => {
     void copyText(path).then((ok) =>
@@ -603,6 +626,7 @@ export function Viewer({
       {/* clicking the dark backdrop (the stage itself, not the media/controls) closes;
           not in session mode (onNavigate) — a misclick shouldn't kill a timed session */}
       <div
+        ref={stageRef}
         className="stage"
         data-backdrop=""
         onClick={(e) => {
@@ -651,6 +675,7 @@ export function Viewer({
                 setZoom={setZoom}
                 initialSize={sizeOf(currentFile ?? items[baseIndex])}
                 interactive
+                wheelZoom="modifier"
               />
             ) : !currentFile && !file.isError ? <p role="status" className="state-message">Loading image…</p> : file.isError ? (
               <div role="alert" className="state-message">Could not load this file. <button className="btn" onClick={() => void file.refetch()}>Try again</button></div>

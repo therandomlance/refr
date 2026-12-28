@@ -65,6 +65,7 @@ export function StudyImage({
   setZoom,
   initialSize,
   interactive = true,
+  wheelZoom = "always",
 }: {
   id: string;
   tools: StudyTools;
@@ -74,6 +75,8 @@ export function StudyImage({
   initialSize?: { w: number; h: number } | null;
   /** false for off-screen swipe-track neighbours (no wheel/zoom/backdrop handlers, low fetch priority) */
   interactive?: boolean;
+  /** "always" zooms on plain wheel (pop-out window); "modifier" requires Ctrl/⌘ or trackpad pinch (viewer) */
+  wheelZoom?: "always" | "modifier";
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -131,15 +134,17 @@ export function StudyImage({
     const el = frameRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      if (wheelZoom === "modifier" && !(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
       const r = el.getBoundingClientRect();
       const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
       const p = { x: e.clientX - (r.left + r.width / 2), y: e.clientY - (r.top + r.height / 2) };
-      setZoom((s) => zoomAt(s, p, Math.exp(-dy * 0.0015)));
+      const sensitivity = e.ctrlKey && e.deltaMode === 0 && Math.abs(dy) < 25 ? 0.01 : 0.0015;
+      setZoom((s) => zoomAt(s, p, Math.exp(-dy * sensitivity)));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [interactive, setZoom]);
+  }, [interactive, setZoom, wheelZoom]);
 
   const fallbackNat = initialSize && initialSize.w > 0 && initialSize.h > 0 ? initialSize : null;
   const displayNat = fullNat ?? fallbackNat ?? (fullError ? thumbNat : null);
