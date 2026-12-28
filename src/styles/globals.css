@@ -1907,6 +1907,9 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
   padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 500; line-height: 16px;
   background: var(--fill-strong); color: var(--fg);
 }
+.tile-tags-panel-chip-hidden {
+  background: var(--fill); color: var(--fg-muted);
+}
 @media (hover: hover) {
   .tile-tags[data-hover-panel="true"] > .tile-tags-rows { pointer-events: auto; }
   .tile-tags[data-hover-panel="true"]:has(> .tile-tags-rows:hover) > .tile-tags-rows,

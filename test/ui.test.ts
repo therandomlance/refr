@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, thumbnailTagHoverPanel: undefined as boolean | undefined, customTags: undefined as string[] | undefined, customWidth: undefined as number | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
+const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, showThumbnailTags: undefined as boolean | undefined, thumbnailTagHoverPanel: undefined as boolean | undefined, thumbnailTagExclude: undefined as string[] | undefined, customTags: undefined as string[] | undefined, customWidth: undefined as number | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
 // Capture the rendered control to exercise its async handler without a DOM dependency.
 vi.mock("react/jsx-dev-runtime", async (original) => {
   const runtime = await original<typeof import("react/jsx-dev-runtime")>();
@@ -65,7 +65,7 @@ vi.mock("refr/trpc/react", () => {
     },
     files: { list: { useQuery: query, useInfiniteQuery: query }, timeline: { useQuery: timeline }, setFavorite: { useMutation: mutation } },
     search: { query: { useInfiniteQuery: (_input: unknown, options: { staleTime?: string }) => { state.searchOptions = options; return query(); } }, timeline: { useQuery: timeline } },
-    settings: { get: { useQuery: () => ({ data: (state.defaultLayout !== undefined || state.thumbnailTagHoverPanel !== undefined) ? { ...(state.defaultLayout ? { defaultThumbnailLayout: state.defaultLayout } : {}), ...(state.thumbnailTagHoverPanel !== undefined ? { thumbnailTagHoverPanel: state.thumbnailTagHoverPanel } : {}) } : undefined }) }, patch: { useMutation: () => ({ isPending: false, mutate: state.patchSettings }) } },
+    settings: { get: { useQuery: () => ({ data: (state.defaultLayout !== undefined || state.showThumbnailTags !== undefined || state.thumbnailTagHoverPanel !== undefined || state.thumbnailTagExclude !== undefined) ? { ...(state.defaultLayout ? { defaultThumbnailLayout: state.defaultLayout } : {}), ...(state.showThumbnailTags !== undefined ? { showThumbnailTags: state.showThumbnailTags } : {}), ...(state.thumbnailTagHoverPanel !== undefined ? { thumbnailTagHoverPanel: state.thumbnailTagHoverPanel } : {}), ...(state.thumbnailTagExclude !== undefined ? { thumbnailTagExclude: state.thumbnailTagExclude } : {}) } : undefined }) }, patch: { useMutation: () => ({ isPending: false, mutate: state.patchSettings }) } },
     tags: {
       forFiles: { useQuery: (_input: unknown, options?: { enabled?: boolean }) => { state.tagQueryEnabled.push(options?.enabled ?? true); return { data: [] }; } },
       setTags: { useMutation: mutation },
@@ -296,10 +296,39 @@ it("condenses tall multi-tag tiles and respects the thumbnailTagHoverPanel setti
     expect(disabledHtml).toContain('data-tier="4"');
     expect(disabledHtml).not.toContain('data-hover-panel="true"');
     expect(disabledHtml).not.toContain("tile-tags-panel");
+
+    state.showThumbnailTags = false;
+    const hiddenTagsHtml = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1"] },
+      tagBadges: {},
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(hiddenTagsHtml).not.toContain("tile-tags");
+    expect(hiddenTagsHtml).not.toContain("tile-tag");
+
+    state.showThumbnailTags = true;
+    state.thumbnailTagHoverPanel = true;
+    state.customWidth = 100;
+    state.customTags = ["reference/pose", "rating/safe"];
+    state.thumbnailTagExclude = ["rating"];
+    const blacklistedHtml = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1"] },
+      tagBadges: {},
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(blacklistedHtml).toContain('data-tier="1"');
+    expect(blacklistedHtml).toContain('data-hover-panel="true"');
+    expect(blacklistedHtml).toContain('class="tile-tag" title="reference/pose">reference/pose<');
+    expect(blacklistedHtml).not.toContain('class="tile-tag" title="rating/safe"');
+    expect(blacklistedHtml).toContain('tile-tags-panel-chip-hidden" title="rating/safe">safe<');
   } finally {
     state.customWidth = undefined;
     state.customTags = undefined;
+    state.showThumbnailTags = undefined;
     state.thumbnailTagHoverPanel = undefined;
+    state.thumbnailTagExclude = undefined;
   }
 });
 

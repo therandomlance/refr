@@ -330,6 +330,17 @@ export default function SettingsPage() {
                         <label className="mt-1 flex items-center gap-2 text-sm">
                           <input
                             type="checkbox"
+                            checked={s.showThumbnailTags}
+                            onChange={(e) => save({ showThumbnailTags: e.target.checked })}
+                          />
+                          <span>
+                            <Highlight text="Show tags on thumbnails" />
+                          </span>
+                        </label>
+                        <label className={`ml-5 flex items-center gap-2 text-sm ${s.showThumbnailTags ? "" : "opacity-50"}`}>
+                          <input
+                            type="checkbox"
+                            disabled={!s.showThumbnailTags}
                             checked={s.thumbnailTagHoverPanel}
                             onChange={(e) => save({ thumbnailTagHoverPanel: e.target.checked })}
                           />
@@ -337,6 +348,44 @@ export default function SettingsPage() {
                             <Highlight text="Show expanded tag panel when hovering thumbnail tags" />
                           </span>
                         </label>
+                        <div className={`ml-5 flex flex-col gap-2 ${s.showThumbnailTags ? "" : "pointer-events-none opacity-50"}`}>
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-sm">
+                              <Highlight text="Hidden thumbnail tags" />
+                            </span>
+                            <span className="text-xs text-fg-subtle">
+                              <Highlight text="These tags and their children are hidden from thumbnail badges, but still appear in the hover panel." />
+                            </span>
+                          </div>
+                          <div className="max-w-sm">
+                            <TagInput
+                              placeholder="Hide tag from thumbnails…"
+                              onCommit={(raw, suggestion) => {
+                                const t = normalize(suggestion ?? raw);
+                                if (t && !s.thumbnailTagExclude.includes(t)) {
+                                  save({ thumbnailTagExclude: [...s.thumbnailTagExclude, t] });
+                                }
+                              }}
+                            />
+                          </div>
+                          {s.thumbnailTagExclude.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {s.thumbnailTagExclude.map((t) => (
+                                <span key={t} className="chip">
+                                  {t}
+                                  <button
+                                    type="button"
+                                    className="x"
+                                    aria-label={`Show ${t} on thumbnails again`}
+                                    onClick={() => save({ thumbnailTagExclude: s.thumbnailTagExclude.filter((x) => x !== t) })}
+                                  >
+                                    <Icon name="close" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                         <label className="mt-1 flex items-center gap-2 text-sm">
                           <input
                             type="checkbox"

@@ -403,6 +403,7 @@ export async function rename(oldName: string, newName: string) {
   const renameTag = (name: string) => (isUnder(name, from) ? to + name.slice(from.length) : name);
   updateRules((rules) => rewriteRuleTags(rules, renameTag));
   config.rewriteTimelineExcludedTags(renameTag);
+  config.rewriteThumbnailExcludedTags(renameTag);
   invalidateTreeCache();
   await invalidateAllTagVectors();
 }
@@ -434,6 +435,7 @@ export async function merge(sources: string[], target: string) {
   const mergeTag = (name: string) => (merged.has(name) ? to : name);
   updateRules((rules) => rewriteRuleTags(rules, mergeTag));
   config.rewriteTimelineExcludedTags(mergeTag);
+  config.rewriteThumbnailExcludedTags(mergeTag);
   invalidateTreeCache();
   await invalidateAllTagVectors();
 }

@@ -48,7 +48,13 @@ const configObject = z.object({
     .default("03:00"),
   defaultThumbnailSize: z.enum(["small", "medium", "large"]).default("medium"),
   defaultThumbnailLayout: z.enum(["horizontal", "vertical", "square"]).default("horizontal"),
+  showThumbnailTags: z.boolean().default(true),
   thumbnailTagHoverPanel: z.boolean().default(true),
+  /** Tags (and their descendants) hidden from thumbnail pill rows (still shown in the hover panel). */
+  thumbnailTagExclude: z
+    .array(z.string())
+    .default([])
+    .transform((ts) => [...new Set(ts.map(normalize).filter(Boolean))].sort()),
   skipTagRemoveConfirm: z.boolean().default(false),
   sendToPaths: sendToPathsSchema.default([]),
   /** Kept out of the unfiltered main timeline (still indexed and searchable).
@@ -226,6 +232,13 @@ export function rewriteTimelineExcludedTags(map: (name: string) => string) {
   const { tags } = get().timelineExclude;
   const next = tags.map(map);
   if (next.some((t, i) => t !== tags[i])) patch({ timelineExclude: { tags: next } });
+}
+
+/** Follow a tag rename/merge in `thumbnailTagExclude`. */
+export function rewriteThumbnailExcludedTags(map: (name: string) => string) {
+  const tags = get().thumbnailTagExclude;
+  const next = tags.map(map);
+  if (next.some((t, i) => t !== tags[i])) patch({ thumbnailTagExclude: next });
 }
 
 function write(cfg: Config) {

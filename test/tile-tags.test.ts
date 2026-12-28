@@ -130,19 +130,54 @@ describe("layoutTileTags progressive tiers", () => {
     expect(res.groups).toEqual([]);
     expect(res.pills.map((p) => p.label)).toEqual(["assasin", "destroyer", "rook", "thief", "triage", "vandal"]);
   });
+
+  it("hides blacklisted tags and their descendants from pills while keeping them in the hover panel", () => {
+    // Blacklisting "rating" hides "rating/safe" (descendant), but does not match "rat/mouse" (name prefix).
+    const tags = ["fanart/the owl house/amity", "rating/safe", "rat/mouse"];
+    const res = layoutTileTags(tags, null, { availableWidth: 400, blacklist: ["rating"] });
+    expect(res.tier).toBe(1);
+    expect(res.hiddenCount).toBe(1);
+    expect(res.pills.map((p) => p.label)).toEqual(["…/the owl house/amity", "rat/mouse"]);
+    // Hover panel groups are still populated even on Tier 1 so the blacklisted tag stays inspectable on hover.
+    expect(res.groups).toEqual([
+      { parent: "fanart/the owl house", items: [{ leaf: "amity", full: "fanart/the owl house/amity" }] },
+      { parent: "rating", items: [{ leaf: "safe", full: "rating/safe", hidden: true }] },
+      { parent: "rat", items: [{ leaf: "mouse", full: "rat/mouse" }] },
+    ]);
+  });
+
+  it("returns no pills when every tag on a tile is blacklisted", () => {
+    const res = layoutTileTags(["rating/safe", "rating"], null, { availableWidth: 300, blacklist: ["rating"] });
+    expect(res.pills).toEqual([]);
+    expect(res.hiddenCount).toBe(2);
+  });
+
+  it("filters blacklisted tags on narrow leafOnly thumbnails too", () => {
+    const res = layoutTileTags(owlHouse, null, { leafOnly: true, availableWidth: 120, blacklist: ["rating"] });
+    expect(res.pills.map((p) => p.label)).toEqual(["amity", "luz", "tomboy"]);
+    expect(res.hiddenCount).toBe(1);
+  });
 });
 
-describe("thumbnailTagHoverPanel config", () => {
-  it("defaults to true and persists changes", () => {
-    const original = config.get().thumbnailTagHoverPanel;
+describe("thumbnail tag config options", () => {
+  it("defaults showThumbnailTags, thumbnailTagHoverPanel, and thumbnailTagExclude and persists changes", () => {
+    const origShow = config.get().showThumbnailTags;
+    const origHover = config.get().thumbnailTagHoverPanel;
+    const origExclude = config.get().thumbnailTagExclude;
     try {
-      expect(typeof original).toBe("boolean");
-      config.patch({ thumbnailTagHoverPanel: false });
+      expect(typeof origShow).toBe("boolean");
+      expect(typeof origHover).toBe("boolean");
+      expect(Array.isArray(origExclude)).toBe(true);
+      config.patch({ showThumbnailTags: false, thumbnailTagHoverPanel: false, thumbnailTagExclude: ["Rating", "rating", "meta/wip"] });
+      expect(config.get().showThumbnailTags).toBe(false);
       expect(config.get().thumbnailTagHoverPanel).toBe(false);
-      config.patch({ thumbnailTagHoverPanel: true });
+      expect(config.get().thumbnailTagExclude).toEqual(["meta/wip", "rating"]);
+      config.patch({ showThumbnailTags: true, thumbnailTagHoverPanel: true, thumbnailTagExclude: [] });
+      expect(config.get().showThumbnailTags).toBe(true);
       expect(config.get().thumbnailTagHoverPanel).toBe(true);
+      expect(config.get().thumbnailTagExclude).toEqual([]);
     } finally {
-      config.patch({ thumbnailTagHoverPanel: original });
+      config.patch({ showThumbnailTags: origShow, thumbnailTagHoverPanel: origHover, thumbnailTagExclude: origExclude });
     }
   });
 });

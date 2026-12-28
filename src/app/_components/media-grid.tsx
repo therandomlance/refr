@@ -31,7 +31,7 @@ import { staticSuggestionOptions, useTagEdit } from "./tag-actions";
 import { Icon } from "./icon";
 import { useActionFeedback } from "./action-feedback";
 import { FILE_SHORTCUTS, isTypingTarget, overlayOpen } from "refr/lib/keyboard";
-import { layoutTileTags } from "refr/lib/tagging";
+import { compileTagBlacklist, layoutTileTags, type TagBlacklist } from "refr/lib/tagging";
 import type { GridMenuActions } from "./file-menu";
 import { moveQueueItemTo } from "refr/lib/queue-order";
 import { thumbUrl } from "refr/lib/thumbs";
@@ -115,7 +115,12 @@ export function MediaGrid({
   const settings = api.settings.get.useQuery();
   const [layout, setLayout] = useState<Layout>(() => settings.data?.defaultThumbnailLayout ?? "horizontal");
   const [size, setSize] = useState<TileSize>(() => settings.data?.defaultThumbnailSize ?? "medium");
+  const [showThumbnailTags, setShowThumbnailTags] = useState<boolean>(() => settings.data?.showThumbnailTags ?? true);
   const tagHoverPanel = settings.data?.thumbnailTagHoverPanel ?? true;
+  const tagBlacklist = useMemo(
+    () => compileTagBlacklist(settings.data?.thumbnailTagExclude),
+    [settings.data?.thumbnailTagExclude],
+  );
   const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
   // Automatically transition full thumbnails to a square grid when the window narrows (rail moves to bottom).
   const effectiveLayout: Layout = isNarrow ? "square" : layout;
@@ -167,12 +172,19 @@ export function MediaGrid({
     setSize(s);
     patchSettings.mutate({ defaultThumbnailSize: s }); // persist so it survives reloads
   };
+  const changeShowThumbnailTags = (v: boolean) => {
+    setShowThumbnailTags(v);
+    patchSettings.mutate({ showThumbnailTags: v });
+  };
   useEffect(() => {
     if (settings.data?.defaultThumbnailLayout) setLayout(settings.data.defaultThumbnailLayout);
   }, [settings.data?.defaultThumbnailLayout]);
   useEffect(() => {
     if (settings.data?.defaultThumbnailSize) setSize(settings.data.defaultThumbnailSize);
   }, [settings.data?.defaultThumbnailSize]);
+  useEffect(() => {
+    if (settings.data?.showThumbnailTags !== undefined) setShowThumbnailTags(settings.data.showThumbnailTags);
+  }, [settings.data?.showThumbnailTags]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
@@ -1102,7 +1114,7 @@ export function MediaGrid({
         >
           <ThumbImg id={f.id} />
           <span className="ovl" />
-          {tagBadges && (
+          {tagBadges && showThumbnailTags && (
             <TileTags
               id={f.id}
               tags={f.tags}
@@ -1112,6 +1124,7 @@ export function MediaGrid({
               tileHeight={innerHeight}
               isVideo={f.mediaType === "video"}
               hoverPanel={tagHoverPanel && !isNarrow}
+              blacklist={tagBlacklist}
             />
           )}
         </button>
@@ -1265,6 +1278,18 @@ export function MediaGrid({
                   </button>
                 ))}
               </div>
+            </div>
+          )}
+          {tagBadges && (
+            <div className="gallery-view-section">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-fg">
+                <input
+                  type="checkbox"
+                  checked={showThumbnailTags}
+                  onChange={(e) => changeShowThumbnailTags(e.target.checked)}
+                />
+                Show tags on thumbnails
+              </label>
             </div>
           )}
         </div>
@@ -1533,6 +1558,7 @@ function TileTags({
   tileHeight,
   isVideo,
   hoverPanel,
+  blacklist,
 }: {
   id: string;
   tags?: string[];
@@ -1542,16 +1568,17 @@ function TileTags({
   tileHeight?: number;
   isVideo?: boolean;
   hoverPanel?: boolean;
+  blacklist?: TagBlacklist | null;
 }) {
   const q = api.tags.forFiles.useQuery({ fileIds: [id] }, { enabled: tags === undefined, staleTime: 60_000 });
   const raw = tags ?? q.data;
   const availableWidth = tileWidth !== undefined ? Math.max(0, tileWidth - 12) : undefined;
   const layout = useMemo(
-    () => layoutTileTags(raw ?? [], context, { leafOnly, availableWidth }),
-    [raw, context, leafOnly, availableWidth],
+    () => layoutTileTags(raw ?? [], context, { leafOnly, availableWidth, blacklist }),
+    [raw, context, leafOnly, availableWidth, blacklist],
   );
   if (!layout.pills.length) return null;
-  const showHoverPanel = Boolean(hoverPanel && layout.tier > 1 && layout.groups.length > 0);
+  const showHoverPanel = Boolean(hoverPanel && (layout.tier > 1 || layout.hiddenCount > 0) && layout.groups.length > 0);
   const panelMaxHeight = tileHeight ? Math.max(72, tileHeight - (isVideo ? 42 : 16)) : undefined;
   return (
     <span
@@ -1580,7 +1607,11 @@ function TileTags({
               {g.parent && <span className="tile-tags-panel-parent">{g.parent}/</span>}
               <span className="tile-tags-panel-leaves">
                 {g.items.map((item) => (
-                  <span key={item.full} className="tile-tags-panel-chip" title={item.full}>
+                  <span
+                    key={item.full}
+                    className={`tile-tags-panel-chip${item.hidden ? " tile-tags-panel-chip-hidden" : ""}`}
+                    title={item.full}
+                  >
                     {item.leaf}
                   </span>
                 ))}

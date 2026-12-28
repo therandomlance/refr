@@ -45,17 +45,49 @@ export type TileTagPill = {
 export type TileTagGroup = {
   /** Parent path for the hover panel (relative to context if browsing a tag), or null for flat tags. */
   parent: string | null;
-  items: { leaf: string; full: string }[];
+  items: { leaf: string; full: string; hidden?: boolean }[];
 };
 
 export type TileTagLayout = {
   /** 1 = default, 2 = prefix-grouped compound pills, 3 = no-prefix grouped pills, 4 = no-prefix grouped + overflow */
   tier: 1 | 2 | 3 | 4;
   pills: TileTagPill[];
-  /** Full grouped breakdown for the hover panel (empty on tier 1 / leafOnly). */
+  /** Full grouped breakdown for the hover panel (empty when tier === 1 and no tags were blacklisted). */
   groups: TileTagGroup[];
   overflowCount: number;
+  /** Number of tags hidden from the thumbnail pills by the blacklist (still shown in `groups`). */
+  hiddenCount: number;
 };
+
+export type TagBlacklist = {
+  exact: ReadonlySet<string>;
+  prefixes: readonly string[];
+};
+
+/** Pre-compile a list of blacklisted tags for fast exact + descendant matching. */
+export function compileTagBlacklist(tags?: readonly string[]): TagBlacklist | null {
+  if (!tags?.length) return null;
+  const exact = new Set<string>();
+  const prefixes: string[] = [];
+  for (const raw of tags) {
+    const t = raw.trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+    if (!t || exact.has(t)) continue;
+    exact.add(t);
+    prefixes.push(`${t}/`);
+  }
+  return exact.size > 0 ? { exact, prefixes } : null;
+}
+
+/** True if `full` matches a blacklisted tag or is a descendant beneath one. */
+export function isTagBlacklisted(full: string, blacklist: TagBlacklist | null | undefined): boolean {
+  if (!blacklist) return false;
+  const low = full.toLowerCase();
+  if (blacklist.exact.has(low)) return true;
+  for (const p of blacklist.prefixes) {
+    if (low.startsWith(p)) return true;
+  }
+  return false;
+}
 
 const PILL_PAD_X = 18; // 8px left + 8px right + slight border/subpixel buffer
 const OVERFLOW_PAD_X = 15;
@@ -102,6 +134,7 @@ type ParsedEntry = {
   leaf: string;
   parentFull: string | null;
   parentShort: string | null;
+  hidden: boolean;
 };
 
 type PillGroup = {
@@ -111,29 +144,68 @@ type PillGroup = {
   items: ParsedEntry[];
 };
 
+function buildHoverGroups(entries: ParsedEntry[]): TileTagGroup[] {
+  const hoverGroups: TileTagGroup[] = [];
+  const byParent = new Map<string, TileTagGroup>();
+  let flatSection: TileTagGroup | null = null;
+  for (const e of entries) {
+    const item = e.hidden ? { leaf: e.leaf, full: e.full, hidden: true } : { leaf: e.leaf, full: e.full };
+    if (e.parentFull === null) {
+      if (!flatSection) {
+        flatSection = { parent: null, items: [] };
+        hoverGroups.push(flatSection);
+      }
+      flatSection.items.push(item);
+    } else {
+      let g = byParent.get(e.parentFull);
+      if (!g) {
+        g = { parent: e.parentFull, items: [] };
+        byParent.set(e.parentFull, g);
+        hoverGroups.push(g);
+      }
+      g.items.push(item);
+    }
+  }
+  return hoverGroups;
+}
+
 /**
  * Progressive 4-tier thumbnail tag layout targeting at most `maxRows` (default 2) rows:
  *   1. Default behavior (`tileTagBadges` labels)
  *   2. Prefix-grouped compound pills (no overflow)
  *   3. Grouped pills with no prefix (no overflow)
  *   4. Grouped pills with no prefix, with `+N` overflow
+ *
+ * Blacklisted tags (and their descendants) are omitted from thumbnail pills,
+ * while remaining visible in `groups` for the hover panel.
  */
 export function layoutTileTags(
   names: string[],
   context?: string | null,
-  opts?: { leafOnly?: boolean; availableWidth?: number; maxRows?: number },
+  opts?: {
+    leafOnly?: boolean;
+    availableWidth?: number;
+    maxRows?: number;
+    blacklist?: TagBlacklist | readonly string[] | null;
+  },
 ): TileTagLayout {
+  const blacklist = Array.isArray(opts?.blacklist)
+    ? compileTagBlacklist(opts.blacklist)
+    : (opts?.blacklist as TagBlacklist | null | undefined) ?? null;
+
   if (opts?.leafOnly) {
     const badges = tileTagBadges(names, context, { leafOnly: true });
+    const visible = blacklist ? badges.filter((b) => !isTagBlacklisted(b.full, blacklist)) : badges;
     return {
       tier: 1,
-      pills: badges.map((b) => ({ key: b.full, label: b.label, title: b.full })),
+      pills: visible.map((b) => ({ key: b.full, label: b.label, title: b.full })),
       groups: [],
       overflowCount: 0,
+      hiddenCount: badges.length - visible.length,
     };
   }
 
-  const entries: ParsedEntry[] = [];
+  const allEntries: ParsedEntry[] = [];
   for (const full of names) {
     if (context && (full === context || context.startsWith(full + "/"))) continue;
     const relative = context && full.startsWith(context + "/") ? full.slice(context.length + 1) : full;
@@ -142,11 +214,15 @@ export function layoutTileTags(
     const parentFull = parts.length >= 2 ? parts.slice(0, -1).join("/") : null;
     const parentShort = parts.length >= 2 ? parts[parts.length - 2]! : null;
     const defaultLabel = context && full.startsWith(context + "/") ? relative : tagLabel(full);
-    entries.push({ full, defaultLabel, leaf, parentFull, parentShort });
+    const hidden = isTagBlacklisted(full, blacklist);
+    allEntries.push({ full, defaultLabel, leaf, parentFull, parentShort, hidden });
   }
 
+  const entries = blacklist ? allEntries.filter((e) => !e.hidden) : allEntries;
+  const hiddenCount = allEntries.length - entries.length;
+
   if (entries.length === 0) {
-    return { tier: 1, pills: [], groups: [], overflowCount: 0 };
+    return { tier: 1, pills: [], groups: [], overflowCount: 0, hiddenCount };
   }
 
   const maxRows = opts?.maxRows ?? 2;
@@ -159,20 +235,22 @@ export function layoutTileTags(
     title: e.full,
   }));
 
+  const tier1Groups = hiddenCount > 0 ? buildHoverGroups(allEntries) : [];
+
   if (availW === undefined || !Number.isFinite(availW) || availW <= 0) {
-    return { tier: 1, pills: tier1Pills, groups: [], overflowCount: 0 };
+    return { tier: 1, pills: tier1Pills, groups: tier1Groups, overflowCount: 0, hiddenCount };
   }
 
   // If there is only a single flat tag (no parent to strip), keep Tier 1 even on ultra-narrow tiles.
   if (entries.length === 1 && entries[0]!.parentFull === null) {
-    return { tier: 1, pills: tier1Pills, groups: [], overflowCount: 0 };
+    return { tier: 1, pills: tier1Pills, groups: tier1Groups, overflowCount: 0, hiddenCount };
   }
 
   if (fitsCleanly(tier1Pills.map(estimatePillWidth), availW, maxRows)) {
-    return { tier: 1, pills: tier1Pills, groups: [], overflowCount: 0 };
+    return { tier: 1, pills: tier1Pills, groups: tier1Groups, overflowCount: 0, hiddenCount };
   }
 
-  // Group siblings that share an exact parent path; flat tags stay individual pills.
+  // Group visible siblings that share an exact parent path; flat tags stay individual pills.
   const pillGroups: PillGroup[] = [];
   const byParent = new Map<string, PillGroup>();
   for (const e of entries) {
@@ -189,23 +267,8 @@ export function layoutTileTags(
     }
   }
 
-  // Hover panel groups: combine flat tags into one `parent: null` section so they sit tidily side-by-side.
-  const hoverGroups: TileTagGroup[] = [];
-  let flatSection: TileTagGroup | null = null;
-  for (const g of pillGroups) {
-    if (g.parentFull === null) {
-      if (!flatSection) {
-        flatSection = { parent: null, items: [] };
-        hoverGroups.push(flatSection);
-      }
-      flatSection.items.push({ leaf: g.items[0]!.leaf, full: g.items[0]!.full });
-    } else {
-      hoverGroups.push({
-        parent: g.parentFull,
-        items: g.items.map((i) => ({ leaf: i.leaf, full: i.full })),
-      });
-    }
-  }
+  // Hover panel always includes all context-matching tags (including blacklisted ones).
+  const hoverGroups = buildHoverGroups(allEntries);
 
   // Tier 2: Prefix-grouped compound pills (no overflow)
   const tier2Pills: TileTagPill[] = pillGroups.map((g) => ({
@@ -215,7 +278,7 @@ export function layoutTileTags(
     title: g.items.map((i) => i.full).join(", "),
   }));
   if (fitsCleanly(tier2Pills.map(estimatePillWidth), availW, maxRows)) {
-    return { tier: 2, pills: tier2Pills, groups: hoverGroups, overflowCount: 0 };
+    return { tier: 2, pills: tier2Pills, groups: hoverGroups, overflowCount: 0, hiddenCount };
   }
 
   // Tier 3: Grouped pills with no prefix (no overflow)
@@ -225,7 +288,7 @@ export function layoutTileTags(
     title: g.items.map((i) => i.full).join(", "),
   }));
   if (fitsCleanly(tier3Pills.map(estimatePillWidth), availW, maxRows)) {
-    return { tier: 3, pills: tier3Pills, groups: hoverGroups, overflowCount: 0 };
+    return { tier: 3, pills: tier3Pills, groups: hoverGroups, overflowCount: 0, hiddenCount };
   }
 
   // Tier 4: Grouped pills with no prefix, with `+N` overflow (strictly <= maxRows)
@@ -352,5 +415,6 @@ export function layoutTileTags(
     pills,
     groups: hoverGroups,
     overflowCount,
+    hiddenCount,
   };
 }
