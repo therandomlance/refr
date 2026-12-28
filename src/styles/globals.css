@@ -1861,7 +1861,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
   display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: flex-end; max-width: 100%;
   transition: opacity var(--dur-fast) var(--ease-out);
 }
-.tile-tags[data-tier="4"] .tile-tags-rows {
+.tile-tags[data-tier="3"] .tile-tags-rows {
   max-height: 50px; overflow: hidden; align-content: flex-end;
 }
 .tile-tag {

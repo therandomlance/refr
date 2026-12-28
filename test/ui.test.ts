@@ -281,7 +281,7 @@ it("condenses tall multi-tag tiles and respects the thumbnailTagHoverPanel setti
       selection: new Set<string>(),
       onSelectionChange: vi.fn(),
     }));
-    expect(enabledHtml).toContain('data-tier="4"');
+    expect(enabledHtml).toContain('data-tier="3"');
     expect(enabledHtml).toContain('data-hover-panel="true"');
     expect(enabledHtml).toContain('class="tile-tags-panel scroll-thin"');
     expect(enabledHtml).toContain("tile-tag-more");
@@ -293,7 +293,7 @@ it("condenses tall multi-tag tiles and respects the thumbnailTagHoverPanel setti
       selection: new Set<string>(),
       onSelectionChange: vi.fn(),
     }));
-    expect(disabledHtml).toContain('data-tier="4"');
+    expect(disabledHtml).toContain('data-tier="3"');
     expect(disabledHtml).not.toContain('data-hover-panel="true"');
     expect(disabledHtml).not.toContain("tile-tags-panel");
 
@@ -320,7 +320,7 @@ it("condenses tall multi-tag tiles and respects the thumbnailTagHoverPanel setti
     }));
     expect(blacklistedHtml).toContain('data-tier="1"');
     expect(blacklistedHtml).toContain('data-hover-panel="true"');
-    expect(blacklistedHtml).toContain('class="tile-tag" title="reference/pose">reference/pose<');
+    expect(blacklistedHtml).toContain('class="tile-tag" title="reference/pose"><span class="tile-tag-pfx">reference/</span>pose<');
     expect(blacklistedHtml).not.toContain('class="tile-tag" title="rating/safe"');
     expect(blacklistedHtml).toContain('tile-tags-panel-chip-hidden" title="rating/safe">safe<');
   } finally {

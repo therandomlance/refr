@@ -60,46 +60,32 @@ describe("layoutTileTags progressive tiers", () => {
     "rating/safe",
   ];
 
-  it("uses tier 1 (default) when tags fit cleanly in 2 rows", () => {
-    const res = layoutTileTags(owlHouse, null, { availableWidth: 320 });
-    expect(res.tier).toBe(1);
-    expect(res.pills.map((p) => p.label)).toEqual([
-      "…/the owl house/amity",
-      "…/the owl house/luz",
-      "rating/safe",
-      "reference/tomboy",
-    ]);
-    expect(res.groups).toEqual([]);
-    expect(res.overflowCount).toBe(0);
-  });
-
-  it("steps to tier 2 (prefix-grouped compound pills, no overflow) when tier 1 exceeds 2 rows", () => {
-    // At ~220px, tier 1 wraps owlHouse to 3 rows, whereas tier 2 merges amity+luz into 2 rows with prefixes.
+  it("uses tier 1 (prefix-grouped compound pills, no overflow) by default when tags fit in 2 rows", () => {
     const res = layoutTileTags(owlHouse, null, { availableWidth: 220 });
-    expect(res.tier).toBe(2);
+    expect(res.tier).toBe(1);
     expect(res.overflowCount).toBe(0);
     expect(res.pills.map((p) => (p.prefix ? `${p.prefix}/${p.label}` : p.label))).toEqual([
       "the owl house/amity, luz",
       "rating/safe",
       "reference/tomboy",
     ]);
-    expect(res.groups.length).toBe(3);
+    expect(res.groups).toEqual([]);
   });
 
-  it("steps to tier 3 (grouped pills, no prefix, no overflow) when tier 2 does not fit in 2 rows", () => {
-    // At ~168px, pokemon's tier 2 (furry/bunny, canine + pokemon/lopunny, lucario + rating/safe) needs 3 rows,
-    // while tier 3 (bunny, canine + lopunny, lucario + safe) fits in 2 rows with no overflow.
+  it("steps to tier 2 (grouped pills, no prefix, no overflow) when tier 1 does not fit in 2 rows", () => {
+    // At ~168px, pokemon's tier 1 (furry/bunny, canine + pokemon/lopunny, lucario + rating/safe) needs 3 rows,
+    // while tier 2 (bunny, canine + lopunny, lucario + safe) fits in 2 rows with no overflow.
     const res = layoutTileTags(pokemon, null, { availableWidth: 168 });
-    expect(res.tier).toBe(3);
+    expect(res.tier).toBe(2);
     expect(res.overflowCount).toBe(0);
     expect(res.pills.every((p) => p.prefix === undefined)).toBe(true);
     expect(res.pills.map((p) => p.label)).toEqual(["bunny, canine", "lopunny, lucario", "safe"]);
     expect(res.groups.map((g) => g.parent)).toEqual(["character/furry", "fanart/pokemon", "rating"]);
   });
 
-  it("steps to tier 4 (grouped pills, no prefix, with +N overflow) when even tier 3 cannot fit", () => {
+  it("steps to tier 3 (grouped pills, no prefix, with +N overflow) when even tier 2 cannot fit", () => {
     const res = layoutTileTags(marathon, null, { availableWidth: 168 });
-    expect(res.tier).toBe(4);
+    expect(res.tier).toBe(3);
     expect(res.pills.every((p) => p.prefix === undefined)).toBe(true);
     expect(res.overflowCount).toBeGreaterThan(0);
     expect(res.pills[res.pills.length - 1]).toMatchObject({
@@ -115,7 +101,6 @@ describe("layoutTileTags progressive tiers", () => {
   it("keeps flat tags as separate pills and groups only tags sharing the exact parent path", () => {
     const mixed = ["alpha", "beta", "a/foo/one", "b/foo/two", "a/foo/three"];
     const res = layoutTileTags(mixed, null, { availableWidth: 150 });
-    expect(res.tier).toBeGreaterThanOrEqual(2);
     const labels = res.pills.filter((p) => !p.overflow).map((p) => p.label);
     // alpha and beta must not be merged together; a/foo/* merges one+three, separate from b/foo/two
     expect(labels).toContain("alpha");
@@ -137,7 +122,10 @@ describe("layoutTileTags progressive tiers", () => {
     const res = layoutTileTags(tags, null, { availableWidth: 400, blacklist: ["rating"] });
     expect(res.tier).toBe(1);
     expect(res.hiddenCount).toBe(1);
-    expect(res.pills.map((p) => p.label)).toEqual(["…/the owl house/amity", "rat/mouse"]);
+    expect(res.pills.map((p) => (p.prefix ? `${p.prefix}/${p.label}` : p.label))).toEqual([
+      "the owl house/amity",
+      "rat/mouse",
+    ]);
     // Hover panel groups are still populated even on Tier 1 so the blacklisted tag stays inspectable on hover.
     expect(res.groups).toEqual([
       { parent: "fanart/the owl house", items: [{ leaf: "amity", full: "fanart/the owl house/amity" }] },

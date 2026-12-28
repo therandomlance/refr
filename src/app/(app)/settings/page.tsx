@@ -349,14 +349,10 @@ export default function SettingsPage() {
                           </span>
                         </label>
                         <div className={`ml-5 flex flex-col gap-2 ${s.showThumbnailTags ? "" : "pointer-events-none opacity-50"}`}>
-                          <div className="flex flex-col gap-0.5">
-                            <span className="text-sm">
-                              <Highlight text="Hidden thumbnail tags" />
-                            </span>
-                            <span className="text-xs text-fg-subtle">
-                              <Highlight text="These tags and their children are hidden from thumbnail badges, but still appear in the hover panel." />
-                            </span>
-                          </div>
+                          <span className="text-sm">
+                            <Highlight text="Hidden thumbnail tags" />
+                            <Hint text="These tags and their children are hidden from thumbnail badges, but still appear in the hover panel." />
+                          </span>
                           <div className="max-w-sm">
                             <TagInput
                               placeholder="Hide tag from thumbnails…"
