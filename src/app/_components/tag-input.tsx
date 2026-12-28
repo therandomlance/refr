@@ -76,7 +76,12 @@ export function TagInput({
   const [dropStyle, setDropStyle] = useState<React.CSSProperties | null>(null);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebounced(stripModifiers(raw)), 150);
+    const next = stripModifiers(raw);
+    if (!next) {
+      setDebounced("");
+      return;
+    }
+    const t = setTimeout(() => setDebounced(next), 150);
     return () => clearTimeout(t);
   }, [raw]);
 
@@ -94,7 +99,7 @@ export function TagInput({
     { enabled: pathMode },
   );
 
-  const tagRows = suggestions.data ?? [];
+  const tagRows = tagsEnabled ? (suggestions.data ?? []) : [];
   const pathRows = pathMode ? (pathSuggestions.data ?? []).map((p) => ({ name: (pathsOnly ? "" : "path:") + p.name, count: p.count })) : [];
   const suggestRows = suggestMode
     ? tagRows.map((r) => ({ name: "suggest:" + r.name, count: r.count }))
@@ -198,6 +203,7 @@ export function TagInput({
   const commit = (value: string, suggestion?: string) => {
     const left = keepOnCommit ? (suggestion ?? value) : "";
     setRaw(left);
+    setDebounced(stripModifiers(left));
     setOpen(false);
     // before onCommit, so a caller that resets its own state there has the last word
     onRawChange?.(left);
@@ -228,6 +234,13 @@ export function TagInput({
     if (isFillRow(name)) fillKeyword(name);
     else commit(applyModifiers(raw, name), name);
   };
+
+  const hasEmptyOptions =
+    pathsOnly ||
+    keywords.length > 0 ||
+    pathAutocomplete ||
+    suggestAutocomplete ||
+    colorAutocomplete;
 
   const dropdownVisible = open && rowCount > 0 && !suppressDropdown;
 
@@ -272,6 +285,7 @@ export function TagInput({
       <input
         className="taginput"
         role="combobox"
+        autoComplete="off"
         aria-autocomplete="list"
         aria-expanded={dropdownVisible}
         aria-controls={listId}
@@ -281,11 +295,14 @@ export function TagInput({
         value={raw}
         ref={inputRef}
         onChange={(e) => {
-          setRaw(e.target.value);
-          setOpen(true);
-          onRawChange?.(e.target.value);
+          const next = e.target.value;
+          setRaw(next);
+          setOpen(next.length > 0 || hasEmptyOptions);
+          onRawChange?.(next);
         }}
-        onFocus={() => setOpen(true)}
+        onFocus={() => {
+          if (raw.length > 0 || hasEmptyOptions) setOpen(true);
+        }}
         onKeyDown={(e) => {
           if (e.key === "ArrowDown" || e.key === "ArrowUp") {
             e.preventDefault();
