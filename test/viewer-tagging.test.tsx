@@ -264,6 +264,33 @@ describe("Viewer sidebar tag queuing", () => {
     expect(vState.tagInputProps!.autoFocus).toBe(false);
   });
 
+  it("overrides an already-pending parent tag when a child tag is staged in the sidebar", () => {
+    const render = () => {
+      vState.sIdx = 0;
+      vState.rIdx = 0;
+      vState.buttons.clear();
+      return renderToStaticMarkup(<Viewer fileId="v1" onClose={vi.fn()} />);
+    };
+
+    render();
+    vState.tagInputProps!.onCommit("art");
+    const withParent = render();
+    expect(withParent).toContain('aria-label="Remove queued tag art"');
+
+    vState.tagInputProps!.onCommit("art/portrait");
+    const withChild = render();
+    expect(withChild).toContain('aria-label="Remove queued tag art/portrait"');
+    expect(withChild).not.toContain('aria-label="Remove queued tag art"');
+
+    // Moving on flushes only the child tag
+    vState.buttons.get("Next image")!();
+    expect(vState.setTagsMutate).toHaveBeenCalledExactlyOnceWith({
+      fileIds: ["v1"],
+      add: ["art/portrait"],
+      remove: [],
+    });
+  });
+
   it("does not flush prematurely when pressing Previous on the first image", () => {
     const render = () => {
       vState.sIdx = 0;

@@ -40,6 +40,25 @@ describe("tag-prompt helpers", () => {
     expect(list).toEqual(["art/portrait", "lighting/warm"]);
   });
 
+  it("overrides an already-staged ancestor when a child tag is added, and ignores redundant ancestors", () => {
+    // Child replaces ancestor in place
+    expect(appendStagedTag(["art", "lighting/warm"], "art/portrait")).toEqual(["art/portrait", "lighting/warm"]);
+    expect(appendStagedTag(["art/portrait", "lighting/warm"], "art/portrait/bust")).toEqual([
+      "art/portrait/bust",
+      "lighting/warm",
+    ]);
+    // Adding an ancestor when a descendant is already staged is a no-op
+    expect(appendStagedTag(["art/portrait", "lighting/warm"], "art")).toEqual(["art/portrait", "lighting/warm"]);
+    // Siblings and shared-prefix non-ancestors stay intact
+    expect(appendStagedTag(["art/portrait"], "art/landscape")).toEqual(["art/portrait", "art/landscape"]);
+    expect(appendStagedTag(["art"], "artist")).toEqual(["art", "artist"]);
+    // Draft child tag also overrides staged ancestor in pending count/list
+    expect(collectPendingTags(["art"], "art/portrait")).toEqual(["art/portrait"]);
+    // Remove mode disables ancestor override so parent and child can both be removed explicitly
+    expect(appendStagedTag(["art"], "art/portrait", { overrideAncestors: false })).toEqual(["art", "art/portrait"]);
+    expect(appendStagedTag(["art/portrait"], "art", { overrideAncestors: false })).toEqual(["art/portrait", "art"]);
+  });
+
   it("collects both staged tags and an uncommitted input draft", () => {
     expect(collectPendingTags(["art/portrait"], "sketch")).toEqual(["art/portrait", "sketch"]);
     expect(collectPendingTags(["art/portrait"], "ART/PORTRAIT")).toEqual(["art/portrait"]);
@@ -201,5 +220,42 @@ describe("TagPromptDialog", () => {
     uiState.tagInputProps!.onEmptyEnter?.();
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith(["art/portrait", "sketch"]);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("overrides a pending parent tag with its child in Add mode, but keeps both in Remove mode", () => {
+    uiState.states = [];
+    uiState.groups = groups;
+    const onSubmit = vi.fn();
+    const render = (confirmLabel: "Add" | "Remove") => {
+      uiState.idx = 0;
+      return renderToStaticMarkup(
+        <TagPromptDialog
+          title={confirmLabel === "Add" ? "Add tags" : "Remove tags"}
+          label={confirmLabel === "Add" ? "Tags to add" : "Tags to remove"}
+          confirmLabel={confirmLabel}
+          onSubmit={onSubmit}
+          onClose={vi.fn()}
+        />,
+      );
+    };
+
+    // Add mode: staging art then art/portrait replaces art with art/portrait
+    render("Add");
+    uiState.tagInputProps!.onCommit("art");
+    uiState.tagInputProps!.onCommit("art/portrait");
+    const addHtml = render("Add");
+    expect(addHtml).toContain("Add 1 tag");
+    expect(addHtml).toContain('aria-label="Remove queued tag art/portrait"');
+    expect(addHtml).not.toContain('aria-label="Remove queued tag art"');
+
+    // Remove mode: staging art then art/portrait keeps both
+    uiState.states = [];
+    render("Remove");
+    uiState.tagInputProps!.onCommit("art");
+    uiState.tagInputProps!.onCommit("art/portrait");
+    const removeHtml = render("Remove");
+    expect(removeHtml).toContain("Remove 2 tags");
+    expect(removeHtml).toContain('aria-label="Remove queued tag art"');
+    expect(removeHtml).toContain('aria-label="Remove queued tag art/portrait"');
   });
 });

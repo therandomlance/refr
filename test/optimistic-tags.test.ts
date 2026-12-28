@@ -44,6 +44,9 @@ describe("optimistic tag computation", () => {
       "anatomy/hands",
       "reference/figure/arms",
     ]);
+
+    // Explicit parent + child in the same batch prunes the parent regardless of order
+    expect(computeOptimisticTags([], ["art/portrait", "art"], [], rules)).toEqual(["art/portrait"]);
   });
 
   it("evaluates browse files.list membership accurately", () => {

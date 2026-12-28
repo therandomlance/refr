@@ -47,8 +47,8 @@ export function computeOptimisticTags(
   );
   const set = new Set(current.map(normalize).filter(Boolean));
 
+  for (const n of explicit) set.add(n);
   for (const n of explicit) {
-    set.add(n);
     for (const anc of ancestors(n).slice(0, -1)) set.delete(anc);
   }
   for (const n of implied) {

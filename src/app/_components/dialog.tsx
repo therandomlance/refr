@@ -178,7 +178,11 @@ export function TagPromptDialog({
     },
   );
 
-  const pendingTags = useMemo(() => collectPendingTags(staged, draft), [staged, draft]);
+  const overrideAncestors = confirmLabel !== "Remove";
+  const pendingTags = useMemo(
+    () => collectPendingTags(staged, draft, { overrideAncestors }),
+    [staged, draft, overrideAncestors],
+  );
   const excludedSuggestions = useMemo(() => excludedSuggestionSet(staged), [staged]);
 
   const keepDialogFocus = () => {
@@ -192,7 +196,7 @@ export function TagPromptDialog({
   };
 
   const stageTag = (raw: string) => {
-    setStaged((prev) => appendStagedTag(prev, raw));
+    setStaged((prev) => appendStagedTag(prev, raw, { overrideAncestors }));
     keepDialogFocus();
   };
 
