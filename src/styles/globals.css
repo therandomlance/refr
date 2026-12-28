@@ -1181,7 +1181,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .tile-open:focus-visible { outline-offset: -3px; }
 .tile:focus-within .check, .tile:focus-within .deny { opacity: 1; }
 .tile-menu {
-  position: absolute; bottom: 8px; right: 8px; width: 30px; height: 30px; z-index: 2;
+  position: absolute; bottom: 8px; right: 8px; width: 30px; height: 30px; z-index: 4;
   border-radius: var(--r-sm); border: 0; background: rgba(12,12,14,.55); color: #fff;
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
   font-size: 20px; opacity: 0; cursor: pointer; transition: opacity var(--dur-fast);
@@ -1850,11 +1850,19 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .login-card .btn { min-height: 40px; }
 
 /* =====================================================================
-   Thumbnail tag badges (grid "Tags" toggle): wrap side by side, never block the tile click
+   Thumbnail tag badges (grid "Tags" toggle): wrap side by side, never block the tile click.
+   Progressively condenses to <= 2 rows; hover panel opens only when hovering those rows.
    ===================================================================== */
 .tile .tile-tags {
   position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 2; pointer-events: none;
-  display: flex; flex-wrap: wrap; gap: 4px; align-items: flex-end;
+  display: flex; align-items: flex-end; text-align: left;
+}
+.tile-tags-rows {
+  display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: flex-end; max-width: 100%;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+.tile-tags[data-tier="4"] .tile-tags-rows {
+  max-height: 50px; overflow: hidden; align-content: flex-end;
 }
 .tile-tag {
   display: inline-flex; align-items: center; max-width: 100%;
@@ -1863,11 +1871,60 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   background: color-mix(in oklab, var(--surface-2) 88%, transparent); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
 }
+.tile-tag-pfx {
+  color: var(--fg-muted); font-weight: 450;
+}
+.tile-tag-more {
+  padding: 2px 7px; font-weight: 650; font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  background: color-mix(in oklab, var(--surface-2) 92%, var(--accent) 16%);
+}
+.tile-tags-panel {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 1;
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 7px 8px; border-radius: calc(var(--tile-radius) - 2px);
+  background: color-mix(in oklab, var(--surface-1) 94%, transparent);
+  backdrop-filter: blur(12px) saturate(1.3); -webkit-backdrop-filter: blur(12px) saturate(1.3);
+  border: 1px solid var(--line-strong); box-shadow: var(--shadow-2);
+  opacity: 0; transform: translateY(4px); pointer-events: none;
+  overflow-y: auto; overscroll-behavior: contain;
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.tile-tags-panel-group {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 5px;
+}
+.tile-tags-panel-group + .tile-tags-panel-group {
+  padding-top: 4px; border-top: 1px solid var(--line-subtle);
+}
+.tile-tags-panel-parent {
+  font-size: 10px; font-weight: 600; color: var(--fg-subtle); flex: none;
+}
+.tile-tags-panel-leaves {
+  display: flex; flex-wrap: wrap; gap: 3px; min-width: 0;
+}
+.tile-tags-panel-chip {
+  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 500; line-height: 16px;
+  background: var(--fill-strong); color: var(--fg);
+}
+@media (hover: hover) {
+  .tile-tags[data-hover-panel="true"] > .tile-tags-rows { pointer-events: auto; }
+  .tile-tags[data-hover-panel="true"]:has(> .tile-tags-rows:hover) > .tile-tags-rows,
+  .tile-tags[data-hover-panel="true"]:has(> .tile-tags-panel:hover) > .tile-tags-rows {
+    opacity: 0;
+  }
+  .tile-tags[data-hover-panel="true"]:has(> .tile-tags-rows:hover) > .tile-tags-panel,
+  .tile-tags[data-hover-panel="true"] > .tile-tags-panel:hover {
+    opacity: 1; transform: translateY(0); pointer-events: auto;
+  }
+}
 .tile.vid .tile-tags { bottom: 30px; }
 @media (max-width: 960px) {
   .tile .tile-tags {
-    left: 4px; right: 4px; bottom: 4px; gap: 3px; row-gap: 4px;
-    max-height: 18px; overflow: hidden; align-items: flex-start; align-content: flex-start;
+    left: 4px; right: 4px; bottom: 4px; align-items: flex-start;
+  }
+  .tile .tile-tags-rows {
+    gap: 3px; row-gap: 4px; max-height: 18px; overflow: hidden; align-items: flex-start; align-content: flex-start;
   }
   .media-grid-root[data-has-selection="true"] .tile .tile-tags { right: 34px; }
   .tile-tag {

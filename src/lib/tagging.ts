@@ -32,3 +32,325 @@ export function tileTagBadges(
   }
   return out;
 }
+
+export type TileTagPill = {
+  key: string;
+  /** Muted parent prefix rendered before `label` in tier 2 (e.g. "marathon"). */
+  prefix?: string;
+  label: string;
+  title: string;
+  overflow?: boolean;
+};
+
+export type TileTagGroup = {
+  /** Parent path for the hover panel (relative to context if browsing a tag), or null for flat tags. */
+  parent: string | null;
+  items: { leaf: string; full: string }[];
+};
+
+export type TileTagLayout = {
+  /** 1 = default, 2 = prefix-grouped compound pills, 3 = no-prefix grouped pills, 4 = no-prefix grouped + overflow */
+  tier: 1 | 2 | 3 | 4;
+  pills: TileTagPill[];
+  /** Full grouped breakdown for the hover panel (empty on tier 1 / leafOnly). */
+  groups: TileTagGroup[];
+  overflowCount: number;
+};
+
+const PILL_PAD_X = 18; // 8px left + 8px right + slight border/subpixel buffer
+const OVERFLOW_PAD_X = 15;
+const PILL_GAP = 4;
+
+function estimateTextWidth(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    if ("ilI1.,:;/|!'` ".includes(ch)) w += 3.6;
+    else if ("fjrt()-[]".includes(ch)) w += 4.6;
+    else if ("mwMW…@#%&".includes(ch)) w += 9.2;
+    else if (ch >= "A" && ch <= "Z") w += 7.4;
+    else w += 6.2;
+  }
+  return Math.ceil(w * 1.04);
+}
+
+function estimatePillWidth(pill: Pick<TileTagPill, "prefix" | "label" | "overflow">): number {
+  const pad = pill.overflow ? OVERFLOW_PAD_X : PILL_PAD_X;
+  const text = pill.prefix ? `${pill.prefix}/${pill.label}` : pill.label;
+  return estimateTextWidth(text) + pad;
+}
+
+/** True when every pill fits horizontally without clipping and packs into `<= maxRows`. */
+function fitsCleanly(widths: number[], availW: number, maxRows: number): boolean {
+  let rows = 1;
+  let rowW = 0;
+  for (const w of widths) {
+    if (w > availW) return false;
+    if (rowW > 0 && rowW + PILL_GAP + w > availW) {
+      rows++;
+      if (rows > maxRows) return false;
+      rowW = w;
+    } else {
+      rowW = rowW > 0 ? rowW + PILL_GAP + w : w;
+    }
+  }
+  return true;
+}
+
+type ParsedEntry = {
+  full: string;
+  defaultLabel: string;
+  leaf: string;
+  parentFull: string | null;
+  parentShort: string | null;
+};
+
+type PillGroup = {
+  key: string;
+  parentFull: string | null;
+  parentShort: string | null;
+  items: ParsedEntry[];
+};
+
+/**
+ * Progressive 4-tier thumbnail tag layout targeting at most `maxRows` (default 2) rows:
+ *   1. Default behavior (`tileTagBadges` labels)
+ *   2. Prefix-grouped compound pills (no overflow)
+ *   3. Grouped pills with no prefix (no overflow)
+ *   4. Grouped pills with no prefix, with `+N` overflow
+ */
+export function layoutTileTags(
+  names: string[],
+  context?: string | null,
+  opts?: { leafOnly?: boolean; availableWidth?: number; maxRows?: number },
+): TileTagLayout {
+  if (opts?.leafOnly) {
+    const badges = tileTagBadges(names, context, { leafOnly: true });
+    return {
+      tier: 1,
+      pills: badges.map((b) => ({ key: b.full, label: b.label, title: b.full })),
+      groups: [],
+      overflowCount: 0,
+    };
+  }
+
+  const entries: ParsedEntry[] = [];
+  for (const full of names) {
+    if (context && (full === context || context.startsWith(full + "/"))) continue;
+    const relative = context && full.startsWith(context + "/") ? full.slice(context.length + 1) : full;
+    const parts = relative.split("/");
+    const leaf = parts[parts.length - 1] ?? relative;
+    const parentFull = parts.length >= 2 ? parts.slice(0, -1).join("/") : null;
+    const parentShort = parts.length >= 2 ? parts[parts.length - 2]! : null;
+    const defaultLabel = context && full.startsWith(context + "/") ? relative : tagLabel(full);
+    entries.push({ full, defaultLabel, leaf, parentFull, parentShort });
+  }
+
+  if (entries.length === 0) {
+    return { tier: 1, pills: [], groups: [], overflowCount: 0 };
+  }
+
+  const maxRows = opts?.maxRows ?? 2;
+  const availW = opts?.availableWidth;
+
+  // Tier 1: Default behavior
+  const tier1Pills: TileTagPill[] = entries.map((e) => ({
+    key: e.full,
+    label: e.defaultLabel,
+    title: e.full,
+  }));
+
+  if (availW === undefined || !Number.isFinite(availW) || availW <= 0) {
+    return { tier: 1, pills: tier1Pills, groups: [], overflowCount: 0 };
+  }
+
+  // If there is only a single flat tag (no parent to strip), keep Tier 1 even on ultra-narrow tiles.
+  if (entries.length === 1 && entries[0]!.parentFull === null) {
+    return { tier: 1, pills: tier1Pills, groups: [], overflowCount: 0 };
+  }
+
+  if (fitsCleanly(tier1Pills.map(estimatePillWidth), availW, maxRows)) {
+    return { tier: 1, pills: tier1Pills, groups: [], overflowCount: 0 };
+  }
+
+  // Group siblings that share an exact parent path; flat tags stay individual pills.
+  const pillGroups: PillGroup[] = [];
+  const byParent = new Map<string, PillGroup>();
+  for (const e of entries) {
+    if (e.parentFull === null) {
+      pillGroups.push({ key: e.full, parentFull: null, parentShort: null, items: [e] });
+    } else {
+      let g = byParent.get(e.parentFull);
+      if (!g) {
+        g = { key: `g:${e.parentFull}`, parentFull: e.parentFull, parentShort: e.parentShort, items: [] };
+        byParent.set(e.parentFull, g);
+        pillGroups.push(g);
+      }
+      g.items.push(e);
+    }
+  }
+
+  // Hover panel groups: combine flat tags into one `parent: null` section so they sit tidily side-by-side.
+  const hoverGroups: TileTagGroup[] = [];
+  let flatSection: TileTagGroup | null = null;
+  for (const g of pillGroups) {
+    if (g.parentFull === null) {
+      if (!flatSection) {
+        flatSection = { parent: null, items: [] };
+        hoverGroups.push(flatSection);
+      }
+      flatSection.items.push({ leaf: g.items[0]!.leaf, full: g.items[0]!.full });
+    } else {
+      hoverGroups.push({
+        parent: g.parentFull,
+        items: g.items.map((i) => ({ leaf: i.leaf, full: i.full })),
+      });
+    }
+  }
+
+  // Tier 2: Prefix-grouped compound pills (no overflow)
+  const tier2Pills: TileTagPill[] = pillGroups.map((g) => ({
+    key: g.key,
+    prefix: g.parentShort ?? undefined,
+    label: g.items.map((i) => i.leaf).join(", "),
+    title: g.items.map((i) => i.full).join(", "),
+  }));
+  if (fitsCleanly(tier2Pills.map(estimatePillWidth), availW, maxRows)) {
+    return { tier: 2, pills: tier2Pills, groups: hoverGroups, overflowCount: 0 };
+  }
+
+  // Tier 3: Grouped pills with no prefix (no overflow)
+  const tier3Pills: TileTagPill[] = pillGroups.map((g) => ({
+    key: g.key,
+    label: g.items.map((i) => i.leaf).join(", "),
+    title: g.items.map((i) => i.full).join(", "),
+  }));
+  if (fitsCleanly(tier3Pills.map(estimatePillWidth), availW, maxRows)) {
+    return { tier: 3, pills: tier3Pills, groups: hoverGroups, overflowCount: 0 };
+  }
+
+  // Tier 4: Grouped pills with no prefix, with `+N` overflow (strictly <= maxRows)
+  const pills: TileTagPill[] = [];
+  let row = 1;
+  let rowW = 0;
+  let shownTags = 0;
+  const totalTags = entries.length;
+
+  const moreWidthFor = (count: number) =>
+    count > 0 ? estimatePillWidth({ label: `+${count}`, overflow: true }) : 0;
+
+  // Suffix tag count after group index `gi`
+  const laterCounts = new Array<number>(pillGroups.length).fill(0);
+  for (let i = pillGroups.length - 2; i >= 0; i--) {
+    laterCounts[i] = laterCounts[i + 1]! + pillGroups[i + 1]!.items.length;
+  }
+
+  /** Trim a multi-leaf group to the longest whole-leaf prefix fitting within `budgetW`. */
+  const fitLeaves = (g: PillGroup, budgetW: number, reserveMoreFor: (omittedFromGroup: number) => number) => {
+    let bestCount = 0;
+    let bestLabel = "";
+    let bestW = 0;
+    for (let k = 1; k <= g.items.length; k++) {
+      const label = g.items.slice(0, k).map((i) => i.leaf).join(", ");
+      const w = estimatePillWidth({ label });
+      const needMore = reserveMoreFor(g.items.length - k);
+      const totalNeeded = needMore > 0 ? w + PILL_GAP + needMore : w;
+      if (totalNeeded <= budgetW) {
+        bestCount = k;
+        bestLabel = label;
+        bestW = w;
+      } else {
+        break;
+      }
+    }
+    return { count: bestCount, label: bestLabel, width: bestW };
+  };
+
+  for (let gi = 0; gi < pillGroups.length; gi++) {
+    const g = pillGroups[gi]!;
+    const later = laterCounts[gi]!;
+    const fullLabel = g.items.map((i) => i.leaf).join(", ");
+    const fullW = estimatePillWidth({ label: fullLabel });
+
+    // Try placing the whole group cleanly first.
+    const tryWholeOnRow = (r: number, curW: number): boolean => {
+      const spaceLeft = curW > 0 ? availW - curW - PILL_GAP : availW;
+      const omittedIfStopAfter = totalTags - (shownTags + g.items.length);
+      // On the last row (or if there are no later groups), make sure any `+N` fits right alongside.
+      const needMore = r === maxRows || later === 0 ? moreWidthFor(omittedIfStopAfter) : 0;
+      const needed = needMore > 0 ? fullW + PILL_GAP + needMore : fullW;
+      return needed <= spaceLeft;
+    };
+
+    if (tryWholeOnRow(row, rowW)) {
+      pills.push({ key: g.key, label: fullLabel, title: g.items.map((i) => i.full).join(", ") });
+      rowW = rowW > 0 ? rowW + PILL_GAP + fullW : fullW;
+      shownTags += g.items.length;
+      continue;
+    }
+
+    // If the whole group doesn't fit on the current row, try advancing to the next row first.
+    if (rowW > 0 && row < maxRows && tryWholeOnRow(row + 1, 0)) {
+      row++;
+      rowW = 0;
+      pills.push({ key: g.key, label: fullLabel, title: g.items.map((i) => i.full).join(", ") });
+      rowW = fullW;
+      shownTags += g.items.length;
+      continue;
+    }
+
+    // Otherwise, if this is a multi-leaf group, try fitting a trimmed prefix of its leaves.
+    if (g.items.length > 1) {
+      const reserve = (omittedFromGroup: number) => {
+        const omittedTotal = totalTags - (shownTags + (g.items.length - omittedFromGroup));
+        return row === maxRows || later === 0 ? moreWidthFor(omittedTotal) : 0;
+      };
+      const curSpace = rowW > 0 ? availW - rowW - PILL_GAP : availW;
+      let fit = fitLeaves(g, curSpace, reserve);
+      if (fit.count === 0 && rowW > 0 && row < maxRows) {
+        row++;
+        rowW = 0;
+        const nextReserve = (omittedFromGroup: number) => {
+          const omittedTotal = totalTags - (shownTags + (g.items.length - omittedFromGroup));
+          return row === maxRows || later === 0 ? moreWidthFor(omittedTotal) : 0;
+        };
+        fit = fitLeaves(g, availW, nextReserve);
+      }
+      if (fit.count > 0) {
+        const chosen = g.items.slice(0, fit.count);
+        pills.push({ key: g.key, label: fit.label, title: chosen.map((i) => i.full).join(", ") });
+        rowW = rowW > 0 ? rowW + PILL_GAP + fit.width : fit.width;
+        shownTags += fit.count;
+        // If we are on the final row and had to trim this group, stop here so `+N` sits cleanly next to it.
+        if (row === maxRows) break;
+        continue;
+      }
+    }
+
+    // Group doesn't fit on current row or next row -> stop packing (remaining go into `+N`).
+    break;
+  }
+
+  // Fallback for ultra-narrow tiles: always show at least the first leaf (CSS ellipsis handles clipping).
+  if (pills.length === 0) {
+    const first = entries[0]!;
+    pills.push({ key: first.full, label: first.leaf, title: first.full });
+    shownTags = 1;
+  }
+
+  const overflowCount = Math.max(0, totalTags - shownTags);
+  if (overflowCount > 0) {
+    pills.push({
+      key: "__overflow__",
+      label: `+${overflowCount}`,
+      title: `${overflowCount} more ${overflowCount === 1 ? "tag" : "tags"}`,
+      overflow: true,
+    });
+  }
+
+  return {
+    tier: 4,
+    pills,
+    groups: hoverGroups,
+    overflowCount,
+  };
+}

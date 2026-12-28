@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
+const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, thumbnailTagHoverPanel: undefined as boolean | undefined, customTags: undefined as string[] | undefined, customWidth: undefined as number | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
 // Capture the rendered control to exercise its async handler without a DOM dependency.
 vi.mock("react/jsx-dev-runtime", async (original) => {
   const runtime = await original<typeof import("react/jsx-dev-runtime")>();
@@ -39,8 +39,10 @@ vi.mock("@tanstack/react-virtual", () => ({
   },
 }));
 vi.mock("refr/trpc/react", () => {
-  const file = { id: "ui1", mediaType: "image", width: 100, height: 100, duration: null, mtime: 0, tags: ["reference/pose"] };
-  const query = () => ({
+  const makeFile = () => ({ id: "ui1", mediaType: "image", width: state.customWidth ?? 100, height: 100, duration: null, mtime: 0, tags: state.customTags ?? ["reference/pose"] });
+  const query = () => {
+    const file = makeFile();
+    return {
     data: state.failed || state.firstPagePending ? undefined : {
       items: state.extraFiles ? [file, { ...file, id: "ui2", width: 200 }, { ...file, id: "ui3", width: 50 }] : [file],
       pages: [{ items: state.extraFiles ? [file, { ...file, id: "ui2", width: 200 }, { ...file, id: "ui3", width: 50 }] : [file] }],
@@ -48,13 +50,14 @@ vi.mock("refr/trpc/react", () => {
     isError: state.failed, error: new Error("offline"), isLoading: state.firstPagePending, isFetching: state.firstPagePending,
     dataUpdatedAt: 1000,
     fetchNextPage: vi.fn(), fetchPreviousPage: vi.fn(), refetch: vi.fn(),
-  });
+  }; };
   const mutation = () => ({ isPending: false, mutate: vi.fn(), mutateAsync: async () => ({ changes: [] }) });
   const timeline = () => ({ data: state.timeline ? [{ year: 1970, month: 1, count: state.monthCount, minMtime: 0, maxMtime: 0 }] : undefined });
-  const month = (_input: unknown, options: { initialData?: { items: typeof file[] }; enabled?: boolean }) => options;
+  const month = (_input: unknown, options: { initialData?: { items: ReturnType<typeof makeFile>[] }; enabled?: boolean }) => options;
   return { api: {
     useUtils: () => ({ client: { files: { ids: { query: state.idsQuery } } } }),
-    useQueries: (getQueries: (t: { files: { list: typeof month }; search: { query: typeof month } }) => ReturnType<typeof month>[], options: { combine: (results: { data?: { items: typeof file[] }; error: Error | null; refetch: () => void }[]) => unknown }) => {
+    useQueries: (getQueries: (t: { files: { list: typeof month }; search: { query: typeof month } }) => ReturnType<typeof month>[], options: { combine: (results: { data?: { items: ReturnType<typeof makeFile>[] }; error: Error | null; refetch: () => void }[]) => unknown }) => {
+      const file = makeFile();
       const queries = getQueries({ files: { list: month }, search: { query: month } });
       state.monthSeeds = queries.filter((q) => q.initialData).length;
       state.monthRequests = queries.filter((q) => q.enabled && !q.initialData).length;
@@ -62,7 +65,7 @@ vi.mock("refr/trpc/react", () => {
     },
     files: { list: { useQuery: query, useInfiniteQuery: query }, timeline: { useQuery: timeline }, setFavorite: { useMutation: mutation } },
     search: { query: { useInfiniteQuery: (_input: unknown, options: { staleTime?: string }) => { state.searchOptions = options; return query(); } }, timeline: { useQuery: timeline } },
-    settings: { get: { useQuery: () => ({ data: state.defaultLayout ? { defaultThumbnailLayout: state.defaultLayout } : undefined }) }, patch: { useMutation: () => ({ isPending: false, mutate: state.patchSettings }) } },
+    settings: { get: { useQuery: () => ({ data: (state.defaultLayout !== undefined || state.thumbnailTagHoverPanel !== undefined) ? { ...(state.defaultLayout ? { defaultThumbnailLayout: state.defaultLayout } : {}), ...(state.thumbnailTagHoverPanel !== undefined ? { thumbnailTagHoverPanel: state.thumbnailTagHoverPanel } : {}) } : undefined }) }, patch: { useMutation: () => ({ isPending: false, mutate: state.patchSettings }) } },
     tags: {
       forFiles: { useQuery: (_input: unknown, options?: { enabled?: boolean }) => { state.tagQueryEnabled.push(options?.enabled ?? true); return { data: [] }; } },
       setTags: { useMutation: mutation },
@@ -257,6 +260,46 @@ it("renders embedded tile tags without enabling per-tile tags.forFiles queries a
     expect(mobileHtml).not.toContain(">reference/pose<");
   } finally {
     state.narrow = false;
+  }
+});
+
+it("condenses tall multi-tag tiles and respects the thumbnailTagHoverPanel setting", () => {
+  try {
+    state.customWidth = 55; // tall portrait tile (~165px wide at 300px row height)
+    state.customTags = [
+      "fanart/marathon/assasin",
+      "fanart/marathon/destroyer",
+      "fanart/marathon/rook",
+      "fanart/marathon/thief",
+      "fanart/marathon/triage",
+      "fanart/marathon/vandal",
+    ];
+    state.thumbnailTagHoverPanel = true;
+    const enabledHtml = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1"] },
+      tagBadges: {},
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(enabledHtml).toContain('data-tier="4"');
+    expect(enabledHtml).toContain('data-hover-panel="true"');
+    expect(enabledHtml).toContain('class="tile-tags-panel scroll-thin"');
+    expect(enabledHtml).toContain("tile-tag-more");
+
+    state.thumbnailTagHoverPanel = false;
+    const disabledHtml = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1"] },
+      tagBadges: {},
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(disabledHtml).toContain('data-tier="4"');
+    expect(disabledHtml).not.toContain('data-hover-panel="true"');
+    expect(disabledHtml).not.toContain("tile-tags-panel");
+  } finally {
+    state.customWidth = undefined;
+    state.customTags = undefined;
+    state.thumbnailTagHoverPanel = undefined;
   }
 });
 

@@ -330,6 +330,16 @@ export default function SettingsPage() {
                         <label className="mt-1 flex items-center gap-2 text-sm">
                           <input
                             type="checkbox"
+                            checked={s.thumbnailTagHoverPanel}
+                            onChange={(e) => save({ thumbnailTagHoverPanel: e.target.checked })}
+                          />
+                          <span>
+                            <Highlight text="Show expanded tag panel when hovering thumbnail tags" />
+                          </span>
+                        </label>
+                        <label className="mt-1 flex items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
                             checked={s.skipTagRemoveConfirm}
                             onChange={(e) => save({ skipTagRemoveConfirm: e.target.checked })}
                           />

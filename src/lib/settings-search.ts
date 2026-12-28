@@ -171,6 +171,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "Rows (full)",
       "Columns (full)",
       "Square (cropped)",
+      "Show expanded tag panel when hovering thumbnail tags",
       "Skip confirmation when removing tags",
     ],
   },

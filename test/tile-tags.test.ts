@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { db } from "refr/server/db";
-import { tileTagBadges } from "refr/lib/tagging";
+import { layoutTileTags, tileTagBadges } from "refr/lib/tagging";
 import { executeList, idsWhere, listByOrderedIds, timelineMonth } from "refr/server/services/fileQuery";
 import { setTags } from "refr/server/services/tags";
+import * as config from "refr/server/services/config";
 
 describe("tileTagBadges", () => {
   it("drops the browsed tag and its ancestors, shows descendants relative to it", () => {
@@ -33,6 +34,116 @@ describe("tileTagBadges", () => {
       "nsfw",
       "loki",
     ]);
+  });
+});
+
+describe("layoutTileTags progressive tiers", () => {
+  const owlHouse = [
+    "fanart/the owl house/amity",
+    "fanart/the owl house/luz",
+    "rating/safe",
+    "reference/tomboy",
+  ];
+  const marathon = [
+    "fanart/marathon/assasin",
+    "fanart/marathon/destroyer",
+    "fanart/marathon/rook",
+    "fanart/marathon/thief",
+    "fanart/marathon/triage",
+    "fanart/marathon/vandal",
+  ];
+  const pokemon = [
+    "character/furry/bunny",
+    "character/furry/canine",
+    "fanart/pokemon/lopunny",
+    "fanart/pokemon/lucario",
+    "rating/safe",
+  ];
+
+  it("uses tier 1 (default) when tags fit cleanly in 2 rows", () => {
+    const res = layoutTileTags(owlHouse, null, { availableWidth: 320 });
+    expect(res.tier).toBe(1);
+    expect(res.pills.map((p) => p.label)).toEqual([
+      "…/the owl house/amity",
+      "…/the owl house/luz",
+      "rating/safe",
+      "reference/tomboy",
+    ]);
+    expect(res.groups).toEqual([]);
+    expect(res.overflowCount).toBe(0);
+  });
+
+  it("steps to tier 2 (prefix-grouped compound pills, no overflow) when tier 1 exceeds 2 rows", () => {
+    // At ~220px, tier 1 wraps owlHouse to 3 rows, whereas tier 2 merges amity+luz into 2 rows with prefixes.
+    const res = layoutTileTags(owlHouse, null, { availableWidth: 220 });
+    expect(res.tier).toBe(2);
+    expect(res.overflowCount).toBe(0);
+    expect(res.pills.map((p) => (p.prefix ? `${p.prefix}/${p.label}` : p.label))).toEqual([
+      "the owl house/amity, luz",
+      "rating/safe",
+      "reference/tomboy",
+    ]);
+    expect(res.groups.length).toBe(3);
+  });
+
+  it("steps to tier 3 (grouped pills, no prefix, no overflow) when tier 2 does not fit in 2 rows", () => {
+    // At ~168px, pokemon's tier 2 (furry/bunny, canine + pokemon/lopunny, lucario + rating/safe) needs 3 rows,
+    // while tier 3 (bunny, canine + lopunny, lucario + safe) fits in 2 rows with no overflow.
+    const res = layoutTileTags(pokemon, null, { availableWidth: 168 });
+    expect(res.tier).toBe(3);
+    expect(res.overflowCount).toBe(0);
+    expect(res.pills.every((p) => p.prefix === undefined)).toBe(true);
+    expect(res.pills.map((p) => p.label)).toEqual(["bunny, canine", "lopunny, lucario", "safe"]);
+    expect(res.groups.map((g) => g.parent)).toEqual(["character/furry", "fanart/pokemon", "rating"]);
+  });
+
+  it("steps to tier 4 (grouped pills, no prefix, with +N overflow) when even tier 3 cannot fit", () => {
+    const res = layoutTileTags(marathon, null, { availableWidth: 168 });
+    expect(res.tier).toBe(4);
+    expect(res.pills.every((p) => p.prefix === undefined)).toBe(true);
+    expect(res.overflowCount).toBeGreaterThan(0);
+    expect(res.pills[res.pills.length - 1]).toMatchObject({
+      label: `+${res.overflowCount}`,
+      overflow: true,
+    });
+    const shownLeaves = res.pills
+      .filter((p) => !p.overflow)
+      .flatMap((p) => p.label.split(", "));
+    expect(shownLeaves.length + res.overflowCount).toBe(marathon.length);
+  });
+
+  it("keeps flat tags as separate pills and groups only tags sharing the exact parent path", () => {
+    const mixed = ["alpha", "beta", "a/foo/one", "b/foo/two", "a/foo/three"];
+    const res = layoutTileTags(mixed, null, { availableWidth: 150 });
+    expect(res.tier).toBeGreaterThanOrEqual(2);
+    const labels = res.pills.filter((p) => !p.overflow).map((p) => p.label);
+    // alpha and beta must not be merged together; a/foo/* merges one+three, separate from b/foo/two
+    expect(labels).toContain("alpha");
+    expect(labels).toContain("beta");
+    expect(labels).toContain("one, three");
+    expect(labels).toContain("two");
+  });
+
+  it("preserves leafOnly on narrow/mobile viewports", () => {
+    const res = layoutTileTags(marathon, null, { leafOnly: true, availableWidth: 120 });
+    expect(res.tier).toBe(1);
+    expect(res.groups).toEqual([]);
+    expect(res.pills.map((p) => p.label)).toEqual(["assasin", "destroyer", "rook", "thief", "triage", "vandal"]);
+  });
+});
+
+describe("thumbnailTagHoverPanel config", () => {
+  it("defaults to true and persists changes", () => {
+    const original = config.get().thumbnailTagHoverPanel;
+    try {
+      expect(typeof original).toBe("boolean");
+      config.patch({ thumbnailTagHoverPanel: false });
+      expect(config.get().thumbnailTagHoverPanel).toBe(false);
+      config.patch({ thumbnailTagHoverPanel: true });
+      expect(config.get().thumbnailTagHoverPanel).toBe(true);
+    } finally {
+      config.patch({ thumbnailTagHoverPanel: original });
+    }
   });
 });
 

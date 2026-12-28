@@ -31,7 +31,7 @@ import { staticSuggestionOptions, useTagEdit } from "./tag-actions";
 import { Icon } from "./icon";
 import { useActionFeedback } from "./action-feedback";
 import { FILE_SHORTCUTS, isTypingTarget, overlayOpen } from "refr/lib/keyboard";
-import { tileTagBadges } from "refr/lib/tagging";
+import { layoutTileTags } from "refr/lib/tagging";
 import type { GridMenuActions } from "./file-menu";
 import { moveQueueItemTo } from "refr/lib/queue-order";
 import { thumbUrl } from "refr/lib/thumbs";
@@ -115,6 +115,7 @@ export function MediaGrid({
   const settings = api.settings.get.useQuery();
   const [layout, setLayout] = useState<Layout>(() => settings.data?.defaultThumbnailLayout ?? "horizontal");
   const [size, setSize] = useState<TileSize>(() => settings.data?.defaultThumbnailSize ?? "medium");
+  const tagHoverPanel = settings.data?.thumbnailTagHoverPanel ?? true;
   const isNarrow = useMediaQuery(NARROW_MEDIA_QUERY);
   // Automatically transition full thumbnails to a square grid when the window narrows (rail moves to bottom).
   const effectiveLayout: Layout = isNarrow ? "square" : layout;
@@ -975,7 +976,7 @@ export function MediaGrid({
     if (next !== ids) onReorder(next);
   };
 
-  const renderTile = (f: FileSummary) => {
+  const renderTile = (f: FileSummary, innerWidth?: number, innerHeight?: number) => {
     const index = indexOf.get(f.id) ?? -1;
     return (
       <div
@@ -1101,6 +1102,18 @@ export function MediaGrid({
         >
           <ThumbImg id={f.id} />
           <span className="ovl" />
+          {tagBadges && (
+            <TileTags
+              id={f.id}
+              tags={f.tags}
+              context={tagBadges.context}
+              leafOnly={isNarrow}
+              tileWidth={innerWidth}
+              tileHeight={innerHeight}
+              isVideo={f.mediaType === "video"}
+              hoverPanel={tagHoverPanel && !isNarrow}
+            />
+          )}
         </button>
         {tileActions ? (
           tileActions(f)
@@ -1131,7 +1144,6 @@ export function MediaGrid({
             }}
           ><Icon name="more" /></button>
         )}
-        {tagBadges && <TileTags id={f.id} tags={f.tags} context={tagBadges.context} leafOnly={isNarrow} />}
         {f.mediaType === "video" && (
           <div className="badge">{formatDuration(f.duration)}</div>
         )}
@@ -1375,7 +1387,7 @@ export function MediaGrid({
                           transform: `translate3d(${left}px, ${y}px, 0)`,
                         }}
                       >
-                        {renderTileSized(f)}
+                        {renderTileSized(f, Math.max(0, w - 2 * pad), row.height)}
                       </div>,
                     );
                   }
@@ -1450,7 +1462,7 @@ export function MediaGrid({
                       transform: `translate3d(${c.left}px, ${c.top}px, 0)`,
                     }}
                   >
-                    {renderTileSized(c.file)}
+                    {renderTileSized(c.file, Math.max(0, colWidth - 2 * PAD), Math.max(0, c.height - 2 * PAD))}
                   </div>
                 ));
             })()}
@@ -1500,25 +1512,84 @@ export function MediaGrid({
     </div>
   );
 
-  function renderTileSized(f: FileSummary) {
+  function renderTileSized(f: FileSummary, innerWidth?: number, innerHeight?: number) {
     return (
-      <div style={{ width: "100%", height: "100%" }}>{renderTile(f)}</div>
+      <div style={{ width: "100%", height: "100%" }}>{renderTile(f, innerWidth, innerHeight)}</div>
     );
   }
 }
 
 /** A thumbnail's tags as badges along its bottom edge. Uses tags embedded in
  *  `FileSummary` (fetched in one batched query per grid page); falls back to
- *  `tags.forFiles` only when a caller omits them. */
-function TileTags({ id, tags, context, leafOnly }: { id: string; tags?: string[]; context?: string | null; leafOnly?: boolean }) {
+ *  `tags.forFiles` only when a caller omits them. Progressively condenses to
+ *  stay within 2 rows and reveals the full grouped list when hovering the tag
+ *  rows (if enabled in Settings). */
+function TileTags({
+  id,
+  tags,
+  context,
+  leafOnly,
+  tileWidth,
+  tileHeight,
+  isVideo,
+  hoverPanel,
+}: {
+  id: string;
+  tags?: string[];
+  context?: string | null;
+  leafOnly?: boolean;
+  tileWidth?: number;
+  tileHeight?: number;
+  isVideo?: boolean;
+  hoverPanel?: boolean;
+}) {
   const q = api.tags.forFiles.useQuery({ fileIds: [id] }, { enabled: tags === undefined, staleTime: 60_000 });
   const raw = tags ?? q.data;
-  const badges = useMemo(() => tileTagBadges(raw ?? [], context, { leafOnly }), [raw, context, leafOnly]);
-  if (!badges.length) return null;
+  const availableWidth = tileWidth !== undefined ? Math.max(0, tileWidth - 12) : undefined;
+  const layout = useMemo(
+    () => layoutTileTags(raw ?? [], context, { leafOnly, availableWidth }),
+    [raw, context, leafOnly, availableWidth],
+  );
+  if (!layout.pills.length) return null;
+  const showHoverPanel = Boolean(hoverPanel && layout.tier > 1 && layout.groups.length > 0);
+  const panelMaxHeight = tileHeight ? Math.max(72, tileHeight - (isVideo ? 42 : 16)) : undefined;
   return (
-    <div className="tile-tags">
-      {badges.map((b) => <span key={b.full} className="tile-tag" title={b.full}>{b.label}</span>)}
-    </div>
+    <span
+      className="tile-tags"
+      data-tier={layout.tier}
+      data-hover-panel={showHoverPanel ? "true" : undefined}
+    >
+      <span className="tile-tags-rows">
+        {layout.pills.map((p) => (
+          <span
+            key={p.key}
+            className={`tile-tag${p.overflow ? " tile-tag-more" : ""}`}
+            title={p.title}
+          >
+            {p.prefix ? <><span className="tile-tag-pfx">{p.prefix}/</span>{p.label}</> : p.label}
+          </span>
+        ))}
+      </span>
+      {showHoverPanel && (
+        <span
+          className="tile-tags-panel scroll-thin"
+          style={panelMaxHeight ? { maxHeight: panelMaxHeight } : undefined}
+        >
+          {layout.groups.map((g, gi) => (
+            <span key={g.parent ?? `__flat_${gi}`} className="tile-tags-panel-group">
+              {g.parent && <span className="tile-tags-panel-parent">{g.parent}/</span>}
+              <span className="tile-tags-panel-leaves">
+                {g.items.map((item) => (
+                  <span key={item.full} className="tile-tags-panel-chip" title={item.full}>
+                    {item.leaf}
+                  </span>
+                ))}
+              </span>
+            </span>
+          ))}
+        </span>
+      )}
+    </span>
   );
 }
 
