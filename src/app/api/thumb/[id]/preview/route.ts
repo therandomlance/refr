@@ -18,7 +18,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
 
   const file = await db.file.findUnique({
     where: { id },
-    select: { mediaType: true, duration: true, paths: { select: { path: true } } },
+    select: { mediaType: true, duration: true, width: true, height: true, paths: { select: { path: true } } },
   });
   if (file?.mediaType !== "video") {
     return new NextResponse(null, { status: 404, headers: NO_STORE });
@@ -39,6 +39,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       fileId: id,
       filePath: existing,
       duration: file.duration,
+      width: file.width,
+      height: file.height,
       signal: req.signal,
     });
   } catch (err) {

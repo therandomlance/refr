@@ -36,6 +36,7 @@ type InFlightPreview = {
 };
 
 type PreviewState = {
+  filterVersion?: number;
   cache: Map<string, VideoPreview>;
   cacheBytes: number;
   inFlight: Map<string, InFlightPreview>;
@@ -46,8 +47,10 @@ type PreviewState = {
   queue: QueuedTask[];
 };
 
+const FILTER_VERSION = 2;
 const globalForPreview = globalThis as typeof globalThis & { refrVideoPreview?: PreviewState };
 const state: PreviewState = (globalForPreview.refrVideoPreview ??= {
+  filterVersion: FILTER_VERSION,
   cache: new Map(),
   cacheBytes: 0,
   inFlight: new Map(),
@@ -57,11 +60,27 @@ const state: PreviewState = (globalForPreview.refrVideoPreview ??= {
   running: 0,
   queue: [],
 });
+if (state.filterVersion !== FILTER_VERSION) {
+  state.failed.clear();
+  state.cache.clear();
+  state.cacheBytes = 0;
+  state.filterVersion = FILTER_VERSION;
+}
 
-const VIDEO_FILTER =
-  `scale='min(${PREVIEW_MAX_DIM},iw)':'min(${PREVIEW_MAX_DIM},ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,` +
-  `scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)',` +
-  `fps=${PREVIEW_FPS}`;
+/**
+ * Build a quote-free, expression-comma-free filtergraph compatible with every
+ * FFmpeg version (older FFmpeg filtergraph parsers choke on chained single-quoted
+ * `min(...)` expressions). Passing the video's stored dimensions prevents upscaling
+ * small clips while `force_original_aspect_ratio=decrease` handles any rotation.
+ */
+export function buildPreviewFilter(width?: number | null, height?: number | null): string {
+  const longest =
+    width != null && height != null && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+      ? Math.max(width, height)
+      : PREVIEW_MAX_DIM;
+  const maxBox = Math.max(2, Math.min(PREVIEW_MAX_DIM, Math.round(longest)));
+  return `scale=${maxBox}:${maxBox}:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=${PREVIEW_FPS}`;
+}
 
 /**
  * Pick the clip start timestamp in seconds.
@@ -164,6 +183,7 @@ function scheduleWork<T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> 
 async function runFfmpegPreview(
   videoPath: string,
   seek: number,
+  videoFilter: string,
   codec: "libx264" | "libvpx",
   signal: AbortSignal,
 ): Promise<{ preview: VideoPreview | null; missingFfmpeg?: boolean; missingX264?: boolean }> {
@@ -203,7 +223,7 @@ async function runFfmpegPreview(
     "-an",
     "-sn",
     "-dn",
-    "-vf", VIDEO_FILTER,
+    "-vf", videoFilter,
     ...codecArgs,
     tmpOut,
   ];
@@ -236,16 +256,19 @@ async function runFfmpegPreview(
 async function encodePreview(
   videoPath: string,
   duration: number | null | undefined,
+  width: number | null | undefined,
+  height: number | null | undefined,
   signal: AbortSignal,
 ): Promise<VideoPreview | null> {
   if (Date.now() < state.ffmpegMissingUntil) return null;
+  const videoFilter = buildPreviewFilter(width, height);
   const primarySeek = computePreviewSeek(duration);
   const seeks = primarySeek > 0 ? [primarySeek, 0] : [0];
 
   for (const seek of seeks) {
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     const primaryCodec = state.x264Unavailable ? "libvpx" : "libx264";
-    const first = await runFfmpegPreview(videoPath, seek, primaryCodec, signal);
+    const first = await runFfmpegPreview(videoPath, seek, videoFilter, primaryCodec, signal);
     if (first.preview) return first.preview;
     if (first.missingFfmpeg) {
       state.ffmpegMissingUntil = Date.now() + FFMPEG_MISSING_TTL_MS;
@@ -253,7 +276,7 @@ async function encodePreview(
     }
     if (first.missingX264) {
       state.x264Unavailable = true;
-      const fallback = await runFfmpegPreview(videoPath, seek, "libvpx", signal);
+      const fallback = await runFfmpegPreview(videoPath, seek, videoFilter, "libvpx", signal);
       if (fallback.preview) return fallback.preview;
       if (fallback.missingFfmpeg) {
         state.ffmpegMissingUntil = Date.now() + FFMPEG_MISSING_TTL_MS;
@@ -273,9 +296,11 @@ export async function getOrGenerateVideoPreview(opts: {
   fileId: string;
   filePath: string;
   duration?: number | null;
+  width?: number | null;
+  height?: number | null;
   signal?: AbortSignal;
 }): Promise<VideoPreview | null> {
-  const { fileId, filePath, duration, signal } = opts;
+  const { fileId, filePath, duration, width, height, signal } = opts;
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 
   const cached = getFromCache(fileId);
@@ -286,7 +311,7 @@ export async function getOrGenerateVideoPreview(opts: {
   if (!entry) {
     const controller = new AbortController();
     const promise = scheduleWork(
-      () => encodePreview(filePath, duration, controller.signal),
+      () => encodePreview(filePath, duration, width, height, controller.signal),
       controller.signal,
     )
       .then((preview) => {

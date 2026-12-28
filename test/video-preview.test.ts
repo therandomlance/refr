@@ -8,6 +8,7 @@ import { db } from "refr/server/db";
 import * as config from "refr/server/services/config";
 import { paths } from "refr/server/services/dataDir";
 import {
+  buildPreviewFilter,
   computePreviewSeek,
   getOrGenerateVideoPreview,
   PREVIEW_MAX_DIM,
@@ -29,7 +30,7 @@ vi.mock("refr/server/services/requestAuth", () => ({ requestAuthed: async () => 
 import { GET } from "refr/app/api/thumb/[id]/preview/route";
 
 describe("video preview helpers", () => {
-  it("computes seek offsets cleanly for short, long, and unknown durations", () => {
+  it("computes seek offsets and quote-free scale filters cleanly", () => {
     expect(computePreviewSeek(null)).toBe(0);
     expect(computePreviewSeek(undefined)).toBe(0);
     expect(computePreviewSeek(0)).toBe(0);
@@ -38,6 +39,12 @@ describe("video preview helpers", () => {
     expect(computePreviewSeek(5)).toBeCloseTo(0.5);
     expect(computePreviewSeek(30)).toBeCloseTo(3);
     expect(computePreviewSeek(600)).toBeCloseTo(60);
+
+    const large = buildPreviewFilter(1920, 1080);
+    expect(large).toBe("scale=320:320:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=12");
+    expect(large).not.toContain("'");
+    expect(buildPreviewFilter(200, 150)).toContain("scale=200:200:");
+    expect(buildPreviewFilter(null, null)).toContain("scale=320:320:");
   });
 
   it("builds versioned preview URLs and indexes the setting in settings search", () => {
