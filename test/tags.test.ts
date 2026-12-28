@@ -1,6 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import { db } from "refr/server/db";
-import { deleteTag, invalidateTreeCache, merge, normalize, rename, setTags, tree, undoTags, TagUndoConflict } from "refr/server/services/tags";
+import {
+  clearRedundantParentTags,
+  countRedundantParentTags,
+  deleteTag,
+  getOrCreateTag,
+  invalidateTreeCache,
+  merge,
+  normalize,
+  rename,
+  setTags,
+  tree,
+  undoTags,
+  TagUndoConflict,
+} from "refr/server/services/tags";
 
 async function tagNamesOf(fileId: string): Promise<string[]> {
   const rows = await db.fileTag.findMany({ where: { fileId }, include: { tag: true } });
@@ -65,6 +78,76 @@ describe("tags", () => {
     // adding the more specific child makes the parent redundant
     await setTags(["red1"], ["artwork/fanart/warframe/loki"], []);
     expect(await tagNamesOf("red1")).toEqual(["artwork/fanart/warframe/loki"]);
+  });
+
+  it("bulk-adding a parent tag skips images that already have a descendant tag", async () => {
+    const ids = ["bulk-par-1", "bulk-par-2", "bulk-par-3"];
+    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" as const })) });
+    try {
+      await setTags(["bulk-par-1"], ["fanart/brand new animal/michiru"], []);
+      await setTags(["bulk-par-2"], ["artwork/furry/canine"], []);
+
+      const { changes } = await setTags(ids, ["fanart/brand new animal"], []);
+      // bulk-par-1 already carries a child tag, so it stays unchanged without a redundant parent
+      expect(await tagNamesOf("bulk-par-1")).toEqual(["fanart/brand new animal/michiru"]);
+      expect(await tagNamesOf("bulk-par-2")).toEqual(["artwork/furry/canine", "fanart/brand new animal"]);
+      expect(await tagNamesOf("bulk-par-3")).toEqual(["fanart/brand new animal"]);
+      expect(changes.map((c) => c.fileId).sort()).toEqual(["bulk-par-2", "bulk-par-3"]);
+
+      // Replacing a child with its parent in the same call still adds the parent
+      await setTags(["bulk-par-1"], ["fanart/brand new animal"], ["fanart/brand new animal/michiru"]);
+      expect(await tagNamesOf("bulk-par-1")).toEqual(["fanart/brand new animal"]);
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: { startsWith: "fanart/brand new animal" } } });
+      await db.tag.deleteMany({ where: { name: "artwork/furry/canine" } });
+      invalidateTreeCache();
+    }
+  });
+
+  it("counts and clears pre-existing redundant parent tags without touching sibling prefixes", async () => {
+    const ids = ["maint-red-1", "maint-red-2", "maint-red-3"];
+    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" as const })) });
+    try {
+      const tRoot = await getOrCreateTag("maint/bna");
+      const tMid = await getOrCreateTag("maint/bna/season1");
+      const tLeaf = await getOrCreateTag("maint/bna/season1/michiru");
+      const tArt = await getOrCreateTag("maintart");
+      const tArtwork = await getOrCreateTag("maintartwork");
+
+      // maint-red-1 has all 3 levels (2 redundant parents)
+      // maint-red-2 has root + mid (1 redundant parent) + non-hierarchical sibling prefix pair (0 redundant)
+      // maint-red-3 has only root (0 redundant)
+      await db.fileTag.createMany({
+        data: [
+          { fileId: "maint-red-1", tagId: tRoot },
+          { fileId: "maint-red-1", tagId: tMid },
+          { fileId: "maint-red-1", tagId: tLeaf },
+          { fileId: "maint-red-2", tagId: tRoot },
+          { fileId: "maint-red-2", tagId: tMid },
+          { fileId: "maint-red-2", tagId: tArt },
+          { fileId: "maint-red-2", tagId: tArtwork },
+          { fileId: "maint-red-3", tagId: tRoot },
+        ],
+      });
+
+      const before = await countRedundantParentTags();
+      expect(before.links).toBeGreaterThanOrEqual(3);
+      expect(before.files).toBeGreaterThanOrEqual(2);
+
+      const cleared = await clearRedundantParentTags();
+      expect(cleared.removed).toBe(before.links);
+      expect(cleared.files).toBe(before.files);
+
+      expect(await tagNamesOf("maint-red-1")).toEqual(["maint/bna/season1/michiru"]);
+      expect(await tagNamesOf("maint-red-2")).toEqual(["maint/bna/season1", "maintart", "maintartwork"]);
+      expect(await tagNamesOf("maint-red-3")).toEqual(["maint/bna"]);
+      expect(await countRedundantParentTags()).toEqual({ links: 0, files: 0 });
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: { in: ["maint/bna", "maint/bna/season1", "maint/bna/season1/michiru", "maintart", "maintartwork"] } } });
+      invalidateTreeCache();
+    }
   });
 
   it("snapshots and restores mixed per-file tag changes, including removed ancestors", async () => {

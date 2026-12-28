@@ -291,6 +291,26 @@ describe("Viewer sidebar tag queuing", () => {
     });
   });
 
+  it("ignores staging a parent tag when the image already carries a descendant tag", () => {
+    const prev = vState.existingTags;
+    vState.existingTags = ["fanart/bna/michiru"];
+    try {
+      const render = () => {
+        vState.sIdx = 0;
+        vState.rIdx = 0;
+        vState.buttons.clear();
+        return renderToStaticMarkup(<Viewer fileId="v1" onClose={vi.fn()} />);
+      };
+
+      render();
+      vState.tagInputProps!.onCommit("fanart/bna");
+      const after = render();
+      expect(after).not.toContain('aria-label="Remove queued tag fanart/bna"');
+    } finally {
+      vState.existingTags = prev;
+    }
+  });
+
   it("does not flush prematurely when pressing Previous on the first image", () => {
     const render = () => {
       vState.sIdx = 0;

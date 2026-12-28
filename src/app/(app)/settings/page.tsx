@@ -1020,6 +1020,18 @@ function MaintenanceControls() {
     onSuccess: () => void utils.settings.thumbStatus.invalidate(),
   });
   const [rebuildConfirm, setRebuildConfirm] = useState(false);
+  const redundantParents = api.tags.countRedundantParents.useQuery();
+  const clearRedundantParents = api.tags.clearRedundantParents.useMutation({
+    onSuccess: () => {
+      void utils.tags.countRedundantParents.invalidate();
+      void utils.tags.forFiles.invalidate();
+      void utils.tags.tree.invalidate();
+      void utils.browse.tagTree.invalidate();
+      void utils.files.invalidate();
+      void utils.search.invalidate();
+    },
+  });
+  const [redundantConfirm, setRedundantConfirm] = useState(false);
   return (
     <div className="maintenance-panel">
       <div className="maintenance-row">
@@ -1082,6 +1094,36 @@ function MaintenanceControls() {
           <Highlight text="Rebuild" />
         </button>
       </div>
+      <div className="maintenance-row">
+        <div>
+          <div className="text-sm font-medium text-fg">
+            <Highlight text="Clear redundant parent tags" />
+          </div>
+          <div className="text-xs text-fg-subtle">
+            {clearRedundantParents.data !== undefined ? (
+              clearRedundantParents.data.removed > 0
+                ? `Removed ${clearRedundantParents.data.removed.toLocaleString()} redundant parent ${clearRedundantParents.data.removed === 1 ? "tag" : "tags"} across ${clearRedundantParents.data.files.toLocaleString()} ${clearRedundantParents.data.files === 1 ? "image" : "images"}`
+                : "No redundant parent tags found"
+            ) : redundantParents.data && redundantParents.data.links > 0 ? (
+              <>
+                {redundantParents.data.links.toLocaleString()}{" "}
+                <Highlight
+                  text={`redundant parent ${redundantParents.data.links === 1 ? "tag" : "tags"} across ${redundantParents.data.files.toLocaleString()} ${redundantParents.data.files === 1 ? "image" : "images"}`}
+                />
+              </>
+            ) : (
+              <Highlight text="Removes parent tags on images that already have a more specific child tag" />
+            )}
+          </div>
+        </div>
+        <button
+          className="btn sm"
+          onClick={() => setRedundantConfirm(true)}
+          disabled={!redundantParents.data?.links || clearRedundantParents.isPending}
+        >
+          <Highlight text="Clear" />
+        </button>
+      </div>
       {purgeConfirm && (
         <ConfirmDialog
           title="Purge vanished files"
@@ -1119,6 +1161,22 @@ function MaintenanceControls() {
           confirmLabel="Rebuild"
           onConfirm={() => rebuildThumbs.mutate()}
           onClose={() => setRebuildConfirm(false)}
+        />
+      )}
+      {redundantConfirm && (
+        <ConfirmDialog
+          title="Clear redundant parent tags"
+          body={
+            <>
+              Remove <b>{(redundantParents.data?.links ?? 0).toLocaleString()}</b> redundant parent{" "}
+              {redundantParents.data?.links === 1 ? "tag" : "tags"} across{" "}
+              <b>{(redundantParents.data?.files ?? 0).toLocaleString()}</b>{" "}
+              {redundantParents.data?.files === 1 ? "image" : "images"}? Each affected image keeps its more specific child tag.
+            </>
+          }
+          confirmLabel="Clear"
+          onConfirm={() => clearRedundantParents.mutate()}
+          onClose={() => setRedundantConfirm(false)}
         />
       )}
     </div>

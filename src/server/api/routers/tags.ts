@@ -44,4 +44,8 @@ export const tagsRouter = createTRPCRouter({
   forFiles: protectedProcedure
     .input(z.object({ fileIds: z.array(z.string()).min(1) }))
     .query(({ input }) => tags.forFiles(input.fileIds)),
+
+  countRedundantParents: protectedProcedure.query(() => tags.countRedundantParentTags()),
+
+  clearRedundantParents: protectedProcedure.mutation(() => tags.clearRedundantParentTags()),
 });

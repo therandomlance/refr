@@ -33,40 +33,43 @@ type TreeNode = { name: string; count: number };
 const KEYWORD_SET = new Set<string>(KEYWORD_NAMES);
 
 /** Client-side mirror of server `setTags` (`src/server/services/tags.ts`).
- *  Resolves aliases, expands implications (only for uncovered files), removes
- *  redundant strict ancestors, and applies removals. */
+ *  Resolves aliases, skips additions already covered by a descendant, expands
+ *  implications (only for uncovered files), removes redundant strict ancestors,
+ *  and applies removals. */
 export function computeOptimisticTags(
   current: readonly string[],
   add: readonly string[],
   remove: readonly string[],
   rules: TagRules = EMPTY_RULES,
 ): string[] {
-  const explicit = [...new Set(add.map((name) => resolveAlias(rules, name)).filter(Boolean))];
+  const rawExplicit = [...new Set(add.map((name) => resolveAlias(rules, name)).filter(Boolean))];
+  const explicit = rawExplicit.filter((t) => !rawExplicit.some((other) => other !== t && isUnder(other, t)));
   const implied = expandImplications(rules, explicit).filter(
     (t) => !explicit.some((e) => isUnder(e, t)),
   );
-  const set = new Set(current.map(normalize).filter(Boolean));
+  const removeSet = new Set(remove.map(normalize).filter(Boolean));
+  const set = new Set<string>();
+  for (const t of current) {
+    const n = normalize(t);
+    if (n && !removeSet.has(n)) set.add(n);
+  }
 
-  for (const n of explicit) set.add(n);
+  const isCovered = (tag: string) => {
+    for (const existing of set) {
+      if (isUnder(existing, tag)) return true;
+    }
+    return false;
+  };
+
   for (const n of explicit) {
+    if (!removeSet.has(n) && !isCovered(n)) set.add(n);
     for (const anc of ancestors(n).slice(0, -1)) set.delete(anc);
   }
   for (const n of implied) {
-    let covered = false;
-    for (const existing of set) {
-      if (isUnder(existing, n)) {
-        covered = true;
-        break;
-      }
-    }
-    if (!covered) {
+    if (!removeSet.has(n) && !isCovered(n)) {
       set.add(n);
       for (const anc of ancestors(n).slice(0, -1)) set.delete(anc);
     }
-  }
-  for (const r of remove) {
-    const n = normalize(r);
-    if (n) set.delete(n);
   }
   return [...set].sort();
 }

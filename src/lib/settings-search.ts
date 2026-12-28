@@ -283,6 +283,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "Deletes cached thumbnails with no matching image",
       "Rebuild thumbnails",
       "Re-reads photo orientation/dimensions and regenerates all thumbnails",
+      "Clear redundant parent tags",
+      "Removes parent tags on images that already have a more specific child tag",
     ],
   },
 ];

@@ -47,6 +47,16 @@ describe("optimistic tag computation", () => {
 
     // Explicit parent + child in the same batch prunes the parent regardless of order
     expect(computeOptimisticTags([], ["art/portrait", "art"], [], rules)).toEqual(["art/portrait"]);
+
+    // Adding a parent tag when the file already has a descendant skips the redundant parent
+    expect(computeOptimisticTags(["fanart/bna/michiru"], ["fanart/bna"], [], rules)).toEqual([
+      "fanart/bna/michiru",
+    ]);
+
+    // Replacing a descendant with its parent in the same operation adds the parent
+    expect(computeOptimisticTags(["fanart/bna/michiru"], ["fanart/bna"], ["fanart/bna/michiru"], rules)).toEqual([
+      "fanart/bna",
+    ]);
   });
 
   it("evaluates browse files.list membership accurately", () => {

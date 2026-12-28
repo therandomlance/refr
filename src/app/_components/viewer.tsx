@@ -21,6 +21,7 @@ import { studyFilter, useStudyTools } from "./study-tools";
 import { StudyFilterDefs, StudyImage } from "./study-image";
 import { Markdown } from "./markdown";
 import { thumbUrl } from "refr/lib/thumbs";
+import { isUnder } from "refr/lib/tag-names";
 import { appendStagedTag, cleanPromptTag, excludedSuggestionSet } from "refr/lib/tag-prompt";
 import { PHONE_MAX_WIDTH, PHONE_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { createSwipeController, type SwipeController, type SwipeDir } from "refr/lib/viewer-swipe";
@@ -247,7 +248,7 @@ export function Viewer({
   const stageTag = (raw: string) => {
     const tag = cleanPromptTag(raw);
     if (!tag) return;
-    if ((tagsQ.data ?? []).includes(tag)) return;
+    if ((tagsQ.data ?? []).some((existing) => isUnder(existing, tag))) return;
     setStaged((prev) => {
       const base = prev.fileId === currentId ? prev.tags : [];
       const nextTags = appendStagedTag(base, tag);

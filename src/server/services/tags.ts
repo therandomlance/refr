@@ -104,23 +104,27 @@ async function getOrCreateTag(name: string): Promise<number> {
 }
 
 /** Bulk add/remove tags on files. Added names go through the tag-rule aliases
- *  and pull in their implications (src/lib/tag-rules.ts). Adding a tag also
- *  removes its now-redundant ancestor tags from the affected files (a child
- *  implies its parents). */
+ *  and pull in their implications (src/lib/tag-rules.ts). Adding a tag skips
+ *  files that already carry it or a more specific descendant, and removes any
+ *  now-redundant ancestor tags from the affected files (a child implies its
+ *  parents). */
 export async function setTags(fileIds: string[], add: string[], remove: string[]) {
   const rules = getRules();
-  const explicit = [...new Set(add.map((name) => resolveAlias(rules, name)).filter(Boolean))];
+  const rawExplicit = [...new Set(add.map((name) => resolveAlias(rules, name)).filter(Boolean))];
+  const explicit = rawExplicit.filter((t) => !rawExplicit.some((other) => other !== t && isUnder(other, t)));
   // an implied tag that's an ancestor of an explicit one is already covered
   const implied = expandImplications(rules, explicit).filter((t) => !explicit.some((e) => isUnder(e, t)));
   return applyTags(fileIds, explicit, remove, implied);
 }
 
-/** `implied` tags are added only to files that don't already carry them or a
- *  descendant, so a rule never stacks a redundant parent onto a tagged file. */
+/** Explicit and implied tags are only added to files that don't already carry
+ *  them or a more specific descendant (after accounting for `remove`), so bulk
+ *  tagging and rules never stack a redundant parent onto an already-tagged file. */
 async function applyTags(fileIds: string[], add: string[], remove: string[], implied: string[]) {
   if (fileIds.length === 0) return { changes: [] as TagChange[] };
   fileIds = [...new Set(fileIds)];
-  const addNorm = [...new Set(add.map(normalize).filter(Boolean))];
+  const rawAddNorm = [...new Set(add.map(normalize).filter(Boolean))];
+  const addNorm = rawAddNorm.filter((t) => !rawAddNorm.some((other) => other !== t && isUnder(other, t)));
   const impliedNorm = [...new Set(implied.map(normalize).filter(Boolean))];
   const removeNorm = [...new Set(remove.map(normalize).filter(Boolean))];
   if (addNorm.length === 0 && impliedNorm.length === 0 && removeNorm.length === 0) {
@@ -129,15 +133,38 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
   await refreshFreshTreeCacheBeforeWrite();
   const changes = await db.$transaction(async (tx) => {
     const before = await namesFor(tx, fileIds);
+    const removeSet = new Set(removeNorm);
     const presentNames = new Set<string>();
-    // Compute which files actually need each implied tag (after accounting for `addNorm`).
+    // Track surviving tags per file (excluding tags being removed in this call)
+    // so neither explicit nor implied additions stack a redundant parent onto a
+    // file that already carries a more specific descendant.
     const effectiveByFile = new Map<string, Set<string>>();
     for (const [fid, tags] of before) {
-      const s = new Set(tags);
-      for (const t of tags) presentNames.add(t);
-      for (const n of addNorm) s.add(n);
+      const s = new Set<string>();
+      for (const t of tags) {
+        presentNames.add(t);
+        if (!removeSet.has(t)) s.add(t);
+      }
       effectiveByFile.set(fid, s);
     }
+
+    const explicitTargets = new Map<string, string[]>();
+    for (const n of addNorm) {
+      const uncovered: string[] = [];
+      for (const fid of fileIds) {
+        const cur = effectiveByFile.get(fid)!;
+        let covered = false;
+        for (const existing of cur) {
+          if (isUnder(existing, n)) { covered = true; break; }
+        }
+        if (!covered) {
+          uncovered.push(fid);
+          cur.add(n);
+        }
+      }
+      if (uncovered.length > 0) explicitTargets.set(n, uncovered);
+    }
+
     const impliedTargets = new Map<string, string[]>();
     for (const n of impliedNorm) {
       const uncovered: string[] = [];
@@ -155,15 +182,15 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
       if (uncovered.length > 0) impliedTargets.set(n, uncovered);
     }
 
-    const tagIds = await resolveTagIds(tx, [...addNorm, ...impliedTargets.keys()]);
+    const tagIds = await resolveTagIds(tx, [...explicitTargets.keys(), ...impliedTargets.keys()]);
 
     // Batch all explicit (fileId, tagId) inserts; FK errors roll back the entire tx.
-    if (addNorm.length > 0) {
+    if (explicitTargets.size > 0) {
       const pairs: [string, number][] = [];
-      for (const n of addNorm) {
+      for (const [n, uncovered] of explicitTargets) {
         const tid = tagIds.get(n);
         if (tid === undefined) continue;
-        for (const fid of fileIds) pairs.push([fid, tid]);
+        for (const fid of uncovered) pairs.push([fid, tid]);
         presentNames.add(n);
       }
       for (let i = 0; i < pairs.length; i += 400) {
@@ -761,6 +788,88 @@ export function invalidateTreeCache() {
   tagTreeState.cache = null;
   tagTreeState.pending = null;
   tagTreeState.generation++;
+}
+
+const REDUNDANT_PARENT_CTE = `
+  WITH RECURSIVE anc(childId, prefix, rest) AS (
+    SELECT id, '', name FROM Tag
+    UNION ALL
+    SELECT childId,
+      CASE WHEN prefix = '' THEN substr(rest, 1, instr(rest || '/', '/') - 1)
+           ELSE prefix || '/' || substr(rest, 1, instr(rest || '/', '/') - 1) END,
+      CASE WHEN instr(rest, '/') = 0 THEN '' ELSE substr(rest, instr(rest, '/') + 1) END
+    FROM anc WHERE rest <> ''
+  ),
+  pairs(parentId, childId) AS (
+    SELECT DISTINCT p.id, a.childId
+    FROM anc a
+    JOIN Tag p ON p.name = a.prefix
+    WHERE a.prefix <> '' AND p.id <> a.childId
+  ),
+  redundant(fileId, tagId) AS (
+    SELECT DISTINCT ft.fileId, ft.tagId
+    FROM (SELECT DISTINCT parentId FROM pairs) par
+    JOIN FileTag ft ON ft.tagId = par.parentId
+    JOIN pairs p ON p.parentId = ft.tagId
+    JOIN FileTag ft2 ON ft2.fileId = ft.fileId AND ft2.tagId = p.childId
+  )
+`;
+
+/** Count FileTag links where a file carries both a parent tag and one of its
+ *  more specific descendants. */
+export async function countRedundantParentTags(): Promise<{ links: number; files: number }> {
+  const rows = await db.$queryRawUnsafe<{ links: bigint | number; files: bigint | number }[]>(
+    `${REDUNDANT_PARENT_CTE}
+     SELECT COUNT(*) AS links, COUNT(DISTINCT fileId) AS files FROM redundant`,
+  );
+  const r = rows[0];
+  return { links: Number(r?.links ?? 0), files: Number(r?.files ?? 0) };
+}
+
+/** Delete every FileTag link whose file already carries a more specific child
+ *  tag (e.g. drops `a/b` on a file that also has `a/b/c`). */
+export async function clearRedundantParentTags(): Promise<{ removed: number; files: number }> {
+  const result = await db.$transaction(async (tx) => {
+    const rows = await tx.$queryRawUnsafe<{ fileId: string; tagId: bigint | number; name: string }[]>(
+      `${REDUNDANT_PARENT_CTE}
+       SELECT r.fileId AS fileId, r.tagId AS tagId, t.name AS name
+       FROM redundant r JOIN Tag t ON t.id = r.tagId`,
+    );
+    if (rows.length === 0) return { removed: 0, files: 0, affectedTags: [] as string[] };
+
+    const byTag = new Map<number, string[]>();
+    const files = new Set<string>();
+    const tagNames = new Set<string>();
+    for (const r of rows) {
+      const tid = Number(r.tagId);
+      const list = byTag.get(tid);
+      if (list) list.push(r.fileId);
+      else byTag.set(tid, [r.fileId]);
+      files.add(r.fileId);
+      tagNames.add(r.name);
+    }
+
+    for (const [tid, fileIds] of byTag) {
+      for (let i = 0; i < fileIds.length; i += 400) {
+        const batch = fileIds.slice(i, i + 400);
+        await tx.$executeRawUnsafe(
+          `DELETE FROM FileTag WHERE tagId = ? AND fileId IN (${batch.map(() => "?").join(",")})`,
+          tid,
+          ...batch,
+        );
+      }
+    }
+
+    const affectedTags = [...new Set([...tagNames].flatMap((n) => ancestors(n)))];
+    await invalidateTagVectorsInTx(tx, affectedTags);
+    return { removed: rows.length, files: files.size, affectedTags };
+  });
+
+  if (result.removed > 0) {
+    invalidateTreeCache();
+    finishTagVectorInvalidation(result.affectedTags);
+  }
+  return { removed: result.removed, files: result.files };
 }
 
 export { getOrCreateTag };
