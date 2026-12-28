@@ -335,7 +335,7 @@ export default function SettingsPage() {
                           />
                           <span>
                             <Highlight text="Animated video thumbnails" />
-                            <Hint text="Play a short looping preview on video tiles in the gallery. Generated on the fly without saving extra files to disk." />
+                            <Hint text="Play a short looping preview when hovering over video tiles in the gallery. Generated on the fly without saving extra files to disk." />
                           </span>
                         </label>
                         <label className="mt-1 flex items-center gap-2 text-sm">

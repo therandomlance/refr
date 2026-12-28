@@ -15,7 +15,11 @@ import {
   videoPreviewCacheStats,
 } from "refr/server/services/videoPreview";
 import { videoPreviewUrl, VIDEO_PREVIEW_URL_VERSION } from "refr/lib/thumbs";
-import { VideoPreviewScheduler } from "refr/lib/video-preview";
+import {
+  clearFailedVideoPreviews,
+  hasFailedVideoPreview,
+  markFailedVideoPreview,
+} from "refr/lib/video-preview";
 import { filterSettingsSections } from "refr/lib/settings-search";
 
 const execFileP = promisify(execFile);
@@ -24,7 +28,7 @@ const auth = vi.hoisted(() => ({ allowed: true }));
 vi.mock("refr/server/services/requestAuth", () => ({ requestAuthed: async () => auth.allowed }));
 import { GET } from "refr/app/api/thumb/[id]/preview/route";
 
-describe("video preview helpers and scheduler", () => {
+describe("video preview helpers", () => {
   it("computes seek offsets cleanly for short, long, and unknown durations", () => {
     expect(computePreviewSeek(null)).toBe(0);
     expect(computePreviewSeek(undefined)).toBe(0);
@@ -41,6 +45,7 @@ describe("video preview helpers and scheduler", () => {
     expect(videoPreviewUrl(id)).toBe(`/api/thumb/${id}/preview?v=${VIDEO_PREVIEW_URL_VERSION}`);
     expect(filterSettingsSections("animated video").map((r) => r.section.id)).toEqual(["appearance"]);
     expect(filterSettingsSections("looping preview").map((r) => r.section.id)).toEqual(["appearance"]);
+    expect(filterSettingsSections("hovering video").map((r) => r.section.id)).toEqual(["appearance"]);
   });
 
   it("defaults animatedVideoThumbnails to true and persists config changes", () => {
@@ -56,56 +61,13 @@ describe("video preview helpers and scheduler", () => {
     }
   });
 
-  it("caps concurrent loads and active players and prioritizes hovered tiles", () => {
-    const sched = new VideoPreviewScheduler({ maxActive: 3, maxConcurrentLoads: 2 });
-    const active = new Map<string, boolean>();
-    const makeCb = (id: string) => (on: boolean) => active.set(id, on);
-
-    const h1 = sched.register("v1", makeCb("v1"));
-    const h2 = sched.register("v2", makeCb("v2"));
-    const h3 = sched.register("v3", makeCb("v3"));
-    const h4 = sched.register("v4", makeCb("v4"));
-
-    // Only 2 loads run concurrently at first.
-    expect(sched.stats()).toEqual({ total: 4, active: 2, loading: 2, playing: 0 });
-    expect(active.get("v1")).toBe(true);
-    expect(active.get("v2")).toBe(true);
-    expect(active.get("v3")).toBeUndefined();
-
-    // Finishing load on v1 frees a load slot so v3 begins loading.
-    sched.markLoaded(h1);
-    expect(sched.stats()).toEqual({ total: 4, active: 3, loading: 2, playing: 1 });
-    expect(active.get("v3")).toBe(true);
-    expect(active.get("v4")).toBeUndefined();
-
-    // Finishing v2 and v3 hits maxActive (3); v4 stays idle.
-    sched.markLoaded(h2);
-    sched.markLoaded(h3);
-    expect(sched.stats()).toEqual({ total: 4, active: 3, loading: 0, playing: 3 });
-    expect(active.get("v4")).toBeUndefined();
-
-    // Hovering v4 evicts the oldest non-hovered active tile (v1) and starts loading v4.
-    sched.setHovered(h4, true);
-    expect(active.get("v1")).toBe(false);
-    expect(active.get("v4")).toBe(true);
-    expect(sched.stats()).toEqual({ total: 4, active: 3, loading: 1, playing: 2 });
-
-    // Failing v4 marks it failed, unregisters it, and promotes v1 back.
-    sched.markFailed(h4);
-    expect(sched.hasFailed("v4")).toBe(true);
-    expect(active.get("v4")).toBe(false);
-    expect(active.get("v1")).toBe(true);
-
-    // Failed IDs are skipped until clearFailures() is called.
-    sched.register("v4", makeCb("v4"));
-    expect(active.get("v4")).toBe(false);
-    sched.clearFailures();
-    expect(sched.hasFailed("v4")).toBe(false);
-
-    sched.unregister(h1);
-    sched.unregister(h2);
-    sched.unregister(h3);
-    expect(sched.stats()).toEqual({ total: 0, active: 0, loading: 0, playing: 0 });
+  it("tracks failed preview ids and resets them on clear", () => {
+    clearFailedVideoPreviews();
+    expect(hasFailedVideoPreview("v1")).toBe(false);
+    markFailedVideoPreview("v1");
+    expect(hasFailedVideoPreview("v1")).toBe(true);
+    clearFailedVideoPreviews();
+    expect(hasFailedVideoPreview("v1")).toBe(false);
   });
 });
 

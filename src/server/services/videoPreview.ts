@@ -225,6 +225,8 @@ async function runFfmpegPreview(
     if (codec === "libx264" && typeof e.stderr === "string" && /Unknown encoder 'libx264'/i.test(e.stderr)) {
       return { preview: null, missingX264: true };
     }
+    const detail = typeof e.stderr === "string" && e.stderr.trim() ? e.stderr.trim() : e.message;
+    console.warn(`[video-preview] ffmpeg (${codec}, ss=${seek.toFixed(1)}s) failed for ${path.basename(videoPath)}: ${detail}`);
     return { preview: null };
   } finally {
     await fsp.rm(tmpOut, { force: true }).catch(() => undefined);

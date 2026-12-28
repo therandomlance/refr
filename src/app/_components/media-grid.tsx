@@ -35,7 +35,7 @@ import { compileTagBlacklist, layoutTileTags, type TagBlacklist } from "refr/lib
 import type { GridMenuActions } from "./file-menu";
 import { moveQueueItemTo } from "refr/lib/queue-order";
 import { thumbUrl } from "refr/lib/thumbs";
-import { videoPreviewScheduler } from "refr/lib/video-preview";
+import { clearFailedVideoPreviews } from "refr/lib/video-preview";
 import { VideoThumbPreview } from "./video-thumb";
 
 export type GridSource =
@@ -121,7 +121,7 @@ export function MediaGrid({
   const animatedVideoThumbnails = settings.data?.animatedVideoThumbnails ?? true;
   const tagHoverPanel = settings.data?.thumbnailTagHoverPanel ?? true;
   useEffect(() => {
-    if (animatedVideoThumbnails) videoPreviewScheduler.clearFailures();
+    if (animatedVideoThumbnails) clearFailedVideoPreviews();
   }, [animatedVideoThumbnails]);
   const tagBlacklist = useMemo(
     () => compileTagBlacklist(settings.data?.thumbnailTagExclude),
@@ -1120,7 +1120,7 @@ export function MediaGrid({
         >
           <ThumbImg id={f.id} />
           {f.mediaType === "video" && animatedVideoThumbnails && (
-            <VideoThumbPreview id={f.id} scrollRootRef={scrollRef} paused={Boolean(viewerId)} />
+            <VideoThumbPreview id={f.id} paused={Boolean(viewerId)} />
           )}
           <span className="ovl" />
           {tagBadges && showThumbnailTags && (
