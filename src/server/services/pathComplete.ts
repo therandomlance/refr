@@ -1,9 +1,10 @@
 import "server-only";
-import type fs from "node:fs";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { db } from "refr/server/db";
 import { matchTier } from "refr/lib/match";
+import { normalizeSearchTerms } from "refr/lib/settings-search";
 
 export type PathLib = { root: string; alias?: string };
 export type PathRow = { name: string; count?: number };
@@ -52,8 +53,22 @@ function isUnderRoot(target: string, root: string): boolean {
 
 // ---------------------------------------------------------------- folder index
 
-type Folder = { name: string; key: string; count: number };
-type Index = { sig: string; at: number; folders: Folder[]; byName: Map<string, Folder> };
+type Folder = {
+  name: string;
+  key: string;
+  dir: string;
+  label: string;
+  parentDir: string | null;
+  hasChildren: boolean;
+  count: number;
+};
+type Index = {
+  sig: string;
+  at: number;
+  folders: Folder[];
+  byName: Map<string, Folder>;
+  byDir: Map<string, Folder>;
+};
 
 const TTL_MS = 60_000;
 type PathIndexState = {
@@ -74,24 +89,46 @@ async function buildIndex(libs: PathLib[], sig: string): Promise<Index> {
   const rows = await db.$queryRawUnsafe<{ dir: string; c: bigint | number }[]>(
     `SELECT rtrim(path, replace(path, '/', '')) AS dir, COUNT(*) AS c FROM FilePath GROUP BY dir`,
   );
-  const counts = new Map<string, { lib: PathLib; count: number }>();
+  const counts = new Map<string, { lib: PathLib; libRoot: string; count: number; hasChildren: boolean }>();
   for (const r of rows) {
     const dir = r.dir.length > 1 ? r.dir.replace(/\/+$/, "") : r.dir;
     const lib = libs.find((l) => isUnderRoot(dir, l.root));
     if (!lib) continue;
+    const libRoot = path.resolve(lib.root);
     // credit the folder and each ancestor up to (and including) the root
-    for (let d = dir; ; d = path.dirname(d)) {
+    for (let d = dir, child = false; ; d = path.dirname(d), child = true) {
       const prev = counts.get(d);
-      counts.set(d, { lib, count: (prev?.count ?? 0) + Number(r.c) });
-      if (d === lib.root || d.length <= lib.root.length) break;
+      counts.set(d, {
+        lib,
+        libRoot,
+        count: (prev?.count ?? 0) + Number(r.c),
+        hasChildren: (prev?.hasChildren ?? false) || child,
+      });
+      if (d === libRoot || d.length <= libRoot.length) break;
     }
   }
-  const folders: Folder[] = [...counts].map(([dir, { lib, count }]) => {
-    const rel = path.relative(lib.root, dir);
-    const head = lib.alias ?? path.basename(lib.root);
-    return { name: displayFor(lib, dir), key: rel ? `${head}/${rel}` : head, count };
+  const folders: Folder[] = [...counts].map(([dir, { lib, libRoot, count, hasChildren }]) => {
+    const rel = path.relative(libRoot, dir);
+    const head = lib.alias ?? (path.basename(libRoot) || libRoot);
+    const label = dir === libRoot ? head : path.basename(dir);
+    const parentDir = dir === libRoot ? null : path.dirname(dir);
+    return {
+      name: displayFor(lib, dir),
+      key: rel ? `${head}/${rel}` : head,
+      dir,
+      label,
+      parentDir,
+      hasChildren,
+      count,
+    };
   });
-  return { sig, at: Date.now(), folders, byName: new Map(folders.map((f) => [f.name, f])) };
+  return {
+    sig,
+    at: Date.now(),
+    folders,
+    byName: new Map(folders.map((f) => [f.name, f])),
+    byDir: new Map(folders.map((f) => [f.dir, f])),
+  };
 }
 
 async function folderIndex(libs: PathLib[]): Promise<Index> {
@@ -195,4 +232,96 @@ export async function pathComplete(typed: string, libs: PathLib[]): Promise<Path
     }
   }
   return [...names].slice(0, LIMIT).map(withCount);
+}
+
+export type FolderSearchNode = {
+  path: string;
+  name: string;
+  parentPath: string | null;
+  count: number;
+  hasChildren: boolean;
+};
+
+export type FolderSearchResult = {
+  nodes: FolderSearchNode[];
+  truncated: boolean;
+};
+
+/** Search indexed folders (plus configured library roots) for the Browse sidebar
+ *  filter. Returns matched folders along with their ancestor chain up to each
+ *  library root so the client can render a filtered folder tree without walking disk. */
+export async function searchFolders(
+  term: string,
+  libs: PathLib[],
+  limit = 150,
+): Promise<FolderSearchResult> {
+  const terms = normalizeSearchTerms(term);
+  if (terms.length === 0) return { nodes: [], truncated: false };
+
+  const idx = await folderIndex(libs);
+  const byDir = new Map(idx.byDir);
+  const candidates: Folder[] = [...idx.folders];
+
+  // Include configured library roots that exist on disk even if they have 0 indexed files.
+  for (const lib of libs) {
+    const libRoot = path.resolve(lib.root);
+    if (byDir.has(libRoot) || !fs.existsSync(libRoot)) continue;
+    const head = lib.alias ?? (path.basename(libRoot) || libRoot);
+    const rootFolder: Folder = {
+      name: displayFor(lib, libRoot),
+      key: head,
+      dir: libRoot,
+      label: head,
+      parentDir: null,
+      hasChildren: false,
+      count: 0,
+    };
+    byDir.set(libRoot, rootFolder);
+    candidates.push(rootFolder);
+  }
+
+  const matchesAll = (f: Folder) => {
+    const keyLow = f.key.toLowerCase();
+    const dirLow = f.dir.toLowerCase();
+    return terms.every((t) => keyLow.includes(t) || dirLow.includes(t));
+  };
+  const ownMatchesAny = (f: Folder) => {
+    const low = f.label.toLowerCase();
+    return terms.some((t) => low.includes(t));
+  };
+
+  const joined = terms.join(" ");
+  const ranked: { f: Folder; tier: number }[] = [];
+  for (const f of candidates) {
+    if (!matchesAll(f)) continue;
+    const parent = f.parentDir ? byDir.get(f.parentDir) : undefined;
+    // Skip descendants that only match via an already-matching ancestor unless
+    // their own segment also contains a query term.
+    if (parent && matchesAll(parent) && !ownMatchesAny(f)) continue;
+    const labelTier = matchTier(f.label, joined);
+    const keyTier = matchTier(f.key, joined);
+    const tier = labelTier >= 0 ? labelTier : keyTier >= 0 ? keyTier : 2;
+    ranked.push({ f, tier });
+  }
+
+  ranked.sort((a, b) => a.tier - b.tier || b.f.count - a.f.count || a.f.key.length - b.f.key.length);
+  const truncated = ranked.length > limit;
+  const kept = ranked.slice(0, limit);
+
+  const included = new Map<string, FolderSearchNode>();
+  for (const { f } of kept) {
+    let cur: Folder | undefined = f;
+    while (cur && !included.has(cur.dir)) {
+      included.set(cur.dir, {
+        path: cur.dir,
+        name: cur.label,
+        parentPath: cur.parentDir,
+        count: cur.count,
+        hasChildren: cur.hasChildren,
+      });
+      cur = cur.parentDir ? byDir.get(cur.parentDir) : undefined;
+    }
+  }
+
+  return { nodes: [...included.values()], truncated };
 }

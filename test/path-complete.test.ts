@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { db } from "refr/server/db";
-import { pathComplete, resetFolderIndex } from "refr/server/services/pathComplete";
+import { pathComplete, resetFolderIndex, searchFolders } from "refr/server/services/pathComplete";
 
 // a real directory tree (navigation reads the disk) + FilePath rows (fuzzy reads the db)
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "refr-pc-"));
@@ -69,4 +69,33 @@ it("blocks path traversal outside aliased library roots", async () => {
   expect(await names("pcrefs/..")).toEqual([]);
   expect(await names("pcrefs/../../")).toEqual([]);
   expect(await names("pcrefs/characters/../../..")).toEqual([]);
+});
+
+it("searchFolders returns matching nested folders with their ancestor chains and counts", async () => {
+  const res = await searchFolders("lia", libs);
+  expect(res.truncated).toBe(false);
+  const paths = res.nodes.map((n) => n.path);
+  expect(paths).toContain(root);
+  expect(paths).toContain(path.join(root, "characters"));
+  expect(paths).toContain(path.join(root, "characters/liara"));
+  expect(paths).not.toContain(path.join(root, "characters/shepard"));
+  expect(res.nodes.find((n) => n.path === root)?.name).toBe("pcrefs");
+  expect(res.nodes.find((n) => n.path === path.join(root, "characters/liara"))?.count).toBe(2);
+});
+
+it("searchFolders supports multi-term queries and includes empty library roots", async () => {
+  const emptyLib = fs.mkdtempSync(path.join(os.tmpdir(), "refr-pc-empty-"));
+  try {
+    const withEmpty = [...libs, { root: emptyLib, alias: "emptylib" }];
+    const multi = await searchFolders("char shep", withEmpty);
+    expect(multi.nodes.map((n) => n.name)).toContain("shepard");
+    expect(multi.nodes.map((n) => n.name)).not.toContain("liara");
+
+    const emptyMatch = await searchFolders("emptylib", withEmpty);
+    expect(emptyMatch.nodes).toEqual([
+      { path: emptyLib, name: "emptylib", parentPath: null, count: 0, hasChildren: false },
+    ]);
+  } finally {
+    fs.rmSync(emptyLib, { recursive: true, force: true });
+  }
 });

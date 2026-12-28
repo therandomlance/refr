@@ -6,6 +6,7 @@ import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import * as config from "refr/server/services/config";
 import { tree as tagTreeService } from "refr/server/services/tags";
 import { folderFileCount, folderHasIndexedSubdir, subfolderStats } from "refr/server/services/fileQuery";
+import { searchFolders } from "refr/server/services/pathComplete";
 
 /** `count` = indexed files anywhere under the folder (recursive). */
 export type FolderNode = { name: string; path: string; hasChildren: boolean; count: number };
@@ -99,6 +100,17 @@ export const browseRouter = createTRPCRouter({
       const libs = config.libraryRoots();
       if (!libs.some((l) => target === l || target.startsWith(l + path.sep))) return [];
       return childrenOf(target);
+    }),
+
+  /** Search indexed folders (and library roots) for the Browse sidebar filter. */
+  searchFolders: protectedProcedure
+    .input(z.object({ term: z.string() }))
+    .query(({ input }) => {
+      const libs = config.get().libraries.map((lib) => ({
+        root: path.resolve(lib.path),
+        alias: lib.alias,
+      }));
+      return searchFolders(input.term, libs);
     }),
 
   /** Tag tree with counts incl. descendants; empty tags hidden client-side. */

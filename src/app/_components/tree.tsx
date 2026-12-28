@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useRef, useState } from "react";
 import { thumbUrl } from "refr/lib/thumbs";
+import { splitHighlightSegments } from "refr/lib/settings-search";
 import { TreeRow } from "./tree-row";
 
 export type TreeNodeData = {
@@ -37,12 +38,15 @@ export function Tree({
   selected,
   onSelect,
   onContext,
+  highlight,
 }: {
   roots: TreeNodeData[];
   loadChildren: (key: string) => Promise<TreeNodeData[]>;
   selected: string | null;
   onSelect: (key: string | null) => void;
   onContext?: (key: string, x: number, y: number) => void;
+  /** Active sidebar filter query — highlights matching substrings in node labels. */
+  highlight?: string;
 }) {
   return (
     <div>
@@ -55,9 +59,28 @@ export function Tree({
           selected={selectedForBranch(selected, n.key)}
           onSelect={onSelect}
           onContext={onContext}
+          highlight={highlight}
         />
       ))}
     </div>
+  );
+}
+
+function renderHighlighted(text: string, query: string): React.ReactNode {
+  const parts = splitHighlightSegments(text, query);
+  if (parts.length === 1 && !parts[0]?.match) return text;
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.match ? (
+          <mark key={i} className="tree-highlight">
+            {part.text}
+          </mark>
+        ) : (
+          <span key={i}>{part.text}</span>
+        ),
+      )}
+    </>
   );
 }
 
@@ -68,6 +91,7 @@ const TreeNode = memo(function TreeNode({
   selected,
   onSelect,
   onContext,
+  highlight,
 }: {
   node: TreeNodeData;
   depth: number;
@@ -75,10 +99,16 @@ const TreeNode = memo(function TreeNode({
   selected: string | null;
   onSelect: (key: string | null) => void;
   onContext?: (key: string, x: number, y: number) => void;
+  highlight?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [children, setChildren] = useState<TreeNodeData[] | null>(node.children ?? null);
-  const expandable = node.hasChildren !== false;
+  const [collapsedControlled, setCollapsedControlled] = useState(false);
+  const [loadedChildren, setLoadedChildren] = useState<TreeNodeData[] | null>(null);
+  const controlledChildren = node.children;
+  const hasControlledChildren = controlledChildren !== undefined && controlledChildren.length > 0;
+  const children = hasControlledChildren ? controlledChildren : loadedChildren;
+  const expandable = hasControlledChildren || node.hasChildren !== false;
+  const isOpen = hasControlledChildren ? !collapsedControlled : open;
   const isSelected = selected === node.key;
   const loadingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -90,17 +120,26 @@ const TreeNode = memo(function TreeNode({
     };
   }, []);
 
+  // Reset manual collapse overrides whenever the filter changes or turns off
+  useEffect(() => {
+    setCollapsedControlled(false);
+  }, [hasControlledChildren, highlight]);
+
   // auto-expand the selected node and its ancestors so the full path is
   // visible on page load / URL navigation
   const shouldAutoExpand = selected !== null && expandable;
   useEffect(() => {
     if (!shouldAutoExpand) return;
-    if (children === null && !loadingRef.current) {
+    if (hasControlledChildren) {
+      setCollapsedControlled(false);
+      return;
+    }
+    if (loadedChildren === null && !loadingRef.current) {
       loadingRef.current = true;
       void loadChildren(node.key).then(
         (c) => {
           loadingRef.current = false;
-          if (mountedRef.current) setChildren(c);
+          if (mountedRef.current) setLoadedChildren(c);
         },
         () => {
           loadingRef.current = false;
@@ -109,36 +148,40 @@ const TreeNode = memo(function TreeNode({
     }
     if (!open) setOpen(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shouldAutoExpand]);
+  }, [shouldAutoExpand, hasControlledChildren]);
 
   // a new loader means the underlying data changed (e.g. a tag was created):
   // refresh already-loaded children so new nodes and counts show up. Unloaded
   // nodes stay lazy.
   const loadedWith = useRef(loadChildren);
-  const hasLoaded = children !== null;
+  const hasLoaded = loadedChildren !== null;
   useEffect(() => {
     if (loadedWith.current === loadChildren) return;
     loadedWith.current = loadChildren;
     if (!hasLoaded) return;
     let cancelled = false;
     void loadChildren(node.key).then((c) => {
-      if (!cancelled && mountedRef.current) setChildren(c);
+      if (!cancelled && mountedRef.current) setLoadedChildren(c);
     });
     return () => { cancelled = true; };
   }, [loadChildren, hasLoaded, node.key]);
 
   const toggle = () => {
+    if (hasControlledChildren) {
+      setCollapsedControlled((c) => !c);
+      return;
+    }
     if (open) {
       setOpen(false);
       return;
     }
     setOpen(true);
-    if (children === null && !loadingRef.current) {
+    if (loadedChildren === null && !loadingRef.current) {
       loadingRef.current = true;
       void loadChildren(node.key).then(
         (c) => {
           loadingRef.current = false;
-          if (mountedRef.current) setChildren(c);
+          if (mountedRef.current) setLoadedChildren(c);
         },
         () => {
           loadingRef.current = false;
@@ -147,22 +190,23 @@ const TreeNode = memo(function TreeNode({
     }
   };
 
+  const renderedName = highlight ? renderHighlighted(node.name, highlight) : node.name;
+  const label = node.autoLabel ? (
+    <>
+      <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>
+      {renderedName}
+    </>
+  ) : highlight ? renderedName : undefined;
+
   return (
     <div>
       <TreeRow
         name={node.name}
-        label={
-          node.autoLabel ? (
-            <>
-              <span className="mr-0.5 text-fg-subtle" aria-hidden="true">*</span>
-              {node.name}
-            </>
-          ) : undefined
-        }
+        label={label}
         tooltip={node.tooltip ?? node.name}
         selected={isSelected}
         expandable={expandable}
-        expanded={open}
+        expanded={isOpen}
         onToggle={toggle}
         onSelect={() => onSelect(node.key)}
         leading={
@@ -176,7 +220,7 @@ const TreeNode = memo(function TreeNode({
         closeMobileDrawer
         onContext={onContext ? (x, y) => onContext(node.key, x, y) : undefined}
       />
-      {open && children && children.length > 0 && (
+      {isOpen && children && children.length > 0 && (
         <div className="tkids">
           {children.map((c) => (
             <TreeNode
@@ -187,6 +231,7 @@ const TreeNode = memo(function TreeNode({
               selected={selectedForBranch(selected, c.key)}
               onSelect={onSelect}
               onContext={onContext}
+              highlight={highlight}
             />
           ))}
         </div>

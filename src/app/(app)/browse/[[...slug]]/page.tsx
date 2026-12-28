@@ -18,6 +18,7 @@ import { usePersistentBoolean, usePersistentString } from "refr/lib/persistent-s
 import { staticSuggestionOptions, useSuggestionActions } from "refr/app/_components/tag-actions";
 import { SIZE_SCALE } from "refr/lib/grid-rows";
 import { thumbUrl } from "refr/lib/thumbs";
+import { buildFolderSearchTree, filterTagTree, filterVisualTree } from "refr/lib/browse-filter";
 import {
   isAutoVisualGroupLabel,
   UNCLUSTERED_ID,
@@ -124,6 +125,20 @@ export default function BrowsePage() {
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const fileMenu = useFileContextMenu(selection, setSelection);
 
+  // Sidebar text filter shared across Tags, Folders, and Visual tabs
+  const [sidebarFilter, setSidebarFilter] = useState("");
+  const trimmedFilter = sidebarFilter.trim();
+  const hasSidebarFilter = trimmedFilter.length > 0;
+  const [debouncedFolderFilter, setDebouncedFolderFilter] = useState("");
+  useEffect(() => {
+    if (!trimmedFilter) {
+      setDebouncedFolderFilter("");
+      return;
+    }
+    const t = setTimeout(() => setDebouncedFolderFilter(trimmedFilter), 150);
+    return () => clearTimeout(t);
+  }, [trimmedFilter]);
+
   // Visual mode state
   const [visualSort, setVisualSort] = usePersistentString<Sort>("refr:browse:visual-sort", "similarity", VISUAL_SORTS);
   const [untaggedOnly, setUntaggedOnly] = useState(false);
@@ -153,6 +168,14 @@ export default function BrowsePage() {
     enabled: mode === "folders",
     staleTime: 60_000,
   });
+  const folderSearchQ = api.browse.searchFolders.useQuery(
+    { term: debouncedFolderFilter },
+    {
+      enabled: mode === "folders" && debouncedFolderFilter.length > 0,
+      staleTime: 60_000,
+      placeholderData: (prev) => (debouncedFolderFilter.length > 0 ? prev : undefined),
+    },
+  );
   const tags = api.browse.tagTree.useQuery(undefined, {
     enabled: mode === "tags",
     staleTime: 60_000,
@@ -415,6 +438,41 @@ export default function BrowsePage() {
     return [];
   }, [mode, folders.data, tagNames, tagCounts]);
 
+  const filteredTagRoots = useMemo(
+    () => (mode === "tags" && hasSidebarFilter ? filterTagTree(tagNames, tagCounts, trimmedFilter) : rootCards),
+    [mode, hasSidebarFilter, tagNames, tagCounts, trimmedFilter, rootCards],
+  );
+  const filteredFolderRoots = useMemo(
+    () =>
+      mode === "folders" && hasSidebarFilter
+        ? buildFolderSearchTree(folderSearchQ.data?.nodes ?? [])
+        : rootCards,
+    [mode, hasSidebarFilter, folderSearchQ.data?.nodes, rootCards],
+  );
+  const filteredVisualRoots = useMemo(
+    () =>
+      mode === "visual" && hasSidebarFilter
+        ? filterVisualTree(visualNodes, visualSummary, trimmedFilter, labelHintFor)
+        : visualTreeRoots,
+    [mode, hasSidebarFilter, visualNodes, visualSummary, trimmedFilter, labelHintFor, visualTreeRoots],
+  );
+  const folderFilterPending =
+    mode === "folders" &&
+    hasSidebarFilter &&
+    (debouncedFolderFilter !== trimmedFilter || (folderSearchQ.isFetching && !folderSearchQ.data));
+  const filterPlaceholder =
+    mode === "folders"
+      ? "Filter folders…"
+      : mode === "visual"
+        ? "Filter visual groups…"
+        : "Filter tags…";
+  const filterAriaLabel =
+    mode === "folders"
+      ? "Filter folders"
+      : mode === "visual"
+        ? "Filter visual groups"
+        : "Filter tags";
+
   const tagChildCards: TreeNodeData[] = useMemo(() => {
     if (mode !== "tags" || selected === null) return [];
     return childSegments(tagNames, selected).map((n) => ({ ...n, count: tagCounts.get(n.key) }));
@@ -560,6 +618,49 @@ export default function BrowsePage() {
             )}
           </div>
         </div>
+        <div className="px-3 pb-2">
+          <form
+            role="search"
+            autoComplete="off"
+            className="sidebar-search"
+            onSubmit={(e) => e.preventDefault()}
+          >
+            <Icon name="search" size={14} />
+            <input
+              type="search"
+              name="browse-filter"
+              className="input"
+              value={sidebarFilter}
+              onChange={(e) => setSidebarFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && sidebarFilter) {
+                  e.stopPropagation();
+                  setSidebarFilter("");
+                }
+              }}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-form-type="other"
+              placeholder={filterPlaceholder}
+              aria-label={filterAriaLabel}
+            />
+            {sidebarFilter && (
+              <button
+                type="button"
+                className="sidebar-search-clear"
+                aria-label="Clear filter"
+                onClick={() => setSidebarFilter("")}
+              >
+                <Icon name="close" size={13} />
+              </button>
+            )}
+          </form>
+        </div>
         {mode === "visual" && visualJob?.running && (
           <div className="mx-3 mb-2 rounded-md border border-accent/40 bg-accent-soft p-2.5 text-xs">
             <div className="flex items-center justify-between gap-2 font-medium text-fg">
@@ -592,34 +693,73 @@ export default function BrowsePage() {
 
         <div className="flex-1 px-2 pb-4">
           {mode === "folders" && (
-            <Tree
-              roots={rootCards}
-              loadChildren={folderChildren}
-              selected={selected}
-              onSelect={selectNode}
-            />
+            filteredFolderRoots.length > 0 ? (
+              <>
+                <Tree
+                  roots={filteredFolderRoots}
+                  loadChildren={folderChildren}
+                  selected={selected}
+                  onSelect={selectNode}
+                  highlight={hasSidebarFilter ? trimmedFilter : undefined}
+                />
+                {hasSidebarFilter && folderSearchQ.data?.truncated && (
+                  <p className="px-2 pt-2 text-[11px] text-fg-subtle">
+                    Showing top matches — refine filter to narrow.
+                  </p>
+                )}
+              </>
+            ) : hasSidebarFilter ? (
+              <p className="px-2 py-2 text-xs text-fg-subtle">
+                {folderFilterPending ? "Filtering…" : "No matching folders."}
+              </p>
+            ) : (
+              <Tree
+                roots={rootCards}
+                loadChildren={folderChildren}
+                selected={selected}
+                onSelect={selectNode}
+              />
+            )
           )}
           {mode === "tags" && (
-            <Tree
-              roots={rootCards}
-              loadChildren={tagChildren}
-              selected={selected}
-              onSelect={selectNode}
-              onContext={onTagContext}
-            />
+            filteredTagRoots.length > 0 ? (
+              <Tree
+                roots={filteredTagRoots}
+                loadChildren={tagChildren}
+                selected={selected}
+                onSelect={selectNode}
+                onContext={onTagContext}
+                highlight={hasSidebarFilter ? trimmedFilter : undefined}
+              />
+            ) : hasSidebarFilter && !tags.isLoading ? (
+              <p className="px-2 py-2 text-xs text-fg-subtle">No matching tags.</p>
+            ) : (
+              <Tree
+                roots={rootCards}
+                loadChildren={tagChildren}
+                selected={selected}
+                onSelect={selectNode}
+                onContext={onTagContext}
+              />
+            )
           )}
           {mode === "visual" && (
-            visualTreeRoots.length > 0 ? (
+            filteredVisualRoots.length > 0 ? (
               <Tree
-                roots={visualTreeRoots}
+                roots={filteredVisualRoots}
                 loadChildren={visualChildren}
                 selected={selectedVisualTreeKey}
                 onSelect={selectNode}
                 onContext={onVisualContext}
+                highlight={hasSidebarFilter ? trimmedFilter : undefined}
               />
             ) : (
               <p className="px-2 py-2 text-xs text-fg-subtle">
-                {visualTreeQ.isLoading ? "Loading…" : "No visual groups yet."}
+                {visualTreeQ.isLoading
+                  ? "Loading…"
+                  : hasSidebarFilter
+                    ? "No matching visual groups."
+                    : "No visual groups yet."}
               </p>
             )
           )}
