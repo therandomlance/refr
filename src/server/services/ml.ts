@@ -292,6 +292,7 @@ function spawnSidecar() {
     "--pretrained", cfg.pretrained,
     "--shared-model", paths.mlSharedModel,
     "--knn-graph", paths.mlKnnGraph,
+    "--tag-rules", paths.tagRules,
   ];
   return new Promise<ChildProcess>((resolve, reject) => {
     void pythonBin().then((py) => {

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import json
 import os
 from pathlib import Path
 import threading
@@ -87,6 +88,82 @@ def _stamp_base_gen(stamp: Any) -> Any:
     if isinstance(stamp, tuple) and len(stamp) >= 3:
         return stamp[2]
     return None
+
+
+def _is_under(tag: str, prefix: str) -> bool:
+    return tag == prefix or tag.startswith(prefix + "/")
+
+
+class TagRulesReader:
+    """Reads hard mutual-exclusivity sets from tag-rules.json, cached by file mtime+size."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._stat_key: tuple[int, int] | None = None
+        self._hard_sets: tuple[tuple[str, ...], ...] = ()
+
+    def hard_exclusivities(self) -> tuple[tuple[str, ...], ...]:
+        try:
+            st = self.path.stat()
+            key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            with self._lock:
+                self._stat_key = None
+                self._hard_sets = ()
+            return ()
+        with self._lock:
+            if key == self._stat_key:
+                return self._hard_sets
+            try:
+                raw = json.loads(self.path.read_text("utf-8"))
+            except Exception:
+                return self._hard_sets
+            sets: list[tuple[str, ...]] = []
+            for rule in (raw.get("exclusivities") if isinstance(raw, dict) else None) or []:
+                if not isinstance(rule, dict) or rule.get("mode") != "hard":
+                    continue
+                tags = sorted({
+                    "/".join(part for part in str(t).strip().lower().split("/") if part)
+                    for t in (rule.get("tags") or [])
+                    if isinstance(t, str)
+                } - {""})
+                if len(tags) >= 2:
+                    sets.append(tuple(tags))
+            sets.sort()
+            self._stat_key = key
+            self._hard_sets = tuple(sets)
+            return self._hard_sets
+
+
+def hard_exclusive_peer_rows(tag: str, mem: Any) -> np.ndarray:
+    """Sorted unique matrix rows carrying any tag hard-exclusive with `tag`
+    (including subtags), excluding rows already carrying `tag` or hidden duplicates."""
+    hard_sets = getattr(mem, "hard_exclusivities", ()) or ()
+    if not hard_sets:
+        return np.zeros(0, dtype=np.int64)
+    peers: set[str] = set()
+    for group in hard_sets:
+        if len(group) < 2:
+            continue
+        for member in group:
+            if _is_under(tag, member):
+                for other in group:
+                    if other != member:
+                        peers.add(other)
+    if not peers:
+        return np.zeros(0, dtype=np.int64)
+    parts = [mem.of(p) for p in sorted(peers)]
+    parts = [p for p in parts if len(p)]
+    if not parts:
+        return np.zeros(0, dtype=np.int64)
+    union = np.unique(np.concatenate(parts))
+    pos = mem.of(tag)
+    if len(pos):
+        union = np.setdiff1d(union, pos, assume_unique=True)
+    if len(mem.hidden_rows):
+        union = np.setdiff1d(union, mem.hidden_rows, assume_unique=True)
+    return union
 
 
 def resolve_scope_rows(tag: str, scope: str, mem: Any) -> tuple[np.ndarray | None, str | None, bool]:
@@ -401,10 +478,19 @@ class PerTagM5Cache:
         deny_rows: np.ndarray,
         hidden_rows: np.ndarray,
         mem_stamp: Any = None,
+        excl_neg_rows: np.ndarray | None = None,
     ) -> M5Model | None:
         if len(pos_rows) == 0 or geom.n == 0:
             return None
-        key = (tag, geom.base_stamp, _rows_hash(pos_rows), _rows_hash(deny_rows), _rows_hash(hidden_rows))
+        excl_arr = excl_neg_rows if excl_neg_rows is not None else np.zeros(0, dtype=np.int64)
+        key = (
+            tag,
+            geom.base_stamp,
+            _rows_hash(pos_rows),
+            _rows_hash(deny_rows),
+            _rows_hash(excl_arr),
+            _rows_hash(hidden_rows),
+        )
         while True:
             with self._lock:
                 hit = self._cache.get(key)
@@ -419,7 +505,7 @@ class PerTagM5Cache:
             waiter.wait()
 
         try:
-            model = fit_m5_model(tag, mat, geom, pos_rows, deny_rows, hidden_rows)
+            model = fit_m5_model(tag, mat, geom, pos_rows, deny_rows, hidden_rows, excl_neg_rows=excl_arr)
             with self._lock:
                 self._cache[key] = model
                 self._cache.move_to_end(key)
@@ -485,13 +571,16 @@ def fit_m5_model(
     deny_rows: np.ndarray,
     hidden_rows: np.ndarray,
     *,
+    excl_neg_rows: np.ndarray | None = None,
     lam_stage1: float = 0.20,
     l2_lr: float = 1.5e-2,
     m_deny: float = 1.0,
     dcap: float = 0.12,
     wh_hn: float = 0.20,
+    wh_excl: float = 0.40,
 ) -> M5Model:
-    """Fit Mode-B ZCA 2-stage mid-rank HN Newton/L-BFGS PU LogReg for one tag."""
+    """Fit Mode-B ZCA 2-stage mid-rank HN Newton/L-BFGS PU LogReg for one tag,
+    optionally incorporating confirmed hard-exclusivity negatives."""
     n = geom.n
     d = geom.d
     n_pos = len(pos_rows)
@@ -513,21 +602,49 @@ def fit_m5_model(
     w1 = np.linalg.solve(A, rhs).astype(np.float32)
     w1_u = unit_vec(w1)
 
-    # Tiny library or < 3 positives with no denials -> closed-form Stage 1 is already optimal
+    excl_rows = np.zeros(0, dtype=np.int64)
+    if excl_neg_rows is not None and len(excl_neg_rows):
+        excl_rows = np.setdiff1d(excl_neg_rows, pos_rows, assume_unique=True)
+        if len(deny_rows):
+            excl_rows = np.setdiff1d(excl_rows, deny_rows, assume_unique=True)
+        if len(hidden_rows):
+            excl_rows = np.setdiff1d(excl_rows, hidden_rows, assume_unique=True)
+
+    # Tiny library or < 3 positives with no confirmed negatives -> closed-form Stage 1 is already optimal
     blocked = np.zeros(n, dtype=bool)
     blocked[pos_rows] = True
     if len(deny_rows):
         blocked[deny_rows] = True
+    if len(excl_rows):
+        blocked[excl_rows] = True
     if len(hidden_rows):
         blocked[hidden_rows] = True
     bg_pool = np.flatnonzero(~blocked)
-    if (n_pos < 3 and len(deny_rows) == 0) or len(bg_pool) + len(deny_rows) == 0:
+    if (n_pos < 3 and len(deny_rows) == 0 and len(excl_rows) < 5) or len(bg_pool) + len(deny_rows) + len(excl_rows) == 0:
         return M5Model(w1, 0.0, n_pos)
+
+    s1_full: np.ndarray | None = None
+    if len(bg_pool) >= 40 or len(excl_rows) > 2000:
+        s1_full = geom.dot_z(mat, w1_u)
+
+    # Confirmed hard-exclusivity negatives: keep all if <= 2000, else 1200 hardest boundary + 800 diverse
+    excl_sel = excl_rows
+    if len(excl_rows) > 2000:
+        assert s1_full is not None
+        s1_e = s1_full[excl_rows]
+        n_hard_e = 1200
+        hard_idx = np.argpartition(-s1_e, n_hard_e - 1)[:n_hard_e]
+        hard_mask = np.zeros(len(excl_rows), dtype=bool)
+        hard_mask[hard_idx] = True
+        rest_e = excl_rows[~hard_mask]
+        div_e = tagmath.sample_rows(rest_e, 800, rng)
+        excl_sel = np.concatenate([excl_rows[hard_idx], div_e]).astype(np.int64)
 
     # Mid-rank hard-negative mining (skip top K_skip suspected unlabeled positives!)
     hn = np.zeros(0, dtype=np.int64)
     if len(bg_pool) >= 40:
-        s1 = geom.dot_z(mat, w1_u)
+        assert s1_full is not None
+        s1 = s1_full.copy()
         s1[blocked] = -np.inf
         avail = len(bg_pool)
         k_skip = int(np.clip(4 * n_pos, min(350, avail // 4), min(8000, avail // 2)))
@@ -544,16 +661,17 @@ def fit_m5_model(
         bg_pool = np.flatnonzero(~blocked)
     bg = tagmath.sample_rows(bg_pool, 3000, rng)
 
-    # Stage 2: Balanced PU Logistic Regression with asymmetric margin on denials
+    # Stage 2: Balanced PU Logistic Regression with confirmed exclusive negatives & asymmetric margin on denials
     X_parts = [Zp]
     y_parts = [np.ones(len(pos_tr), dtype=np.float32)]
     m_parts = [np.zeros(len(pos_tr), dtype=np.float32)]
     sw_parts = [np.full(len(pos_tr), 0.5 / len(pos_tr), dtype=np.float32)]
 
     n_d = len(deny_rows)
+    n_e = len(excl_sel)
     n_h = len(hn)
     n_b = len(bg)
-    other_neg = n_h + n_b
+    other_neg = n_e + n_h + n_b
     if n_d > 0 and other_neg == 0:
         d_budget = 0.5
     elif n_d > 0:
@@ -561,6 +679,15 @@ def fit_m5_model(
     else:
         d_budget = 0.0
     rem = 0.5 - d_budget
+
+    unlabeled_neg = n_h + n_b
+    if n_e > 0 and unlabeled_neg == 0:
+        e_budget = rem
+    elif n_e > 0:
+        e_budget = rem * min(wh_excl, 0.02 * n_e)
+    else:
+        e_budget = 0.0
+    rem_u = rem - e_budget
 
     w_h_share = wh_hn if n_h > 0 else 0.0
     w_b_share = (1.0 - wh_hn) if n_b > 0 else 0.0
@@ -570,12 +697,17 @@ def fit_m5_model(
         X_parts.append(geom.transform_zca(mat[hn]))
         y_parts.append(np.full(n_h, 0.02, dtype=np.float32))
         m_parts.append(np.zeros(n_h, dtype=np.float32))
-        sw_parts.append(np.full(n_h, (rem * w_h_share / w_sum) / n_h, dtype=np.float32))
+        sw_parts.append(np.full(n_h, (rem_u * w_h_share / w_sum) / n_h, dtype=np.float32))
     if n_b > 0 and w_sum > 0:
         X_parts.append(geom.transform_zca(mat[bg]))
         y_parts.append(np.full(n_b, 0.02, dtype=np.float32))
         m_parts.append(np.zeros(n_b, dtype=np.float32))
-        sw_parts.append(np.full(n_b, (rem * w_b_share / w_sum) / n_b, dtype=np.float32))
+        sw_parts.append(np.full(n_b, (rem_u * w_b_share / w_sum) / n_b, dtype=np.float32))
+    if n_e > 0 and e_budget > 0:
+        X_parts.append(geom.transform_zca(mat[excl_sel]))
+        y_parts.append(np.zeros(n_e, dtype=np.float32))
+        m_parts.append(np.zeros(n_e, dtype=np.float32))
+        sw_parts.append(np.full(n_e, e_budget / n_e, dtype=np.float32))
     if n_d > 0:
         X_parts.append(geom.transform_zca(mat[deny_rows]))
         y_parts.append(np.zeros(n_d, dtype=np.float32))
@@ -789,11 +921,13 @@ class SharedMTLManager:
             pass
 
     def _membership_sig(self, mem: Any, mat_stamp: Any) -> str:
-        # Compact deterministic signature of active tags and counts
+        # Compact deterministic signature of active tags, counts, and hard exclusivity sets
         h = hashlib.blake2b(digest_size=16)
         h.update(f"{self.model_id}|{mat_stamp}".encode("utf-8"))
         for k in sorted(mem.rows.keys()):
             h.update(f"|{k}:{len(mem.rows[k])}".encode("utf-8"))
+        for group in getattr(mem, "hard_exclusivities", ()) or ():
+            h.update(f"|hx:{','.join(group)}".encode("utf-8"))
         return h.hexdigest()
 
     def _train_worker(
@@ -911,6 +1045,51 @@ class SharedMTLManager:
                 if li is not None and Y[li, dcols].sum() == 0:
                     M[li, dcols] = 0.0
 
+        # Hard mutual-exclusivity training signals:
+        # 1) Boost BCE negative weight on confirmed exclusive-peer pairs (including subtags)
+        # 2) Build per-group softmax cross-entropy targets across competing members
+        hard_sets = getattr(mem, "hard_exclusivities", ()) or ()
+        excl_groups_np: list[tuple[np.ndarray, np.ndarray]] = []
+        for group in hard_sets:
+            if len(group) < 2:
+                continue
+            member_desc_cols = [
+                [tag_to_col[t] for t in active_tags if _is_under(t, m)]
+                for m in group
+            ]
+            for i_m, m_a in enumerate(group):
+                rows_a = mem.of(m_a)
+                if len(rows_a) == 0:
+                    continue
+                other_cols: list[int] = []
+                for j_m, cols_b in enumerate(member_desc_cols):
+                    if j_m != i_m:
+                        other_cols.extend(cols_b)
+                if not other_cols:
+                    continue
+                lab_idx = np.fromiter(
+                    (row_to_lab[int(r)] for r in rows_a if int(r) in row_to_lab),
+                    dtype=np.int64,
+                )
+                if len(lab_idx) == 0:
+                    continue
+                col_arr = np.array(other_cols, dtype=np.int64)
+                sub_y = Y[np.ix_(lab_idx, col_arr)]
+                sub_m = M[np.ix_(lab_idx, col_arr)]
+                boost = (sub_y == 0.0) & (sub_m > 0.0)
+                if boost.any():
+                    sub_m[boost] = 2.5
+                    M[np.ix_(lab_idx, col_arr)] = sub_m
+
+            m_cols = [tag_to_col[m] for m in group if m in tag_to_col]
+            if len(m_cols) >= 2:
+                sub_y = Y[:, m_cols]
+                exact_one = sub_y.sum(axis=1) == 1.0
+                if int(exact_one.sum()) >= 2:
+                    targets = np.full(n_lab, -100, dtype=np.int64)
+                    targets[exact_one] = np.argmax(sub_y[exact_one], axis=1)
+                    excl_groups_np.append((np.array(m_cols, dtype=np.int64), targets))
+
         untagged_pool = np.flatnonzero((~tagged_mask) & (~hidden_mask))
         pos_counts = np.maximum(Y.sum(axis=0), 1.0)
         pos_weight = np.clip(np.sqrt(n_lab / pos_counts), 2.0, 25.0).astype(np.float32)
@@ -935,6 +1114,10 @@ class SharedMTLManager:
             Y_t = torch.from_numpy(Y).to(dev)
             M_t = torch.from_numpy(M).to(dev)
             pw_t = torch.from_numpy(pos_weight).to(dev)
+            excl_groups_t = [
+                (torch.from_numpy(cols).to(dev), torch.from_numpy(tgts).to(dev))
+                for cols, tgts in excl_groups_np
+            ]
 
             bs = min(1024, max(64, n_lab))
             net.train()
@@ -957,6 +1140,16 @@ class SharedMTLManager:
                     logits_l = net(xb)
                     loss_l = F.binary_cross_entropy_with_logits(logits_l, yb, pos_weight=pw_t, reduction="none")
                     loss = (loss_l * mb).sum() / (mb.sum() + 1e-6)
+
+                    if excl_groups_t:
+                        ce_losses = []
+                        for g_cols, g_tgts in excl_groups_t:
+                            tb = g_tgts[idx_b]
+                            valid = tb >= 0
+                            if valid.any():
+                                ce_losses.append(F.cross_entropy(logits_l[valid][:, g_cols], tb[valid]))
+                        if ce_losses:
+                            loss = loss + 0.15 * torch.stack(ce_losses).mean()
 
                     if X_unt_ep is not None and start < len(X_unt_ep):
                         xu = X_unt_ep[start : start + len(idx_b)]
@@ -1466,6 +1659,7 @@ class SuggestionEngine:
         pos_rows = mem.of(tag)
         deny_raw = np.array(sorted({index[f] for f in (deny_ids or []) if f in index}), dtype=np.int64)
         deny_rows = np.setdiff1d(np.setdiff1d(deny_raw, pos_rows), mem.hidden_rows)
+        excl_neg_rows = hard_exclusive_peer_rows(tag, mem)
 
         graphs = self.graph_cache.get(index, geom.n, mat_stamp) if mode == "graph" else None
         score_key = (
@@ -1474,6 +1668,7 @@ class SuggestionEngine:
             geom.stamp,
             _rows_hash(pos_rows),
             _rows_hash(deny_rows),
+            _rows_hash(excl_neg_rows),
             _rows_hash(mem.hidden_rows),
             self.mtl.trained_stamp_for(tag),
             self.graph_cache.current_stamp() if graphs is not None else None,
@@ -1481,7 +1676,9 @@ class SuggestionEngine:
 
         def _compute_base_scores() -> np.ndarray:
             # Stage 1: Mode-B M5 + Shared MTL (when trained for this tag)
-            m5_model = self.m5_cache.get_or_fit(tag, mat, geom, pos_rows, deny_rows, mem.hidden_rows, mem_stamp)
+            m5_model = self.m5_cache.get_or_fit(
+                tag, mat, geom, pos_rows, deny_rows, mem.hidden_rows, mem_stamp, excl_neg_rows=excl_neg_rows,
+            )
             t_full, t_leaf = self._encode_tag_texts(tag, encode_text_fn)
             s_m5 = score_m5_all(mat, geom, m5_model, t_full, t_leaf)
 

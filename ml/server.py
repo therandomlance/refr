@@ -26,10 +26,12 @@ parser.add_argument("--model", default="ViT-B-16-SigLIP2")
 parser.add_argument("--pretrained", default="webli")
 parser.add_argument("--shared-model", default=None)
 parser.add_argument("--knn-graph", default=None)
+parser.add_argument("--tag-rules", default=None)
 args = parser.parse_args()
 DB_URI = f"{Path(args.db).resolve().as_uri()}?mode=ro"
 SHARED_MODEL_PATH = Path(args.shared_model) if args.shared_model else Path(args.db).resolve().parent / "ml-shared-model.pt"
 KNN_GRAPH_PATH = Path(args.knn_graph) if args.knn_graph else Path(args.db).resolve().parent / "ml-knn-graph.npz"
+TAG_RULES_PATH = Path(args.tag_rules) if args.tag_rules else Path(args.db).resolve().parent / "tag-rules.json"
 
 
 def ro_conn():
@@ -237,11 +239,15 @@ def parent_of(name):
     return None if i <= 0 else name[:i]
 
 
+tag_rules_reader = suggest_engine.TagRulesReader(TAG_RULES_PATH)
+
+
 class MembershipSnapshot:
-    def __init__(self, rows, direct_rows, hidden_rows):
+    def __init__(self, rows, direct_rows, hidden_rows, hard_exclusivities=()):
         self.rows = rows
         self.direct_rows = direct_rows
         self.hidden_rows = hidden_rows
+        self.hard_exclusivities = hard_exclusivities
 
     def of(self, name):
         return self.rows.get(name, np.zeros(0, dtype=np.int64))
@@ -280,16 +286,17 @@ class Membership:
             return ()
 
     def snapshot(self, index, matrix_stamp):
+        hard_sets = tag_rules_reader.hard_exclusivities()
         with self.lock:
             conn = ro_conn()
             try:
                 ft = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM FileTag").fetchone()
-                # Include Tag table names and hidden duplicates so renames / dupe changes invalidate membership.
+                # Include Tag table names, hidden duplicates, and hard exclusivity rules so edits invalidate membership.
                 tags = tuple(conn.execute("SELECT id, name FROM Tag ORDER BY id").fetchall())
                 hidden_ids = self._hidden_duplicate_ids(conn)
-                stamp = (ft, tags, hidden_ids, matrix_stamp)
+                stamp = (ft, tags, hidden_ids, matrix_stamp, hard_sets)
                 if stamp == self.stamp:
-                    return MembershipSnapshot(self.rows, self.direct_rows, self.hidden_rows)
+                    return MembershipSnapshot(self.rows, self.direct_rows, self.hidden_rows, hard_sets)
                 hidden_set = set(hidden_ids)
                 acc = {}
                 direct_acc = {}
@@ -306,7 +313,7 @@ class Membership:
                 self.direct_rows = {k: np.unique(np.array(v, dtype=np.int64)) for k, v in direct_acc.items()}
                 self.hidden_rows = np.array(sorted({index[f] for f in hidden_ids if f in index}), dtype=np.int64)
                 self.stamp = stamp
-                return MembershipSnapshot(self.rows, self.direct_rows, self.hidden_rows)
+                return MembershipSnapshot(self.rows, self.direct_rows, self.hidden_rows, hard_sets)
             finally:
                 conn.close()
 

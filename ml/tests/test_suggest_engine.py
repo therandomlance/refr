@@ -2,6 +2,7 @@
 Run: ml/.venv/bin/python -m unittest discover -s ml/tests"""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -17,10 +18,17 @@ import suggest_engine  # noqa: E402
 
 
 class FakeMembership:
-    def __init__(self, rows: dict[str, np.ndarray], direct_rows: dict[str, np.ndarray], hidden: np.ndarray | None = None):
+    def __init__(
+        self,
+        rows: dict[str, np.ndarray],
+        direct_rows: dict[str, np.ndarray],
+        hidden: np.ndarray | None = None,
+        hard_exclusivities: tuple[tuple[str, ...], ...] = (),
+    ):
         self.rows = rows
         self.direct_rows = direct_rows
         self.hidden_rows = hidden if hidden is not None else np.zeros(0, dtype=np.int64)
+        self.hard_exclusivities = hard_exclusivities
 
     def of(self, name: str) -> np.ndarray:
         return self.rows.get(name, np.zeros(0, dtype=np.int64))
@@ -428,6 +436,111 @@ class SuggestEngineTest(unittest.TestCase):
             exclude_tag="art/alpha",
         )
         self.assertEqual({r["fileId"] for r in res_sib_ign}, beta_ids)
+
+    def test_tag_rules_reader_loads_only_hard_sets_and_reloads_on_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tag-rules.json"
+            reader = suggest_engine.TagRulesReader(p)
+            # Missing file -> empty
+            self.assertEqual(reader.hard_exclusivities(), ())
+
+            p.write_text(json.dumps({
+                "aliases": {},
+                "implications": {},
+                "folderImplications": {},
+                "exclusivities": [
+                    {"id": "e1", "mode": "hard", "tags": ["Rating/Safe", "rating/explicit", "rating/questionable"]},
+                    {"id": "e2", "mode": "soft", "tags": ["off topic", "rating"]},
+                    {"id": "e3", "mode": "hard", "tags": ["solo"]},
+                ],
+            }), encoding="utf-8")
+            self.assertEqual(
+                reader.hard_exclusivities(),
+                (("rating/explicit", "rating/questionable", "rating/safe"),),
+            )
+
+            # Updating the file refreshes cached sets
+            p.write_text(json.dumps({
+                "exclusivities": [
+                    {"id": "e1", "mode": "hard", "tags": ["time/night", "time/day"]},
+                ],
+            }), encoding="utf-8")
+            self.assertEqual(reader.hard_exclusivities(), (("time/day", "time/night"),))
+
+    def test_hard_exclusivity_trains_m5_and_shared_mtl_boundaries(self):
+        # Two visually close sibling clusters (rating/a vs rating/b) plus distant background:
+        # without hard exclusivity, rating/b sits right inside k_skip; with hard exclusivity,
+        # both M5 and Shared MTL learn a crisp boundary separating rating/a from rating/b.
+        rng = np.random.default_rng(77)
+        dim = 32
+        base = np.zeros(dim, dtype=np.float32)
+        base[0] = 2.0
+        shared_dir = np.zeros(dim, dtype=np.float32)
+        shared_dir[1] = 1.2
+        split_dir = np.zeros(dim, dtype=np.float32)
+        split_dir[2] = 0.25
+
+        c_a = base + shared_dir + split_dir
+        c_b = base + shared_dir - split_dir
+        c_bg = base - shared_dir
+
+        # 30 rating/a (20 train, 10 heldout), 30 rating/b (20 train, 10 heldout), 140 background
+        X_a = c_a[None, :] + rng.normal(scale=0.10, size=(30, dim)).astype(np.float32)
+        X_b = c_b[None, :] + rng.normal(scale=0.10, size=(30, dim)).astype(np.float32)
+        X_bg = c_bg[None, :] + rng.normal(scale=0.25, size=(140, dim)).astype(np.float32)
+        X = suggest_engine.unit_rows(np.vstack([X_a, X_b, X_bg]))
+        ids = [f"hx{i:04d}" for i in range(len(X))]
+        index = {fid: i for i, fid in enumerate(ids)}
+
+        train_a = np.arange(0, 20, dtype=np.int64)
+        held_a = np.arange(20, 30, dtype=np.int64)
+        train_b = np.arange(30, 50, dtype=np.int64)
+        held_b = np.arange(50, 60, dtype=np.int64)
+        train_bg = np.arange(60, 110, dtype=np.int64)
+
+        direct = {"rating/a": train_a, "rating/b": train_b, "other": train_bg}
+        rows = {
+            "rating": np.concatenate([train_a, train_b]),
+            "rating/a": train_a,
+            "rating/b": train_b,
+            "other": train_bg,
+        }
+        mem_no_excl = FakeMembership(rows, direct)
+        mem_hard = FakeMembership(rows, direct, hard_exclusivities=(("rating/a", "rating/b"),))
+
+        # Helper resolves peers for member and subtag, skips parent
+        self.assertTrue(np.array_equal(suggest_engine.hard_exclusive_peer_rows("rating/a", mem_hard), train_b))
+        self.assertTrue(np.array_equal(suggest_engine.hard_exclusive_peer_rows("rating/a/sub", mem_hard), train_b))
+        self.assertEqual(len(suggest_engine.hard_exclusive_peer_rows("rating", mem_hard)), 0)
+
+        # Method 1: M5 with hard-exclusive confirmed negatives achieves larger margin between held_a and held_b
+        gc = suggest_engine.GeometryCache()
+        stamp = (len(X), 1, 1)
+        geom = gc.get(X, stamp)
+        empty = np.zeros(0, dtype=np.int64)
+
+        m5_base = suggest_engine.fit_m5_model("rating/a", X, geom, train_a, empty, empty)
+        m5_excl = suggest_engine.fit_m5_model("rating/a", X, geom, train_a, empty, empty, excl_neg_rows=train_b)
+        s_base = geom.dot_z(X, m5_base.w_z_unit)
+        s_excl = geom.dot_z(X, m5_excl.w_z_unit)
+        margin_base = float(s_base[held_a].mean() - s_base[held_b].mean())
+        margin_excl = float(s_excl[held_a].mean() - s_excl[held_b].mean())
+        self.assertGreater(margin_excl, margin_base)
+
+        # Method 2: Shared MTL changes signature when hard rules change and cleanly separates held_a vs held_b
+        mtl = suggest_engine.SharedMTLManager(None, "hx__v1", "cpu")
+        self.assertNotEqual(mtl._membership_sig(mem_no_excl, stamp), mtl._membership_sig(mem_hard, stamp))
+
+        net, tags, logits = mtl._fit_once(X, geom, mem_hard)
+        self.assertIsNotNone(net)
+        self.assertIsNotNone(logits)
+        assert logits is not None
+        self.assertTrue(np.all(np.isfinite(logits)))
+        col_a = tags.index("rating/a")
+        col_b = tags.index("rating/b")
+        # Held-out rating/a images score higher on rating/a than rating/b, and vice versa
+        self.assertGreater(float(logits[held_a, col_a].mean()), float(logits[held_a, col_b].mean()))
+        self.assertGreater(float(logits[held_b, col_b].mean()), float(logits[held_b, col_a].mean()))
 
 
 if __name__ == "__main__":
