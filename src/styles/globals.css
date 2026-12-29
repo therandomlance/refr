@@ -2576,10 +2576,6 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
   display: flex; flex-direction: column;
   border: 1px solid var(--line-subtle); border-radius: var(--r-md);
   background: var(--surface-1); overflow: visible;
-  transition: border-color var(--dur-fast);
-}
-.tag-rules-excl-card.hard {
-  border-color: color-mix(in oklab, var(--accent) 35%, var(--line-subtle));
 }
 .tag-rules-excl-card-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -2591,6 +2587,9 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 }
 .tag-rules-excl-mode-desc {
   font-size: 11px; color: var(--fg-subtle); white-space: nowrap;
+}
+.tag-rules-excl-card.hard .tag-rules-excl-mode-desc {
+  color: var(--danger);
 }
 .tag-rules-excl-card-meta {
   display: flex; align-items: center; gap: 4px; flex: none;

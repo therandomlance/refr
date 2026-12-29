@@ -469,7 +469,7 @@ export function addTagToExclusivityRule(
   if (!exists) {
     return {
       ...rules,
-      exclusivities: [...list, { id, mode: defaultMode, tags: [n] }],
+      exclusivities: [{ id, mode: defaultMode, tags: [n] }, ...list],
     };
   }
   return {
