@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
-import { executeList, listByOrderedIds, mainTimelineWhere, sourceWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
+import { executeList, listByOrderedIds, listLibraryFiletypes, mainTimelineWhere, sourceWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
 import { withVisible } from "refr/server/services/search";
 import { setFavorite, setMeta } from "refr/server/services/fileMeta";
 import { countExternal, countOrphans, purgeExternal, purgeOrphans } from "refr/server/services/scanner";
@@ -178,4 +178,6 @@ export const filesRouter = createTRPCRouter({
         config.get().libraries.map((l) => ({ root: path.resolve(l.path), ...(l.alias ? { alias: l.alias } : {}) })),
       ),
     ),
+
+  filetypes: protectedProcedure.query(() => listLibraryFiletypes()),
 });

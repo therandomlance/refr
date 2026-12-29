@@ -438,6 +438,7 @@ async function executeSqlList(input: {
       duration: r.duration,
       mtime: toMs(r.mtime),
       favorite: Boolean(r.favorite),
+      animated: Boolean(r.animated),
     })),
   );
 
@@ -527,7 +528,7 @@ export async function timelineMonth(
     }
     const baseWhere = colorOpts.nonColorWhere ?? VISIBLE_SQL;
     const rows = await db.$queryRawUnsafe<
-      (Omit<FileSummary, "mtime" | "favorite"> & { mtime: number | bigint | Date; favorite: number | bigint })[]
+      (Omit<FileSummary, "mtime" | "favorite" | "animated"> & { mtime: number | bigint | Date; favorite: number | bigint; animated: number | bigint })[]
     >(
       `SELECT ${SUMMARY_COLS} FROM File f
        WHERE (${baseWhere.text}) AND f.mtime >= ? AND f.mtime < ?
@@ -543,12 +544,13 @@ export async function timelineMonth(
         ...r,
         mtime: toMs(r.mtime),
         favorite: Boolean(r.favorite),
+        animated: Boolean(r.animated),
       })),
     );
     return { items, nextCursor: null, prevCursor: null };
   }
 
-  const rows = await db.$queryRawUnsafe<(Omit<FileSummary, "mtime" | "favorite"> & { mtime: number | bigint | Date; favorite: number | bigint })[]>(
+  const rows = await db.$queryRawUnsafe<(Omit<FileSummary, "mtime" | "favorite" | "animated"> & { mtime: number | bigint | Date; favorite: number | bigint; animated: number | bigint })[]>(
     `SELECT ${SUMMARY_COLS} FROM File f
      WHERE (${where?.text ?? "1=1"}) AND f.mtime >= ? AND f.mtime < ?
      ORDER BY f.mtime DESC, f.id DESC`,
@@ -560,6 +562,7 @@ export async function timelineMonth(
       ...r,
       mtime: r.mtime instanceof Date ? r.mtime.getTime() : Number(r.mtime),
       favorite: Boolean(r.favorite),
+      animated: Boolean(r.animated),
     })),
   );
   return {
@@ -730,7 +733,7 @@ export async function listByOrderedIds(ids: string[]): Promise<FileSummary[]> {
   for (let i = 0; i < ids.length; i += CHUNK) {
     const slice = ids.slice(i, i + CHUNK);
     const rows = await db.$queryRawUnsafe<
-      (Omit<FileSummary, "mtime" | "favorite"> & { mtime: number | bigint | Date; favorite: number | bigint })[]
+      (Omit<FileSummary, "mtime" | "favorite" | "animated"> & { mtime: number | bigint | Date; favorite: number | bigint; animated: number | bigint })[]
     >(
       `SELECT ${SUMMARY_COLS} FROM File f WHERE f.id IN (${slice.map(() => "?").join(",")})`,
       ...slice,
@@ -744,10 +747,53 @@ export async function listByOrderedIds(ids: string[]): Promise<FileSummary[]> {
         duration: r.duration,
         mtime: r.mtime instanceof Date ? r.mtime.getTime() : Number(r.mtime),
         favorite: Boolean(r.favorite),
+        animated: Boolean(r.animated),
       });
     }
   }
   return attachTags(ids.map((id) => byId.get(id)).filter((r): r is FileSummary => r !== undefined));
+}
+
+/** Distinct canonical file extensions present in the configured libraries
+ *  (or all visible files if no libraries are configured), ordered by frequency. */
+export async function listLibraryFiletypes(): Promise<{ ext: string; count: number }[]> {
+  const roots = config.libraryRoots();
+  const whereParts: string[] = [
+    `fp.fileId NOT IN (SELECT m.fileId FROM FileMeta m WHERE m.duplicateOf IS NOT NULL)`,
+  ];
+  const params: unknown[] = [];
+  if (roots.length > 0) {
+    const rootConds = roots.map((r) => fpUnderSql(r, { self: false }));
+    whereParts.push(`(${rootConds.map((c) => c.text).join(" OR ")})`);
+    params.push(...rootConds.flatMap((c) => c.params));
+  }
+  const rows = await db.$queryRawUnsafe<{ ext: string; count: bigint | number }[]>(
+    `SELECT
+       CASE
+         WHEN lower(fp.path) LIKE '%.jpg' OR lower(fp.path) LIKE '%.jpeg' THEN 'jpg'
+         WHEN lower(fp.path) LIKE '%.png' THEN 'png'
+         WHEN lower(fp.path) LIKE '%.gif' THEN 'gif'
+         WHEN lower(fp.path) LIKE '%.webp' THEN 'webp'
+         WHEN lower(fp.path) LIKE '%.avif' THEN 'avif'
+         WHEN lower(fp.path) LIKE '%.bmp' THEN 'bmp'
+         WHEN lower(fp.path) LIKE '%.tiff' OR lower(fp.path) LIKE '%.tif' THEN 'tiff'
+         WHEN lower(fp.path) LIKE '%.svg' THEN 'svg'
+         WHEN lower(fp.path) LIKE '%.mp4' THEN 'mp4'
+         WHEN lower(fp.path) LIKE '%.webm' THEN 'webm'
+         WHEN lower(fp.path) LIKE '%.mkv' THEN 'mkv'
+         WHEN lower(fp.path) LIKE '%.mov' THEN 'mov'
+         WHEN lower(fp.path) LIKE '%.avi' THEN 'avi'
+         ELSE NULL
+       END AS ext,
+       COUNT(DISTINCT fp.fileId) AS count
+     FROM FilePath fp
+     WHERE ${whereParts.join(" AND ")}
+     GROUP BY ext
+     HAVING ext IS NOT NULL
+     ORDER BY count DESC, ext ASC`,
+    ...params,
+  );
+  return rows.map((r) => ({ ext: r.ext, count: Number(r.count) }));
 }
 
 /** Half-open path range covering every descendant of `dir` — index-friendly,

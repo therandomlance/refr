@@ -4,7 +4,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
 import { isTypingTarget, overlayOpen } from "refr/lib/keyboard";
 import { applyModifiers, defaultHighlight, isFillRow, keywordRowsFor, resolveEnter, stripModifiers } from "refr/lib/tag-input-pick";
-import { parseValueKeyword } from "refr/lib/keywords";
+import { expandFiletypeExt, parseValueKeyword } from "refr/lib/keywords";
 
 /**
  * Autocomplete tag input (§10.3). Debounced 150ms, keyboard navigable,
@@ -87,17 +87,24 @@ export function TagInput({
 
   const pathMode = pathsOnly || (pathAutocomplete && debounced.startsWith("path:"));
   const suggestMode = suggestAutocomplete && !pathMode && debounced.startsWith("suggest:");
+  const hasFiletypeKeywords = keywords.includes("filetype:image") || keywords.includes("filetype:video");
+  const filetypeMode = hasFiletypeKeywords && !pathMode && !suggestMode && debounced.toLowerCase().startsWith("filetype:");
   const pathTyped = pathsOnly ? debounced : pathMode ? debounced.slice(5) : "";
   const suggestTyped = suggestMode ? debounced.slice(8) : "";
+  const filetypeTyped = filetypeMode ? debounced.slice(9).toLowerCase() : "";
   const tagTerm = suggestMode ? suggestTyped : debounced;
 
   // in suggest: mode even an empty term lists tags (all get the suggest: prefix)
-  const tagsEnabled = (tagTerm.length > 0 && !pathMode) || suggestMode;
+  const tagsEnabled = (tagTerm.length > 0 && !pathMode && !filetypeMode) || suggestMode;
   const suggestions = api.tags.search.useQuery({ term: tagTerm, limit: 20 }, { enabled: tagsEnabled });
   const pathSuggestions = api.files.pathComplete.useQuery(
     { typed: pathTyped },
     { enabled: pathMode },
   );
+  const filetypeSuggestions = api.files.filetypes.useQuery(undefined, {
+    enabled: filetypeMode,
+    staleTime: 60_000,
+  });
 
   const tagRows = tagsEnabled ? (suggestions.data ?? []) : [];
   const pathRows = pathMode ? (pathSuggestions.data ?? []).map((p) => ({ name: (pathsOnly ? "" : "path:") + p.name, count: p.count })) : [];
@@ -110,23 +117,29 @@ export function TagInput({
   const keywordRows = keywordMatch.keywords
     .filter((k) => !tagRows.some((r) => r.name === k))
     .map((k) => ({ name: k }));
+  // Specific filetypes present in the libraries, shown right after filetype:image / filetype:video.
+  const filetypeRows = filetypeMode
+    ? (filetypeSuggestions.data ?? [])
+        .filter((f) => !filetypeTyped || expandFiletypeExt(f.ext).some((a) => a.startsWith(filetypeTyped)))
+        .map((f) => ({ name: `filetype:${f.ext}`, count: f.count }))
+    : [];
   // collapsed keyword namespaces (`wallpaper:`) — fill rows, after tag rows so
   // Enter on a typed `wallpaper` picks the tag
   const groupRows = keywordMatch.groups.map((g) => ({ name: g }));
   // fill-rows for value-carrying keywords: offered while typing toward them
   // (and when the input is empty, so they show among the plain keywords). Once
   // active, their own completion mode takes over.
-  const suggestRow = suggestAutocomplete && !pathMode && !suggestMode && "suggest:".includes(debounced)
+  const suggestRow = suggestAutocomplete && !pathMode && !suggestMode && !filetypeMode && "suggest:".includes(debounced)
     ? [{ name: "suggest:" }]
     : [];
-  const pathRow = pathAutocomplete && !pathMode && !suggestMode && "path:".includes(debounced)
+  const pathRow = pathAutocomplete && !pathMode && !suggestMode && !filetypeMode && "path:".includes(debounced)
     ? [{ name: "path:" }]
     : [];
   const typedLower = debounced.toLowerCase();
-  const colorRow = colorAutocomplete && !pathMode && !suggestMode && "color:".includes(typedLower) && typedLower !== "color:"
+  const colorRow = colorAutocomplete && !pathMode && !suggestMode && !filetypeMode && "color:".includes(typedLower) && typedLower !== "color:"
     ? [{ name: "color:" }]
     : [];
-  const hintRows = !pathMode && !suggestMode && typedLower
+  const hintRows = !pathMode && !suggestMode && !filetypeMode && typedLower
     ? keywordHints
         .filter((h) => !(colorAutocomplete && h === "color:") && h.startsWith(typedLower) && h !== typedLower)
         .map((h) => ({ name: h }))
@@ -141,11 +154,12 @@ export function TagInput({
     ...hintRows,
     ...groupRows,
     ...keywordRows,
+    ...filetypeRows,
   ];
-  const showSemantic = semanticFallback && !pathMode && !suggestMode && raw.trim().length > 0 && !parseValueKeyword(debounced) && rows.length === 0 && suggestions.isFetched;
+  const showSemantic = semanticFallback && !pathMode && !suggestMode && !filetypeMode && raw.trim().length > 0 && !parseValueKeyword(debounced) && rows.length === 0 && suggestions.isFetched;
   const rowCount = rows.length + (showSemantic ? 1 : 0);
   // server rows for the current term not back yet (keyword rows show instantly)
-  const pending = (tagsEnabled && !suggestions.isFetched) || (pathMode && !pathSuggestions.isFetched);
+  const pending = (tagsEnabled && !suggestions.isFetched) || (pathMode && !pathSuggestions.isFetched) || (filetypeMode && !filetypeSuggestions.isFetched);
   // stale = rows were built for an older prefix than what's in the box
   const stale = stripModifiers(raw) !== debounced;
 

@@ -1119,7 +1119,7 @@ export function MediaGrid({
           onKeyUp={(e) => e.key === " " && e.preventDefault()}
         >
           <ThumbImg id={f.id} />
-          {f.mediaType === "video" && animatedVideoThumbnails && (
+          {(f.mediaType === "video" || f.animated) && animatedVideoThumbnails && (
             <VideoThumbPreview id={f.id} paused={Boolean(viewerId)} />
           )}
           <span className="ovl" />

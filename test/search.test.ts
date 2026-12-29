@@ -9,7 +9,8 @@ import {
   makeToken,
   type Token,
 } from "refr/server/services/search";
-import { executeList } from "refr/server/services/fileQuery";
+import { executeList, listLibraryFiletypes } from "refr/server/services/fileQuery";
+import * as config from "refr/server/services/config";
 
 describe("query grammar", () => {
   it("parse/serialize round-trips", () => {
@@ -276,5 +277,63 @@ describe("metadata + value keywords", () => {
     expect(await ids("w>abc")).toEqual([]);
     expect(await ids("date:2024-13")).toEqual([]);
     expect(await ids("added:7x")).toEqual([]);
+  });
+
+  it("filetype:<ext> filters by specific extensions, merges jpg/jpeg unless exact, flags animated GIFs, and lists library filetypes", async () => {
+    const prevLibs = config.get().libraries;
+    const root = "/refrtest-ft-lib";
+    const fixtures = [
+      { id: "ft1", mediaType: "image", path: `${root}/a.jpg` },
+      { id: "ft2", mediaType: "image", path: `${root}/b.JPEG` },
+      { id: "ft3", mediaType: "image", path: `${root}/c.png` },
+      { id: "ft4", mediaType: "image", path: `${root}/d.gif` },
+      { id: "ft5", mediaType: "video", path: `${root}/e.mp4` },
+      { id: "ft6", mediaType: "video", path: `${root}/f.webm` },
+    ];
+    for (const f of fixtures) {
+      await db.file.create({
+        data: {
+          id: f.id, size: 10, mtime: new Date(2024, 0, 1), mediaType: f.mediaType,
+          paths: { create: { path: f.path, size: 10, mtime: new Date(2024, 0, 1) } },
+        },
+      });
+    }
+    const ftIds = async (q: string) => {
+      const w = tokensToWhere(parseQuery(q));
+      const res = await executeList({ where: { text: `(${w.text}) AND f.id LIKE 'ft%'`, params: w.params }, sort: "date" });
+      return res.items.map((i) => i.id).sort();
+    };
+    try {
+      expect(await ftIds("filetype:jpg")).toEqual(["ft1", "ft2"]);
+      expect(await ftIds("filetype:jpeg")).toEqual(["ft1", "ft2"]);
+      expect(await ftIds("=filetype:jpg")).toEqual(["ft1"]);
+      expect(await ftIds("=filetype:jpeg")).toEqual(["ft2"]);
+      expect(await ftIds("filetype:png")).toEqual(["ft3"]);
+      expect(await ftIds("filetype:gif")).toEqual(["ft4"]);
+      expect(await ftIds("filetype:GIF")).toEqual(["ft4"]);
+      expect(await ftIds("filetype:mp4")).toEqual(["ft5"]);
+      expect(await ftIds("filetype:webm")).toEqual(["ft6"]);
+      expect(await ftIds("-filetype:jpg -filetype:png")).toEqual(["ft4", "ft5", "ft6"]);
+      expect(await ftIds("~filetype:gif ~filetype:mp4")).toEqual(["ft4", "ft5"]);
+
+      // `animated` summary flag is true for videos and GIFs, false for static images.
+      const summary = await executeList({ where: { text: `f.id LIKE 'ft%'`, params: [] }, sort: "date" });
+      const animatedIds = summary.items.filter((i) => i.animated).map((i) => i.id).sort();
+      expect(animatedIds).toEqual(["ft4", "ft5", "ft6"]);
+
+      // Library filetypes endpoint returns only extensions present in configured libraries, ordered by frequency.
+      config.patch({ libraries: [{ path: root }] });
+      const present = await listLibraryFiletypes();
+      expect(present).toEqual([
+        { ext: "jpg", count: 2 },
+        { ext: "gif", count: 1 },
+        { ext: "mp4", count: 1 },
+        { ext: "png", count: 1 },
+        { ext: "webm", count: 1 },
+      ]);
+    } finally {
+      config.patch({ libraries: prevLibs });
+      await db.file.deleteMany({ where: { id: { in: fixtures.map((f) => f.id) } } });
+    }
   });
 });

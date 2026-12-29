@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DUPLICATE_KEYWORD, parseColorKeyword, parseValueKeyword, type KEYWORD_NAMES } from "refr/lib/keywords";
+import { DUPLICATE_KEYWORD, expandFiletypeExt, parseColorKeyword, parseValueKeyword, type KEYWORD_NAMES } from "refr/lib/keywords";
 import { hexToOklab } from "refr/lib/color";
 import { normalize } from "refr/lib/tag-names";
 import { resolveAlias, type TagRules } from "refr/lib/tag-rules";
@@ -469,6 +469,14 @@ function valueKeywordClause(t: Token): Sql | null {
       };
     case "color":
       return colorTokenClause(k.colors, t.exact);
+    case "filetype": {
+      const exts = expandFiletypeExt(k.ext, t.exact);
+      const conds = exts.map(() => `lower(fp.path) LIKE ? ESCAPE '\\'`).join(" OR ");
+      return {
+        text: `EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id AND (${conds}))`,
+        params: exts.map((ext) => `%.${ext}`),
+      };
+    }
   }
 }
 
@@ -555,6 +563,8 @@ export type FileSummary = {
   duration: number | null;
   mtime: number; // ms epoch — grids group by it
   favorite?: boolean;
+  /** True for videos and GIFs that can render an animated hover preview. */
+  animated?: boolean;
   tags?: string[];
 };
 
@@ -577,7 +587,8 @@ export type ListResult = {
 };
 
 export const SUMMARY_COLS = `f.id, f.mediaType, f.width, f.height, f.duration, f.mtime,
-  EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.favorite = 1) AS favorite`;
+  EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.favorite = 1) AS favorite,
+  (f.mediaType = 'video' OR EXISTS (SELECT 1 FROM FilePath p WHERE p.fileId = f.id AND lower(p.path) LIKE '%.gif')) AS animated`;
 
 /**
  * Build the shared list query (§9.4). Keyset for date, offset for name/size,

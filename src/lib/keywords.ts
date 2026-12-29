@@ -44,6 +44,38 @@ export const KEYWORD_HINTS = ["w>", "h>", "tags=", "added:", "date:", "taken:", 
 
 export type CompareOp = ">" | "<" | ">=" | "<=" | "=";
 
+/** Supported specific extensions for `filetype:<ext>` searches (in addition to
+ *  `filetype:image` and `filetype:video` in KEYWORD_NAMES). */
+export const FILETYPE_EXTENSIONS = [
+  "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tiff", "tif", "svg",
+  "mp4", "webm", "mkv", "mov", "avi",
+] as const;
+
+const FILETYPE_EXTENSION_SET = new Set<string>(FILETYPE_EXTENSIONS);
+
+const FILETYPE_GROUPS: Record<string, readonly string[]> = {
+  jpg: ["jpg", "jpeg"],
+  jpeg: ["jpg", "jpeg"],
+  tiff: ["tiff", "tif"],
+  tif: ["tiff", "tif"],
+};
+
+/** Canonical extension label for autocomplete/grouping (`jpeg` → `jpg`, `tif` → `tiff`). */
+export function canonicalFiletypeExt(ext: string): string {
+  const low = ext.toLowerCase();
+  if (low === "jpeg") return "jpg";
+  if (low === "tif") return "tiff";
+  return low;
+}
+
+/** Extensions matched by `filetype:<ext>`. Non-exact `jpg`/`jpeg` and `tiff`/`tif`
+ *  match both spellings; `=filetype:<ext>` matches only the literal extension. */
+export function expandFiletypeExt(ext: string, exact = false): readonly string[] {
+  const low = ext.toLowerCase();
+  if (exact) return [low];
+  return FILETYPE_GROUPS[low] ?? [low];
+}
+
 export type ValueKeyword =
   | { kind: "dim"; field: "width" | "height"; op: CompareOp; n: number }
   | { kind: "tags"; op: CompareOp; n: number }
@@ -56,7 +88,9 @@ export type ValueKeyword =
   /** source URL contains the text (case-insensitive) */
   | { kind: "source"; text: string }
   /** perceptual OKLab color or multi-color palette match (`color:#e05a47` or `color:#c1,#c2,...`) */
-  | { kind: "color"; colors: string[] };
+  | { kind: "color"; colors: string[] }
+  /** specific file extension (`filetype:gif`, `filetype:png`, `filetype:mp4`, …) */
+  | { kind: "filetype"; ext: string };
 
 const UNIT_DAYS = { d: 1, w: 7, m: 30, y: 365 } as const;
 
@@ -85,6 +119,11 @@ export function parseValueKeyword(tag: string): ValueKeyword | null {
   }
   m = /^added:(\d+)([dwmy])$/.exec(tag);
   if (m) return { kind: "added", days: Number(m[1]) * UNIT_DAYS[m[2] as keyof typeof UNIT_DAYS] };
+  m = /^filetype:([a-z0-9]+)$/i.exec(tag);
+  if (m) {
+    const ext = m[1]!.toLowerCase();
+    if (FILETYPE_EXTENSION_SET.has(ext)) return { kind: "filetype", ext };
+  }
   const colors = parseColorKeyword(tag);
   if (colors) return { kind: "color", colors };
   m = /^source:(.+)$/s.exec(tag);

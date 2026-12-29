@@ -48,7 +48,7 @@ export function keywordRowsFor(keywords: readonly string[], typed: string): { gr
 }
 
 /** Completion-mode prefixes whose rows carry the same prefix as the input. */
-const MODE_PREFIXES = ["path:", "suggest:"];
+const MODE_PREFIXES = ["path:", "suggest:", "filetype:"];
 
 /** Whether a row is a good enough match for `typed` that bare Enter may take
  *  it: exact, prefix, or a segment/word start — never a mid-word substring

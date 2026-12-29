@@ -82,9 +82,11 @@ describe("on-the-fly video preview generation and API route", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "refr-vprev-test-"));
   const longVideoPath = path.join(dir, "long.mp4");
   const shortVideoPath = path.join(dir, "short.mp4");
+  const gifPath = path.join(dir, "anim.gif");
   const imagePath = path.join(dir, "still.png");
   const longId = "a1" + "2".repeat(62);
   const shortId = "a2" + "3".repeat(62);
+  const gifId = "a4" + "5".repeat(62);
   const imageId = "a3" + "4".repeat(62);
   let hasFfmpeg = false;
 
@@ -107,6 +109,10 @@ describe("on-the-fly video preview generation and API route", () => {
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
         shortVideoPath,
       ]);
+      await execFileP("ffmpeg", [
+        "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=2",
+        gifPath,
+      ]);
       hasFfmpeg = true;
     } catch {
       hasFfmpeg = false;
@@ -128,6 +134,12 @@ describe("on-the-fly video preview generation and API route", () => {
     });
     await db.file.create({
       data: {
+        id: gifId, size: 400n, mtime: now, mediaType: "image", width: 320, height: 240,
+        paths: { create: { path: gifPath, size: 400n, mtime: now } },
+      },
+    });
+    await db.file.create({
+      data: {
         id: imageId, size: 100n, mtime: now, mediaType: "image", width: 100, height: 100,
         paths: { create: { path: imagePath, size: 100n, mtime: now } },
       },
@@ -142,7 +154,7 @@ describe("on-the-fly video preview generation and API route", () => {
   afterAll(async () => {
     resetVideoPreviewState();
     config.patch({ animatedVideoThumbnails: true });
-    await db.file.deleteMany({ where: { id: { in: [longId, shortId, imageId] } } });
+    await db.file.deleteMany({ where: { id: { in: [longId, shortId, gifId, imageId] } } });
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -242,5 +254,14 @@ describe("on-the-fly video preview generation and API route", () => {
     expect(a).not.toBeNull();
     expect(b).not.toBeNull();
     expect(a!.data).toBe(b!.data);
+  });
+
+  it("generates on-the-fly animated previews for GIF files too", async () => {
+    if (!hasFfmpeg) return;
+    const res = await get(gifId);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("video/mp4");
+    const bytes = Buffer.from(await res.arrayBuffer());
+    expect(bytes.length).toBeGreaterThan(500);
   });
 });

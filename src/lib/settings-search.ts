@@ -172,7 +172,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "Columns (full)",
       "Square (cropped)",
       "Animated video thumbnails",
-      "Play a short looping preview when hovering over video tiles in the gallery. Generated on the fly without saving extra files to disk.",
+      "Play a short looping preview when hovering over video and GIF tiles in the gallery. Generated on the fly without saving extra files to disk.",
       "Show tags on thumbnails",
       "Show expanded tag panel when hovering thumbnail tags",
       "Hidden thumbnail tags",

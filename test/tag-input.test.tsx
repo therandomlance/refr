@@ -15,6 +15,7 @@ const tiState = vi.hoisted(() => ({
   // Simulate cached React Query data for term: "" (populated after using `suggest:` in Search)
   cachedByTerm: new Map<string, { name: string; count: number }[]>(),
   pathRows: [] as { name: string; count: number }[],
+  filetypeRows: [] as { ext: string; count: number }[],
   pendingEffects: [] as (() => void | (() => void))[],
 }));
 
@@ -81,6 +82,12 @@ vi.mock("refr/trpc/react", () => ({
           isFetched: true,
         }),
       },
+      filetypes: {
+        useQuery: () => ({
+          data: tiState.filetypeRows,
+          isFetched: true,
+        }),
+      },
     },
   },
 }));
@@ -109,6 +116,12 @@ beforeEach(() => {
     ["por", [{ name: "portrait", count: 42 }]],
   ]);
   tiState.pathRows = [{ name: "refs", count: 10 }];
+  tiState.filetypeRows = [
+    { ext: "jpg", count: 120 },
+    { ext: "png", count: 40 },
+    { ext: "gif", count: 8 },
+    { ext: "mp4", count: 3 },
+  ];
   tiState.pendingEffects = [];
 });
 
@@ -176,5 +189,51 @@ describe("TagInput autocomplete visibility", () => {
     expect(afterFocus).toContain("suggest:");
     // Cached empty-term tag rows still must not leak alongside empty-state keywords
     expect(afterFocus).not.toContain("portrait");
+  });
+
+  it("lists filetype:image and filetype:video first, followed by library filetypes", () => {
+    const onCommit = vi.fn();
+    const render = () => {
+      tiState.sIdx = 0;
+      tiState.rIdx = 0;
+      tiState.pendingEffects = [];
+      return renderToStaticMarkup(
+        <TagInput
+          onCommit={onCommit}
+          keywords={["fav", "filetype:image", "filetype:video"]}
+          pathAutocomplete
+        />,
+      );
+    };
+
+    render();
+    tiState.inputProps!.onChange!({ target: { value: "filetype:" } });
+    render();
+    flushDebounce();
+    const listHtml = render();
+    expect(listHtml).toContain("filetype:image");
+    expect(listHtml).toContain("filetype:video");
+    expect(listHtml).toContain("filetype:jpg");
+    expect(listHtml).toContain("filetype:png");
+    expect(listHtml).toContain("filetype:gif");
+    expect(listHtml).toContain("filetype:mp4");
+    expect(listHtml.indexOf("filetype:image")).toBeLessThan(listHtml.indexOf("filetype:video"));
+    expect(listHtml.indexOf("filetype:video")).toBeLessThan(listHtml.indexOf("filetype:jpg"));
+    expect(listHtml.indexOf("filetype:jpg")).toBeLessThan(listHtml.indexOf("filetype:gif"));
+
+    // Prefix typing narrows cleanly and Enter picks filetype:gif rather than committing literal "filetype:g"
+    tiState.inputProps!.onChange!({ target: { value: "filetype:g" } });
+    render();
+    flushDebounce();
+    const filteredHtml = render();
+    expect(filteredHtml).toContain("filetype:gif");
+    expect(filteredHtml).not.toContain("filetype:jpg");
+    expect(filteredHtml).not.toContain("filetype:png");
+    tiState.inputProps!.onKeyDown!({
+      key: "Enter",
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    expect(onCommit).toHaveBeenCalledWith("filetype:gif", "filetype:gif");
   });
 });

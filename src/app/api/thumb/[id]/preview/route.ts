@@ -20,12 +20,18 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     where: { id },
     select: { mediaType: true, duration: true, width: true, height: true, paths: { select: { path: true } } },
   });
-  if (file?.mediaType !== "video") {
+  const isGif = file?.paths.some((p) => p.path.toLowerCase().endsWith(".gif")) ?? false;
+  if (!file || (file.mediaType !== "video" && !isGif)) {
     return new NextResponse(null, { status: 404, headers: NO_STORE });
   }
 
+  // Prefer a .gif path when previewing a GIF that may also have non-gif paths.
+  const candidates =
+    file.mediaType === "video"
+      ? file.paths
+      : [...file.paths].sort((a, b) => Number(b.path.toLowerCase().endsWith(".gif")) - Number(a.path.toLowerCase().endsWith(".gif")));
   let existing: string | null = null;
-  for (const p of file.paths) {
+  for (const p of candidates) {
     if (await fsp.access(p.path).then(() => true, () => false)) {
       existing = p.path;
       break;
