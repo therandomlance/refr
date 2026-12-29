@@ -67,3 +67,37 @@ it("keeps suggest-search pages stable during tag edits and undo, without blockin
     expect(fetch).toHaveBeenCalledTimes(3);
   } finally { unsubscribe(); client.clear(); }
 });
+
+it("does not cancel in-flight static suggest-search pagination when cancelling non-static queries", async () => {
+  const client = new QueryClient();
+  let resolvePage2!: (v: number[]) => void;
+  const fetch = vi.fn(
+    ({ pageParam, signal }: { pageParam: number; signal?: AbortSignal }) =>
+      new Promise<number[]>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        resolvePage2 = resolve;
+        void pageParam;
+      }),
+  );
+  const observer = new InfiniteQueryObserver(client, {
+    queryKey: [["search", "query"], { input: { tokens: [{ kind: "tag", tag: "suggest:figure" }] } }],
+    queryFn: fetch,
+    initialPageParam: 0,
+    getNextPageParam: (_last, pages) => pages.length,
+    initialData: { pages: [[0]], pageParams: [0] },
+    ...staticSuggestionOptions,
+  });
+  const unsubscribe = observer.subscribe(() => undefined);
+  try {
+    const nextPromise = observer.fetchNextPage();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await client.cancelQueries({
+      queryKey: [["search", "query"]],
+      predicate: (query) => !query.isStatic(),
+    });
+    resolvePage2([1]);
+    await nextPromise;
+    expect(observer.getCurrentResult().data?.pages).toEqual([[0], [1]]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally { unsubscribe(); client.clear(); }
+});

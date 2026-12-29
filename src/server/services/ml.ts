@@ -948,19 +948,46 @@ export async function getExclusions(tagName: string): Promise<Set<string>> {
 }
 
 export async function excludeSuggestion(tagName: string, fileId: string) {
+  const res = await excludeSuggestions(tagName, [fileId]);
+  return { alreadyExcluded: res.newlyExcluded.length === 0 };
+}
+
+export async function excludeSuggestions(tagName: string, fileIds: string[]) {
+  const unique = [...new Set(fileIds)];
+  if (unique.length === 0) return { newlyExcluded: [] as string[] };
   return db.$transaction(async (tx) => {
-    const previous = await tx.suggestionDenial.findUnique({ where: { tagName_fileId: { tagName, fileId } } });
-    await tx.suggestionDenial.upsert({
-      where: { tagName_fileId: { tagName, fileId } },
-      create: { tagName, fileId },
-      update: {},
-    });
-    return { alreadyExcluded: !!previous };
+    const existing = new Set<string>();
+    for (let i = 0; i < unique.length; i += QUERY_CHUNK) {
+      const chunk = unique.slice(i, i + QUERY_CHUNK);
+      const rows = await tx.$queryRawUnsafe<{ fileId: string }[]>(
+        `SELECT fileId FROM SuggestionDenial WHERE tagName = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
+        tagName,
+        ...chunk,
+      );
+      for (const r of rows) existing.add(r.fileId);
+    }
+    const newlyExcluded = unique.filter((id) => !existing.has(id));
+    for (let i = 0; i < newlyExcluded.length; i += QUERY_CHUNK) {
+      const chunk = newlyExcluded.slice(i, i + QUERY_CHUNK);
+      await tx.$executeRawUnsafe(
+        `INSERT OR IGNORE INTO SuggestionDenial (tagName, fileId) VALUES ${chunk.map(() => "(?, ?)").join(",")}`,
+        ...chunk.flatMap((id) => [tagName, id]),
+      );
+    }
+    return { newlyExcluded };
   });
 }
 
 export async function restoreSuggestion(tagName: string, fileId: string) {
   await db.suggestionDenial.deleteMany({ where: { tagName, fileId } });
+}
+
+export async function restoreSuggestions(tagName: string, fileIds: string[]) {
+  const unique = [...new Set(fileIds)];
+  for (let i = 0; i < unique.length; i += QUERY_CHUNK) {
+    const chunk = unique.slice(i, i + QUERY_CHUNK);
+    await db.suggestionDenial.deleteMany({ where: { tagName, fileId: { in: chunk } } });
+  }
 }
 
 // ---------------------------------------------------------------- tag vectors
@@ -1095,6 +1122,9 @@ function vectorParams(modelId = currentModelId()): VectorParams {
   return { key: `${modelId}|norm:w=${TAG_VECTOR_TEXT_WEIGHT}`, wText: TAG_VECTOR_TEXT_WEIGHT };
 }
 
+const TAG_VECTOR_SAMPLE_LIMIT = 2000;
+const TAG_VECTOR_FETCH_CHUNK = 200;
+
 /** §13.4: v = normalize(w_text·textEmb(tag) + (1 − w_text)·unit(centroid(images))).
  *  The centroid is normalized first: a raw mean of unit vectors is shorter the
  *  more varied the tag, which silently shifted weight toward the name. (A text
@@ -1105,35 +1135,57 @@ async function computeTagVector(
   textEmb: Float32Array,
   modelId = currentModelId(),
   params = vectorParams(modelId),
-): Promise<{ v: Float32Array; fileCount: number }> {
-  // Sample up to 2,000 small fileIds first so SQLite sorts 64-byte IDs instead
-  // of 3KB float32 embedding blobs on broad/root tags.
-  const samples = await db.$queryRawUnsafe<{ vector: Buffer }[]>(
-    `SELECT fe.vector FROM FileEmbedding fe
-     WHERE fe.fileId IN (
-       SELECT fe2.fileId FROM FileEmbedding fe2
-       WHERE fe2.model = ?
-         AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = fe2.fileId AND m.duplicateOf IS NOT NULL)
-         AND fe2.fileId IN (
-           SELECT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
-           WHERE t.name = ? OR t.name LIKE ? ESCAPE '\\'
-         )
-       ORDER BY RANDOM() LIMIT 2000
-     )`,
-    modelId,
+  stale?: () => boolean,
+): Promise<{ v: Float32Array; fileCount: number } | null> {
+  // Fetch candidate fileIds via FileTag's covering index first (never scanning/sorting
+  // the 650MB FileEmbedding table with ORDER BY RANDOM()), then pull embedding blobs in
+  // small 200-ID chunks yielding between chunks so SQLite's single connection stays free
+  // for interactive tag edits and searches.
+  const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
+    `SELECT DISTINCT ft.fileId AS fileId
+     FROM FileTag ft
+     JOIN Tag t ON t.id = ft.tagId
+     WHERE (t.name = ? OR t.name LIKE ? ESCAPE '\\')
+       AND NOT EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = ft.fileId AND m.duplicateOf IS NOT NULL)`,
     tagName,
     `${tagName.replace(/[%_\\]/g, (c) => "\\" + c)}/%`,
   );
+  if (stale?.()) return null;
+  const candidateIds = idRows.map((r) => r.fileId);
+  if (candidateIds.length === 0) return { v: textEmb, fileCount: 0 };
+
+  // Fisher-Yates shuffle in RAM so sampling is unbiased without SQLite temp-B-tree sorting.
+  for (let i = candidateIds.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = candidateIds[i]!;
+    candidateIds[i] = candidateIds[j]!;
+    candidateIds[j] = tmp;
+  }
 
   const dim = textEmb.length;
   const sum = new Float32Array(dim);
   let matched = 0;
-  for (const s of samples) {
-    const sv = toVec(s.vector);
-    if (sv.length !== dim) continue;
-    for (let i = 0; i < dim; i++) sum[i]! += sv[i]!;
-    matched++;
+  for (let offset = 0; offset < candidateIds.length && matched < TAG_VECTOR_SAMPLE_LIMIT; offset += TAG_VECTOR_FETCH_CHUNK) {
+    if (stale?.()) return null;
+    const need = TAG_VECTOR_SAMPLE_LIMIT - matched;
+    const chunk = candidateIds.slice(offset, offset + Math.min(TAG_VECTOR_FETCH_CHUNK, need));
+    const rows = await db.$queryRawUnsafe<{ vector: Buffer }[]>(
+      `SELECT vector FROM FileEmbedding WHERE model = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
+      modelId,
+      ...chunk,
+    );
+    for (const s of rows) {
+      const sv = toVec(s.vector);
+      if (sv.length !== dim) continue;
+      for (let i = 0; i < dim; i++) sum[i]! += sv[i]!;
+      matched++;
+    }
+    if (offset + chunk.length < candidateIds.length && matched < TAG_VECTOR_SAMPLE_LIMIT) {
+      // Yield the event loop so queued interactive requests can acquire the single Prisma connection.
+      await new Promise<void>((r) => setImmediate(r));
+    }
   }
+  if (stale?.()) return null;
   if (matched === 0) return { v: textEmb, fileCount: 0 };
   const centroid = normalize(sum);
   const wText = params.wText;
@@ -1165,7 +1217,9 @@ export async function tagVector(tagId: number): Promise<Float32Array | null> {
   if (!(await isReady())) return null;
   const [textEmb] = await embedText([prettify(tag.name)]);
   if (!textEmb) return null;
-  const { v, fileCount } = await computeTagVector(tag.name, textEmb, modelId, params);
+  const computed = await computeTagVector(tag.name, textEmb, modelId, params);
+  if (!computed) return null;
+  const { v, fileCount } = computed;
   await writeTagVector(tagId, params, v, fileCount, tag.name);
   return v;
 }
@@ -1175,8 +1229,8 @@ async function computeTagVectorByName(tagName: string): Promise<Float32Array | n
   if (!(await isReady())) return null;
   const [textEmb] = await embedText([prettify(tagName)]);
   if (!textEmb) return null;
-  const { v } = await computeTagVector(tagName, textEmb);
-  return v;
+  const computed = await computeTagVector(tagName, textEmb);
+  return computed ? computed.v : null;
 }
 
 // ---------------------------------------------------------------- shared suggestion engine
@@ -1194,9 +1248,9 @@ async function fetchSharedStatus(refresh = true): Promise<NonNullable<MlStatus["
   }
 }
 
-async function warmSharedModel(): Promise<void> {
+async function warmSharedModel(debounceSeconds = 0): Promise<void> {
   try {
-    await post("/shared/warm", {});
+    await post("/shared/warm", debounceSeconds > 0 ? { debounceSeconds } : {});
   } catch {
     // non-fatal: stub sidecars or booting sidecar can warm on next request
   }
@@ -1240,8 +1294,9 @@ async function refreshTagVectors(tags: { id: number; name: string }[], modelId: 
     if (stale() || !canWarm()) return false;
     const textEmb = textEmbs[i]!;
     if (!textEmb) continue;
-    const { v, fileCount } = await computeTagVector(tags[i]!.name, textEmb, modelId, params);
-    if (stale()) return false;
+    const computed = await computeTagVector(tags[i]!.name, textEmb, modelId, params, () => stale() || !canWarm());
+    if (!computed || stale()) return false;
+    const { v, fileCount } = computed;
     await writeTagVector(tags[i]!.id, params, v, fileCount, tags[i]!.name);
     if (stale()) {
       await db.tagVector.deleteMany({ where: { tagId: tags[i]!.id } });
@@ -1256,16 +1311,17 @@ function canWarm() {
   return config.get().ml.enabled && !embedJob.running && !thumbStatus().running;
 }
 
-const TAG_WARM_DEBOUNCE_MS = 2500;
+const TAG_WARM_DEBOUNCE_MS = 8000;
+const SHARED_MTL_EDIT_DEBOUNCE_SECONDS = 20;
 
 /** Debounced background warmup for per-file tag edits so rapid clicks don't
- *  fight SQLite's single connection. */
+ *  fight SQLite's single connection or trigger premature Shared MTL retraining. */
 function scheduleTagVectors() {
   if (!canWarm()) return;
   if (runtime.tagRefreshTimer) clearTimeout(runtime.tagRefreshTimer);
   const timer = setTimeout(() => {
     if (runtime.tagRefreshTimer === timer) runtime.tagRefreshTimer = null;
-    void enqueueTagVectors();
+    void enqueueTagVectors({ debounceSharedSeconds: SHARED_MTL_EDIT_DEBOUNCE_SECONDS });
   }, TAG_WARM_DEBOUNCE_MS);
   timer.unref?.();
   runtime.tagRefreshTimer = timer;
@@ -1273,7 +1329,8 @@ function scheduleTagVectors() {
 
 /** Process-wide, best-effort warming: fallback TagVectors first, then trigger
  *  sidecar Shared MTL background training. Never await from a suggestion request. */
-export function enqueueTagVectors(): Promise<void> {
+export function enqueueTagVectors(opts?: { debounceSharedSeconds?: number }): Promise<void> {
+  const debounceSharedSeconds = opts?.debounceSharedSeconds ?? 0;
   if (runtime.tagRefreshTimer) {
     clearTimeout(runtime.tagRefreshTimer);
     runtime.tagRefreshTimer = null;
@@ -1310,7 +1367,7 @@ export function enqueueTagVectors(): Promise<void> {
         continue;
       }
 
-      await warmSharedModel();
+      await warmSharedModel(debounceSharedSeconds);
       runtime.tagWarmCleanKey = `${generation}|${modelId}|${params.key}|${suggestionMode()}`;
       return;
     }
@@ -1318,7 +1375,13 @@ export function enqueueTagVectors(): Promise<void> {
     console.error("[ml] tag-vector warmup failed:", error);
   }).finally(() => {
     runtime.tagRefresh = null;
-    if (runtime.tagRefreshRequested) return enqueueTagVectors();
+    if (runtime.tagRefreshRequested) {
+      if (runtime.tagRefreshTimer) {
+        runtime.tagRefreshRequested = false;
+        return;
+      }
+      return enqueueTagVectors({ debounceSharedSeconds });
+    }
   });
   runtime.tagRefresh = pending;
   return pending;

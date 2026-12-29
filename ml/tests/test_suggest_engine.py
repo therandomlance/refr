@@ -542,6 +542,61 @@ class SuggestEngineTest(unittest.TestCase):
         self.assertGreater(float(logits[held_a, col_a].mean()), float(logits[held_a, col_b].mean()))
         self.assertGreater(float(logits[held_b, col_b].mean()), float(logits[held_b, col_a].mean()))
 
+    def test_debounced_warm_avoids_sync_snapshot_and_suggest_reuses_loaded_snapshot(self):
+        X, ids, index, mem, centers = make_anisotropic_dataset(seed=41)
+        stamp = (len(X), 1, 1)
+        gc = suggest_engine.GeometryCache()
+        mtl = suggest_engine.SharedMTLManager(None, "debounce__v1", "cpu")
+        snap_calls = 0
+
+        def counting_snap():
+            nonlocal snap_calls
+            snap_calls += 1
+            return X, index, stamp, mem
+
+        # Initial cold-start warm trains immediately
+        mtl.ensure_warm_async(counting_snap, gc, debounce_s=0.0)
+        deadline = time.time() + 15.0
+        while mtl.status()["training"] and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(mtl.status()["ready"])
+
+        # Once trained, a debounced /shared/warm ping resets the timer without scanning SQLite synchronously
+        before = snap_calls
+        started = mtl.ensure_warm_async(counting_snap, gc, debounce_s=60.0)
+        self.assertFalse(started)
+        self.assertEqual(snap_calls, before)
+        self.assertIsNotNone(mtl._debounce_timer)
+        mtl.clear()
+
+        # SuggestionEngine.suggest_images passes its already-loaded snapshot to ensure_warm_async
+        # so get_snapshot is never redundantly called during a suggestion query (when already trained).
+        engine = suggest_engine.SuggestionEngine("reuse-snap__v1", "cpu", None, None)
+        engine.mtl.ensure_warm_async(counting_snap, engine.geom_cache, debounce_s=0.0)
+        deadline = time.time() + 15.0
+        while engine.mtl.status()["training"] and time.time() < deadline:
+            time.sleep(0.05)
+        before_req = snap_calls
+        text_fn = lambda texts: np.stack([suggest_engine.unit_vec(centers[0]) for _ in texts])
+        res = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=counting_snap,
+            encode_text_fn=text_fn,
+            k=20,
+            scope="global",
+            exclude_tag="art/alpha",
+        )
+        self.assertGreater(len(res), 0)
+        self.assertEqual(snap_calls, before_req)
+        engine.mtl.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

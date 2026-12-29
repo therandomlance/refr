@@ -28,6 +28,7 @@ let maxInFlightImages = 0;
 let failNextImageBatch = false;
 let healthEmbedBatchSize: number | undefined;
 let lastSharedStatusUrl: string | undefined;
+let lastSharedWarmBody: Record<string, unknown> | undefined;
 let binaryImages = false;
 let imageBatchSizes: number[] = [];
 let holdTexts = false;
@@ -125,6 +126,7 @@ const stub = http.createServer((req, res) => {
       }
     } else if (req.url === "/shared/warm") {
       sharedWarmCount++;
+      lastSharedWarmBody = parsed;
       res.end(JSON.stringify({ started: false, ready: true, training: false, trainedTags: 4, graphLoaded: true, graphFileExists: true, graphFiles: 10 }));
     } else if (req.url?.startsWith("/shared/status")) {
       lastSharedStatusUrl = req.url;
@@ -367,6 +369,33 @@ describe("ml (stub sidecar)", () => {
     expect((await ml.getExclusions("denial-test")).has("ml1")).toBe(true);
     await ml.restoreSuggestion("denial-test", "ml1");
     expect((await ml.getExclusions("denial-test")).has("ml1")).toBe(false);
+  });
+
+  it("batches suggestion rejections and restorations in one pass without duplicating existing denials", async () => {
+    await db.file.createMany({
+      data: [
+        { id: "deny-b1", size: 1, mtime: new Date(), mediaType: "image" },
+        { id: "deny-b2", size: 1, mtime: new Date(), mediaType: "image" },
+      ],
+    });
+    try {
+      await ml.excludeSuggestion("denial-batch", "deny-b1");
+      const res = await ml.excludeSuggestions("denial-batch", ["deny-b1", "deny-b2", "deny-b2"]);
+      expect(res.newlyExcluded).toEqual(["deny-b2"]);
+      const excl = await ml.getExclusions("denial-batch");
+      expect(excl.has("deny-b1")).toBe(true);
+      expect(excl.has("deny-b2")).toBe(true);
+      await ml.restoreSuggestions("denial-batch", ["deny-b1", "deny-b2"]);
+      expect((await ml.getExclusions("denial-batch")).size).toBe(0);
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ["deny-b1", "deny-b2"] } } });
+    }
+  });
+
+  it("forwards debounceSeconds to /shared/warm when enqueueTagVectors is called in edit-debounced mode", async () => {
+    lastSharedWarmBody = undefined;
+    await ml.enqueueTagVectors({ debounceSharedSeconds: 20 });
+    expect(lastSharedWarmBody).toEqual({ debounceSeconds: 20 });
   });
 
   it("tag vector uses image centroid when images are embedded (§13.4)", async () => {

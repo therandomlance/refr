@@ -35,7 +35,7 @@ TAG_RULES_PATH = Path(args.tag_rules) if args.tag_rules else Path(args.db).resol
 
 
 def ro_conn():
-    return sqlite3.connect(DB_URI, uri=True)
+    return sqlite3.connect(DB_URI, uri=True, timeout=30.0)
 
 
 def die_with_parent():
@@ -523,9 +523,14 @@ def suggest_tags(req: SuggestTagsReq):
     )
 
 
+class SharedWarmReq(BaseModel):
+    debounceSeconds: float = 0.0
+
+
 @app.post("/shared/warm")
-def shared_warm():
-    started = engine.mtl.ensure_warm_async(_shared_snapshot, engine.geom_cache)
+def shared_warm(req: SharedWarmReq | None = None):
+    debounce_s = max(0.0, float(req.debounceSeconds)) if req is not None else 0.0
+    started = engine.mtl.ensure_warm_async(_shared_snapshot, engine.geom_cache, debounce_s=debounce_s)
     return {"started": started, **engine.status()}
 
 

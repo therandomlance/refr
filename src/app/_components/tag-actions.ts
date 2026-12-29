@@ -131,13 +131,17 @@ export function useTagEdit() {
       }
     }
 
-    // Prevent stale in-flight refetches from overwriting our optimistic state.
+    // Prevent stale in-flight refetches from overwriting our optimistic state,
+    // without cancelling static suggestion queries (e.g. `suggest:<tag>` pagination),
+    // which manage reviewed visibility via `hiddenIds` and would otherwise re-fire
+    // an un-aborted pagination loop against the ML sidecar on every rapid accept.
     if (queryClient) {
-      void queryClient.cancelQueries({ queryKey: [["tags", "forFiles"]] });
-      void queryClient.cancelQueries({ queryKey: [["files", "list"]] });
-      void queryClient.cancelQueries({ queryKey: [["search", "query"]] });
-      void queryClient.cancelQueries({ queryKey: [["browse", "tagTree"]] });
-      void queryClient.cancelQueries({ queryKey: [["tags", "tree"]] });
+      const notStatic = { predicate: (query: { isStatic: () => boolean }) => !query.isStatic() };
+      void queryClient.cancelQueries({ queryKey: [["tags", "forFiles"]], ...notStatic });
+      void queryClient.cancelQueries({ queryKey: [["files", "list"]], ...notStatic });
+      void queryClient.cancelQueries({ queryKey: [["search", "query"]], ...notStatic });
+      void queryClient.cancelQueries({ queryKey: [["browse", "tagTree"]], ...notStatic });
+      void queryClient.cancelQueries({ queryKey: [["tags", "tree"]], ...notStatic });
     }
 
     const patch = queryClient
@@ -205,7 +209,11 @@ export function useTagEdit() {
       if (patch && (!state || state.inFlight === 0)) {
         patch.rollback();
       }
-      invalidate(true);
+      if (queryClient && state && state.inFlight > 0) {
+        scheduleSurgicalInvalidate(queryClient, true);
+      } else {
+        invalidate(true);
+      }
       throw error;
     }
   };
@@ -217,11 +225,22 @@ export function useTagEdit() {
   };
 }
 
-const SUGGESTION_INVALIDATE_COALESCE_MS = 350;
+const SUGGESTION_INVALIDATE_COALESCE_MS = 600;
+const SUGGESTION_BATCH_COALESCE_MS = 400;
+const SUGGESTION_BATCH_MAX_WAIT_MS = 1200;
+
+type DecisionKind = "accept" | "deny";
+type QueuedBatch = {
+  tag: string;
+  ids: string[];
+  firstQueuedAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+};
 
 /** Optimistically hide accepted/denied suggestions immediately; restore the tile
- *  on failure or undo. Coalesces grid/tree invalidation across rapid clicks so
- *  back-to-back mutations don't queue behind heavy refetches. */
+ *  on failure or undo. Coalesces rapid single-tile clicks into serialized batches
+ *  (at most one accept and one deny mutation in flight at a time) so rapid review
+ *  bursts never pile concurrent transactions onto SQLite's single connection. */
 export function useSuggestionActions(tag: string | null) {
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(new Set());
   const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
@@ -229,14 +248,35 @@ export function useSuggestionActions(tag: string | null) {
   const currentTag = useRef(tag);
   currentTag.current = tag;
   const notify = useActionFeedback();
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
   const edit = useTagEdit();
-  const invalidateRef = useRef(edit.invalidate);
-  invalidateRef.current = edit.invalidate;
+  const editRef = useRef(edit);
+  editRef.current = edit;
   const invalidateTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const needsInvalidate = useRef(false);
-  const exclude = api.ml.excludeSuggestion.useMutation({ meta: { customFeedback: true } });
-  const restore = api.ml.restoreSuggestion.useMutation({ meta: { customFeedback: true } });
+  const excludeBatch = api.ml.excludeSuggestions.useMutation({ meta: { customFeedback: true, silent: true } });
+  const restoreBatch = api.ml.restoreSuggestions.useMutation({ meta: { customFeedback: true, silent: true } });
+  const excludeRef = useRef(excludeBatch);
+  excludeRef.current = excludeBatch;
+  const restoreRef = useRef(restoreBatch);
+  restoreRef.current = restoreBatch;
   const utils = api.useUtils();
+  const utilsRef = useRef(utils);
+  utilsRef.current = utils;
+
+  const queues = useRef<Record<DecisionKind, QueuedBatch[]>>({ accept: [], deny: [] });
+  const running = useRef<Record<DecisionKind, boolean>>({ accept: false, deny: false });
+
+  const hasQueuedOrPending = useCallback(
+    () =>
+      pending.current.size > 0 ||
+      queues.current.accept.length > 0 ||
+      queues.current.deny.length > 0 ||
+      running.current.accept ||
+      running.current.deny,
+    [],
+  );
 
   const flushInvalidate = useCallback(() => {
     if (invalidateTimer.current) {
@@ -245,7 +285,7 @@ export function useSuggestionActions(tag: string | null) {
     }
     if (!needsInvalidate.current) return;
     needsInvalidate.current = false;
-    invalidateRef.current();
+    editRef.current.invalidate();
   }, []);
 
   const scheduleInvalidate = useCallback(() => {
@@ -253,98 +293,170 @@ export function useSuggestionActions(tag: string | null) {
     if (invalidateTimer.current) clearTimeout(invalidateTimer.current);
     invalidateTimer.current = setTimeout(() => {
       invalidateTimer.current = null;
-      if (pending.current.size > 0) return;
+      if (hasQueuedOrPending()) return;
       flushInvalidate();
     }, SUGGESTION_INVALIDATE_COALESCE_MS);
-  }, [flushInvalidate]);
+  }, [flushInvalidate, hasQueuedOrPending]);
 
-  useEffect(() => {
-    setHiddenIds(new Set());
-    flushInvalidate();
-  }, [tag, flushInvalidate]);
+  const hide = useCallback((targetTag: string, targetIds: string[]) => {
+    if (currentTag.current !== targetTag || targetIds.length === 0) return;
+    setHiddenIds((previous) => {
+      if (targetIds.every((id) => previous.has(id))) return previous;
+      const next = new Set(previous);
+      for (const id of targetIds) next.add(id);
+      return next;
+    });
+  }, []);
 
-  useEffect(() => () => flushInvalidate(), [flushInvalidate]);
+  const unhide = useCallback((targetTag: string, targetIds: string[]) => {
+    if (currentTag.current !== targetTag || targetIds.length === 0) return;
+    setHiddenIds((previous) => {
+      if (targetIds.every((id) => !previous.has(id))) return previous;
+      const next = new Set(previous);
+      for (const id of targetIds) next.delete(id);
+      return next;
+    });
+  }, []);
 
-  const decideMany = async (ids: string[], accept: boolean) => {
-    if (!tag) return;
-    const eligible = [...new Set(ids)].filter((id) => !pending.current.has(`${tag}\0${id}`));
-    if (eligible.length === 0) return;
-    const keys = eligible.map((id) => `${tag}\0${id}`);
-    keys.forEach((k) => pending.current.add(k));
-    setPendingIds(new Set(pending.current));
-    const hide = (targetIds: string[]) => {
-      if (currentTag.current !== tag || targetIds.length === 0) return;
-      setHiddenIds((previous) => {
-        if (targetIds.every((id) => previous.has(id))) return previous;
-        const next = new Set(previous);
-        for (const id of targetIds) next.add(id);
-        return next;
-      });
-    };
-    const unhide = (targetIds: string[]) => {
-      if (currentTag.current !== tag || targetIds.length === 0) return;
-      setHiddenIds((previous) => {
-        if (targetIds.every((id) => !previous.has(id))) return previous;
-        const next = new Set(previous);
-        for (const id of targetIds) next.delete(id);
-        return next;
-      });
-    };
-    hide(eligible);
-    try {
-      if (accept) {
-        await edit.mutateAsync(
-          { fileIds: eligible, add: [tag], remove: [] },
-          { onUndo: () => unhide(eligible), deferInvalidate: true },
-        );
-        scheduleInvalidate();
-      } else {
-        const results = await Promise.allSettled(
-          eligible.map(async (id) => ({ id, ...(await exclude.mutateAsync({ tag, fileId: id })) })),
-        );
-        const succeeded: string[] = [];
-        const newlyExcluded: string[] = [];
-        const failed: string[] = [];
-        for (let i = 0; i < results.length; i++) {
-          const r = results[i]!;
-          const id = eligible[i]!;
-          if (r.status === "fulfilled") {
-            succeeded.push(id);
-            if (!r.value.alreadyExcluded) newlyExcluded.push(id);
-          } else {
-            failed.push(id);
-          }
-        }
-        if (failed.length > 0) unhide(failed);
-        if (succeeded.length > 0) {
-          notify({
-            message: succeeded.length === 1 ? "Suggestion excluded." : `${succeeded.length} suggestions excluded.`,
+  const drainQueue = useCallback((kind: DecisionKind) => {
+    if (running.current[kind]) return;
+    const queued = queues.current[kind].shift();
+    if (!queued || queued.ids.length === 0) return;
+    if (queued.timer) {
+      clearTimeout(queued.timer);
+      queued.timer = null;
+    }
+    running.current[kind] = true;
+
+    const targetTag = queued.tag;
+    const batch = queued.ids;
+    const keys = batch.map((id) => `${targetTag}\0${id}`);
+
+    void (async () => {
+      try {
+        if (kind === "accept") {
+          await editRef.current.mutateAsync(
+            { fileIds: batch, add: [targetTag], remove: [] },
+            { onUndo: () => unhide(targetTag, batch), deferInvalidate: true },
+          );
+          scheduleInvalidate();
+        } else {
+          const res = await excludeRef.current.mutateAsync({ tag: targetTag, fileIds: batch });
+          const newlyExcluded = res.newlyExcluded;
+          notifyRef.current({
+            message: batch.length === 1 ? "Suggestion excluded." : `${batch.length} suggestions excluded.`,
             undo: newlyExcluded.length > 0 ? async () => {
-              await Promise.all(newlyExcluded.map((id) => restore.mutateAsync({ tag, fileId: id })));
-              unhide(newlyExcluded);
-              void utils.ml.invalidate();
-              void utils.search.invalidate();
+              await restoreRef.current.mutateAsync({ tag: targetTag, fileIds: newlyExcluded });
+              unhide(targetTag, newlyExcluded);
+              void utilsRef.current.ml.invalidate();
+              void utilsRef.current.search.invalidate();
             } : undefined,
           });
         }
+      } catch {
+        // Mutation feedback reports failures; restore the optimistically hidden tiles.
+        unhide(targetTag, batch);
+      } finally {
+        keys.forEach((k) => pending.current.delete(k));
+        setPendingIds(new Set(pending.current));
+        running.current[kind] = false;
+        const next = queues.current[kind][0];
+        if (next) {
+          // More clicks accumulated while this batch was in flight — flush them now.
+          if (next.timer) {
+            clearTimeout(next.timer);
+            next.timer = null;
+          }
+          drainQueue(kind);
+        } else if (!hasQueuedOrPending() && needsInvalidate.current && !invalidateTimer.current) {
+          scheduleInvalidate();
+        }
       }
-    } catch {
-      // Mutation feedback reports failures; restore the optimistically hidden tiles.
-      unhide(eligible);
-    } finally {
-      keys.forEach((k) => pending.current.delete(k));
-      setPendingIds(new Set(pending.current));
-      if (pending.current.size === 0 && needsInvalidate.current && !invalidateTimer.current) {
-        scheduleInvalidate();
+    })();
+  }, [hasQueuedOrPending, scheduleInvalidate, unhide]);
+
+  const flushAllQueues = useCallback(() => {
+    for (const kind of ["accept", "deny"] as const) {
+      for (const q of queues.current[kind]) {
+        if (q.timer) {
+          clearTimeout(q.timer);
+          q.timer = null;
+        }
+      }
+      if (queues.current[kind].length > 0 && !running.current[kind]) {
+        drainQueue(kind);
       }
     }
+  }, [drainQueue]);
+
+  useEffect(() => {
+    flushAllQueues();
+    setHiddenIds(new Set());
+    flushInvalidate();
+  }, [tag, flushAllQueues, flushInvalidate]);
+
+  useEffect(() => () => {
+    flushAllQueues();
+    flushInvalidate();
+  }, [flushAllQueues, flushInvalidate]);
+
+  const decideMany = (ids: string[], accept: boolean) => {
+    if (!tag) return;
+    const eligible = [...new Set(ids)].filter((id) => !pending.current.has(`${tag}\0${id}`));
+    if (eligible.length === 0) return;
+    const kind: DecisionKind = accept ? "accept" : "deny";
+
+    const keys = eligible.map((id) => `${tag}\0${id}`);
+    keys.forEach((k) => pending.current.add(k));
+    setPendingIds(new Set(pending.current));
+    hide(tag, eligible);
+
+    const list = queues.current[kind];
+    const now = Date.now();
+    const tail = list[list.length - 1];
+    let entry: QueuedBatch;
+    if (tail?.tag === tag) {
+      tail.ids.push(...eligible);
+      entry = tail;
+    } else {
+      if (tail?.timer) {
+        clearTimeout(tail.timer);
+        tail.timer = null;
+      }
+      entry = { tag, ids: [...eligible], firstQueuedAt: now, timer: null };
+      list.push(entry);
+    }
+
+    // If a batch is already in flight, leave these in the FIFO queue — `drainQueue`'s
+    // finally block flushes them in order when the in-flight request completes.
+    if (running.current[kind]) return;
+
+    // If an older tag's batch sits at the head, flush it immediately.
+    if (list.length > 1) {
+      drainQueue(kind);
+      return;
+    }
+
+    // Explicit multi-selections flush immediately; single-tile rapid clicks coalesce
+    // for a short window (capped at SUGGESTION_BATCH_MAX_WAIT_MS) to collapse bursts.
+    const elapsed = now - entry.firstQueuedAt;
+    if (eligible.length > 1 || elapsed >= SUGGESTION_BATCH_MAX_WAIT_MS) {
+      drainQueue(kind);
+      return;
+    }
+    if (entry.timer) clearTimeout(entry.timer);
+    const delay = Math.min(SUGGESTION_BATCH_COALESCE_MS, Math.max(0, SUGGESTION_BATCH_MAX_WAIT_MS - elapsed));
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      drainQueue(kind);
+    }, delay);
   };
   return {
     hiddenIds,
     isPending: (id: string) => pendingIds.has(`${tag}\0${id}`),
-    accept: (id: string) => { void decideMany([id], true); },
-    deny: (id: string) => { void decideMany([id], false); },
-    acceptMany: (ids: string[]) => { void decideMany(ids, true); },
-    denyMany: (ids: string[]) => { void decideMany(ids, false); },
+    accept: (id: string) => { decideMany([id], true); },
+    deny: (id: string) => { decideMany([id], false); },
+    acceptMany: (ids: string[]) => { decideMany(ids, true); },
+    denyMany: (ids: string[]) => { decideMany(ids, false); },
   };
 }

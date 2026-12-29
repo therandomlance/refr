@@ -807,6 +807,8 @@ class SharedMTLManager:
         self._training: bool = False
         self._last_error: str | None = None
         self._pending_rerun: bool = False
+        self._pending_immediate: bool = False
+        self._pending_debounce_s: float = 0.0
         self._debounce_timer: threading.Timer | None = None
         self._load_persisted()
 
@@ -866,12 +868,28 @@ class SharedMTLManager:
         geom_cache: GeometryCache,
         *,
         debounce_s: float = 0.0,
+        current: tuple[np.ndarray, Any, Any] | None = None,
     ) -> bool:
         """Start background training if tags/embeddings changed since last train.
         When `debounce_s > 0` and a trained model already exists, waits for a quiet
         window before retraining so rapid tagging bursts don't burn CPU mid-browse.
         Returns True if training is running or was just started."""
-        mat, _index, mat_stamp, mem = get_snapshot()
+        # Fast O(1) path for debounced warm pings (/shared/warm during active tagging):
+        # reset the quiet-window timer without scanning FileTag from SQLite on the HTTP thread.
+        if current is None and debounce_s > 0.0:
+            with self._lock:
+                if self._net is not None:
+                    if self._training:
+                        self._pending_rerun = True
+                        self._pending_debounce_s = max(self._pending_debounce_s, debounce_s)
+                        return True
+                    self._schedule_debounce_locked(debounce_s, get_snapshot, geom_cache)
+                    return False
+
+        if current is not None:
+            mat, mat_stamp, mem = current
+        else:
+            mat, _index, mat_stamp, mem = get_snapshot()
         if mat is None or len(mat) < 10:
             return False
         sig = self._membership_sig(mem, mat_stamp)
@@ -880,24 +898,21 @@ class SharedMTLManager:
                 return False
             if self._training:
                 self._pending_rerun = True
+                if debounce_s <= 0.0:
+                    self._pending_immediate = True
+                else:
+                    self._pending_debounce_s = max(self._pending_debounce_s, debounce_s)
                 return True
             if debounce_s > 0.0 and self._net is not None:
-                if self._debounce_timer is not None:
-                    self._debounce_timer.cancel()
-                timer = threading.Timer(
-                    debounce_s,
-                    self._on_debounce_fire,
-                    args=(get_snapshot, geom_cache),
-                )
-                timer.daemon = True
-                self._debounce_timer = timer
-                timer.start()
+                self._schedule_debounce_locked(debounce_s, get_snapshot, geom_cache)
                 return False
             if self._debounce_timer is not None:
                 self._debounce_timer.cancel()
                 self._debounce_timer = None
             self._training = True
             self._pending_rerun = False
+            self._pending_immediate = False
+            self._pending_debounce_s = 0.0
             self._last_error = None
 
         t = threading.Thread(
@@ -907,6 +922,23 @@ class SharedMTLManager:
         )
         t.start()
         return True
+
+    def _schedule_debounce_locked(
+        self,
+        debounce_s: float,
+        get_snapshot: Callable[[], tuple[np.ndarray, dict, Any, Any]],
+        geom_cache: GeometryCache,
+    ) -> None:
+        if self._debounce_timer is not None:
+            self._debounce_timer.cancel()
+        timer = threading.Timer(
+            debounce_s,
+            self._on_debounce_fire,
+            args=(get_snapshot, geom_cache),
+        )
+        timer.daemon = True
+        self._debounce_timer = timer
+        timer.start()
 
     def _on_debounce_fire(
         self,
@@ -964,7 +996,13 @@ class SharedMTLManager:
                 with self._lock:
                     if self._pending_rerun:
                         self._pending_rerun = False
-                        continue
+                        if self._pending_immediate or self._pending_debounce_s <= 0.0:
+                            self._pending_immediate = False
+                            self._pending_debounce_s = 0.0
+                            continue
+                        delay = self._pending_debounce_s
+                        self._pending_debounce_s = 0.0
+                        self._schedule_debounce_locked(delay, get_snapshot, geom_cache)
                 break
         finally:
             with self._lock:
@@ -1571,6 +1609,9 @@ class SuggestionEngine:
         self.score_cache = TagScoreCache()
         self.mtl = SharedMTLManager(shared_model_path, model_id, device)
         self.graph_cache = KnnGraphCache(knn_graph_path, model_id)
+        # Bound concurrent heavy per-tag M5/Stage-2 fits so bursts of distinct
+        # score-cache misses don't oversubscribe CPU threads and starve Node/SQLite.
+        self._compute_sem = threading.Semaphore(1 if device == "cpu" else 2)
         self._text_lock = threading.Lock()
         self._text_cache: dict[str, np.ndarray] = {}
 
@@ -1653,7 +1694,13 @@ class SuggestionEngine:
 
         # Kick off debounced background Shared MTL warmup if stale (non-blocking;
         # immediate if no model exists yet, 20s quiet-window debounce if already trained).
-        self.mtl.ensure_warm_async(get_snapshot, self.geom_cache, debounce_s=20.0)
+        # Pass the already-loaded snapshot to avoid scanning FileTag a second time.
+        self.mtl.ensure_warm_async(
+            get_snapshot,
+            self.geom_cache,
+            debounce_s=20.0,
+            current=(mat, mat_stamp, mem),
+        )
 
         geom = self.geom_cache.get(mat, mat_stamp)
         pos_rows = mem.of(tag)
@@ -1675,28 +1722,29 @@ class SuggestionEngine:
         )
 
         def _compute_base_scores() -> np.ndarray:
-            # Stage 1: Mode-B M5 + Shared MTL (when trained for this tag)
-            m5_model = self.m5_cache.get_or_fit(
-                tag, mat, geom, pos_rows, deny_rows, mem.hidden_rows, mem_stamp, excl_neg_rows=excl_neg_rows,
-            )
-            t_full, t_leaf = self._encode_tag_texts(tag, encode_text_fn)
-            s_m5 = score_m5_all(mat, geom, m5_model, t_full, t_leaf)
+            with self._compute_sem:
+                # Stage 1: Mode-B M5 + Shared MTL (when trained for this tag)
+                m5_model = self.m5_cache.get_or_fit(
+                    tag, mat, geom, pos_rows, deny_rows, mem.hidden_rows, mem_stamp, excl_neg_rows=excl_neg_rows,
+                )
+                t_full, t_leaf = self._encode_tag_texts(tag, encode_text_fn)
+                s_m5 = score_m5_all(mat, geom, m5_model, t_full, t_leaf)
 
-            s_mtl = self.mtl.score_tag_all(tag, mat, geom, mat_stamp)
-            if s_mtl is not None:
-                s_stage1 = (0.50 * zscore(s_mtl) + 0.50 * zscore(s_m5)).astype(np.float32)
-            else:
-                s_stage1 = s_m5
+                s_mtl = self.mtl.score_tag_all(tag, mat, geom, mat_stamp)
+                if s_mtl is not None:
+                    s_stage1 = (0.50 * zscore(s_mtl) + 0.50 * zscore(s_m5)).astype(np.float32)
+                else:
+                    s_stage1 = s_m5
 
-            # Stage 2: Option 2b ('local') OR Option 3 ('graph')
-            if mode == "graph":
-                if graphs is not None:
-                    P_row, S_sym = graphs
-                    return apply_graph_diffusion(s_stage1, P_row, S_sym, pos_rows, deny_rows)
-                # Graceful fallback to Option 2a if EVoC neighbor graph isn't built yet
-                return s_stage1
-            # Option 2b ('local'): Stage-2 Soft-kNN + margin-shielded local denial carving
-            return apply_local_polish(tag, mat, geom, s_stage1, pos_rows, deny_rows)
+                # Stage 2: Option 2b ('local') OR Option 3 ('graph')
+                if mode == "graph":
+                    if graphs is not None:
+                        P_row, S_sym = graphs
+                        return apply_graph_diffusion(s_stage1, P_row, S_sym, pos_rows, deny_rows)
+                    # Graceful fallback to Option 2a if EVoC neighbor graph isn't built yet
+                    return s_stage1
+                # Option 2b ('local'): Stage-2 Soft-kNN + margin-shielded local denial carving
+                return apply_local_polish(tag, mat, geom, s_stage1, pos_rows, deny_rows)
 
         base_scores = self.score_cache.get_or_compute(score_key, _compute_base_scores)
 
@@ -1767,7 +1815,12 @@ class SuggestionEngine:
         Returns {ready: bool, tags?: [...], groups?: [...]}."""
         if mat is None or len(mat) == 0:
             return {"ready": False}
-        self.mtl.ensure_warm_async(get_snapshot, self.geom_cache, debounce_s=20.0)
+        self.mtl.ensure_warm_async(
+            get_snapshot,
+            self.geom_cache,
+            debounce_s=20.0,
+            current=(mat, mat_stamp, mem),
+        )
         geom = self.geom_cache.get(mat, mat_stamp)
 
         if vectors is not None:

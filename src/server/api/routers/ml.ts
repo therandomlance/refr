@@ -73,9 +73,17 @@ export const mlRouter = createTRPCRouter({
     .input(z.object({ tag: z.string(), fileId: z.string() }))
     .mutation(({ input }) => ml.excludeSuggestion(input.tag, input.fileId)),
 
+  excludeSuggestions: protectedProcedure
+    .input(z.object({ tag: z.string(), fileIds: z.array(z.string()).min(1) }))
+    .mutation(({ input }) => ml.excludeSuggestions(input.tag, input.fileIds)),
+
   restoreSuggestion: protectedProcedure
     .input(z.object({ tag: z.string(), fileId: z.string() }))
     .mutation(({ input }) => ml.restoreSuggestion(input.tag, input.fileId)),
+
+  restoreSuggestions: protectedProcedure
+    .input(z.object({ tag: z.string(), fileIds: z.array(z.string()).min(1) }))
+    .mutation(({ input }) => ml.restoreSuggestions(input.tag, input.fileIds)),
 
   reembedAll: protectedProcedure.mutation(() => ml.reembedAll()),
 });
