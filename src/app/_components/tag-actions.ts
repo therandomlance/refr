@@ -259,52 +259,74 @@ export function useSuggestionActions(tag: string | null) {
 
   useEffect(() => () => flushInvalidate(), [flushInvalidate]);
 
-  const decide = async (id: string, accept: boolean) => {
+  const decideMany = async (ids: string[], accept: boolean) => {
     if (!tag) return;
-    const key = `${tag}\0${id}`;
-    if (pending.current.has(key)) return;
-    pending.current.add(key);
+    const eligible = [...new Set(ids)].filter((id) => !pending.current.has(`${tag}\0${id}`));
+    if (eligible.length === 0) return;
+    const keys = eligible.map((id) => `${tag}\0${id}`);
+    keys.forEach((k) => pending.current.add(k));
     setPendingIds(new Set(pending.current));
-    const hide = () => {
-      if (currentTag.current !== tag) return;
+    const hide = (targetIds: string[]) => {
+      if (currentTag.current !== tag || targetIds.length === 0) return;
       setHiddenIds((previous) => {
-        if (previous.has(id)) return previous;
+        if (targetIds.every((id) => previous.has(id))) return previous;
         const next = new Set(previous);
-        next.add(id);
+        for (const id of targetIds) next.add(id);
         return next;
       });
     };
-    const unhide = () => {
-      if (currentTag.current !== tag) return;
+    const unhide = (targetIds: string[]) => {
+      if (currentTag.current !== tag || targetIds.length === 0) return;
       setHiddenIds((previous) => {
-        if (!previous.has(id)) return previous;
+        if (targetIds.every((id) => !previous.has(id))) return previous;
         const next = new Set(previous);
-        next.delete(id);
+        for (const id of targetIds) next.delete(id);
         return next;
       });
     };
-    hide();
+    hide(eligible);
     try {
       if (accept) {
         await edit.mutateAsync(
-          { fileIds: [id], add: [tag], remove: [] },
-          { onUndo: unhide, deferInvalidate: true },
+          { fileIds: eligible, add: [tag], remove: [] },
+          { onUndo: () => unhide(eligible), deferInvalidate: true },
         );
         scheduleInvalidate();
       } else {
-        const result = await exclude.mutateAsync({ tag, fileId: id });
-        notify({ message: "Suggestion excluded.", undo: result.alreadyExcluded ? undefined : async () => {
-          await restore.mutateAsync({ tag, fileId: id });
-          unhide();
-          void utils.ml.invalidate();
-          void utils.search.invalidate();
-        } });
+        const results = await Promise.allSettled(
+          eligible.map(async (id) => ({ id, ...(await exclude.mutateAsync({ tag, fileId: id })) })),
+        );
+        const succeeded: string[] = [];
+        const newlyExcluded: string[] = [];
+        const failed: string[] = [];
+        for (let i = 0; i < results.length; i++) {
+          const r = results[i]!;
+          const id = eligible[i]!;
+          if (r.status === "fulfilled") {
+            succeeded.push(id);
+            if (!r.value.alreadyExcluded) newlyExcluded.push(id);
+          } else {
+            failed.push(id);
+          }
+        }
+        if (failed.length > 0) unhide(failed);
+        if (succeeded.length > 0) {
+          notify({
+            message: succeeded.length === 1 ? "Suggestion excluded." : `${succeeded.length} suggestions excluded.`,
+            undo: newlyExcluded.length > 0 ? async () => {
+              await Promise.all(newlyExcluded.map((id) => restore.mutateAsync({ tag, fileId: id })));
+              unhide(newlyExcluded);
+              void utils.ml.invalidate();
+              void utils.search.invalidate();
+            } : undefined,
+          });
+        }
       }
     } catch {
-      // Mutation feedback reports failures; restore the optimistically hidden tile.
-      unhide();
+      // Mutation feedback reports failures; restore the optimistically hidden tiles.
+      unhide(eligible);
     } finally {
-      pending.current.delete(key);
+      keys.forEach((k) => pending.current.delete(k));
       setPendingIds(new Set(pending.current));
       if (pending.current.size === 0 && needsInvalidate.current && !invalidateTimer.current) {
         scheduleInvalidate();
@@ -314,7 +336,9 @@ export function useSuggestionActions(tag: string | null) {
   return {
     hiddenIds,
     isPending: (id: string) => pendingIds.has(`${tag}\0${id}`),
-    accept: (id: string) => { void decide(id, true); },
-    deny: (id: string) => { void decide(id, false); },
+    accept: (id: string) => { void decideMany([id], true); },
+    deny: (id: string) => { void decideMany([id], false); },
+    acceptMany: (ids: string[]) => { void decideMany(ids, true); },
+    denyMany: (ids: string[]) => { void decideMany(ids, false); },
   };
 }

@@ -16,6 +16,8 @@ import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { VisualGroupCard } from "refr/app/_components/visual-groups";
 import { usePersistentBoolean, usePersistentString } from "refr/lib/persistent-state";
 import { staticSuggestionOptions, useSuggestionActions } from "refr/app/_components/tag-actions";
+import { useSuggestionHotkeys } from "refr/app/_components/suggestion-hotkeys";
+import { FILE_SHORTCUTS } from "refr/lib/keyboard";
 import { SIZE_SCALE } from "refr/lib/grid-rows";
 import { thumbUrl } from "refr/lib/thumbs";
 import { buildFolderSearchTree, filterTagTree, filterVisualTree } from "refr/lib/browse-filter";
@@ -1381,6 +1383,14 @@ function SuggestionStrip({
   const thumbSize = `min(calc(var(--row-h) * ${SIZE_SCALE[settings.data?.defaultThumbnailSize ?? "medium"]}), 44vw)`;
   const scrollRef = useRef<HTMLDivElement>(null);
   const tilesMounted = open && items.length > 0;
+  const itemIds = useMemo(() => items.map((s) => s.fileId), [items]);
+  const { containerRef, tileProps } = useSuggestionHotkeys({
+    enabled: tilesMounted,
+    itemIds,
+    onAccept,
+    onDeny,
+    isPending,
+  });
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -1436,16 +1446,19 @@ function SuggestionStrip({
         isLoading ? (
           <div role="status" className="px-3 pb-3 text-xs text-fg-subtle">Loading suggestions…</div>
         ) : items.length > 0 ? (
-          <div ref={scrollRef} className="scroll-thin flex gap-3 overflow-x-auto px-3 pb-3">
+          <div
+            ref={(el) => { scrollRef.current = el; containerRef.current = el; }}
+            className="scroll-thin flex gap-3 overflow-x-auto px-3 pb-3"
+          >
             {items.map((s) => (
-              <div key={s.fileId} className="tile" style={{ width: thumbSize, height: thumbSize }}>
+              <div key={s.fileId} className="tile" style={{ width: thumbSize, height: thumbSize }} {...tileProps(s.fileId)}>
                 <button type="button" className="tile-open" aria-label="Open suggested image" onClick={() => onOpen(s.fileId)}>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={thumbUrl(s.fileId)} alt="" loading="lazy" decoding="async" />
                 </button>
                 <button
                   className="check review"
-                  title="Accept tag"
+                  title={`Accept tag (${FILE_SHORTCUTS.acceptSuggestion.hint()})`}
                   disabled={isPending(s.fileId)}
                   onClick={() => onAccept(s.fileId)}
                 >
@@ -1453,7 +1466,7 @@ function SuggestionStrip({
                 </button>
                 <button
                   className="deny review"
-                  title="Exclude from suggestions"
+                  title={`Exclude from suggestions (${FILE_SHORTCUTS.denySuggestion.hint()})`}
                   disabled={isPending(s.fileId)}
                   onClick={() => onDeny(s.fileId)}
                 >

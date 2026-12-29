@@ -30,7 +30,7 @@ import { TimelineScrubber } from "./timeline-scrubber";
 import { staticSuggestionOptions, useTagEdit } from "./tag-actions";
 import { Icon } from "./icon";
 import { useActionFeedback } from "./action-feedback";
-import { FILE_SHORTCUTS, isTypingTarget, overlayOpen } from "refr/lib/keyboard";
+import { FILE_SHORTCUTS, isTypingTarget, matchSuggestionShortcut, overlayOpen, resolveTileKeyTarget } from "refr/lib/keyboard";
 import { compileTagBlacklist, layoutTileTags, type TagBlacklist } from "refr/lib/tagging";
 import type { GridMenuActions } from "./file-menu";
 import { moveQueueItemTo } from "refr/lib/queue-order";
@@ -870,24 +870,51 @@ export function MediaGrid({
   const focusAt = useRef(0);
   const tabAt = useRef(0);
   const tabFocused = useRef<string | null>(null);
+  const lastPointer = useRef<{ x: number; y: number } | null>(null);
+  const pendingFocusId = useRef<string | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Tab") tabAt.current = performance.now(); };
     const onPointer = () => { tabFocused.current = null; };
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") lastPointer.current = { x: e.clientX, y: e.clientY };
+    };
+    const clearPointer = () => { lastPointer.current = null; };
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("pointerdown", onPointer, true);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("blur", clearPointer);
+    document.documentElement.addEventListener("pointerleave", clearPointer);
     return () => {
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("pointerdown", onPointer, true);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("blur", clearPointer);
+      document.documentElement.removeEventListener("pointerleave", clearPointer);
     };
   }, []);
-  const resolveKeyTarget = (): string | null => {
-    const hovered = document.querySelector<HTMLElement>("[data-file-id]:hover")?.dataset.fileId ?? null;
-    const active = document.activeElement as HTMLElement | null;
-    const activeTile = active?.closest<HTMLElement>("[data-file-id]")?.dataset.fileId ?? null;
-    const focused = activeTile && activeTile === tabFocused.current ? activeTile : null;
-    if (hovered && focused) return hoverAt.current > focusAt.current ? hovered : focused;
-    return hovered ?? focused;
-  };
+  useEffect(() => {
+    const nextId = pendingFocusId.current;
+    if (!nextId) return;
+    pendingFocusId.current = null;
+    const container = scrollRef.current;
+    if (!container) return;
+    const tile = [...container.querySelectorAll<HTMLElement>("[data-file-id]")].find(
+      (el) => el.dataset.fileId === nextId,
+    );
+    if (!tile) return;
+    const btn = tile.querySelector<HTMLElement>(".tile-open") ?? tile;
+    tabFocused.current = nextId;
+    focusAt.current = performance.now();
+    btn.focus({ preventScroll: true });
+  }, [visibleItems]);
+  const resolveKeyTarget = () =>
+    resolveTileKeyTarget(document, "data-file-id", {
+      hoverContainer: scrollRef.current,
+      lastPointer: lastPointer.current,
+      tabFocusedId: tabFocused.current,
+      hoverAt: hoverAt.current,
+      focusAt: focusAt.current,
+    });
   const shortcutRef = useRef<(e: KeyboardEvent) => void>(() => undefined);
   shortcutRef.current = (e) => {
     if (e.key.toLowerCase() === "a" && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
@@ -900,7 +927,8 @@ export function MediaGrid({
       void invertSelection();
       return;
     }
-    const target = resolveKeyTarget();
+    const resolved = resolveKeyTarget();
+    const target = resolved?.id ?? null;
     if (e.key === " " || e.key === "Enter") {
       // Other focused controls (toolbar, tile checkbox, tile ⋮) keep their native
       // Space/Enter. A focused .tile-open never gets native activation: that would
@@ -920,7 +948,13 @@ export function MediaGrid({
     }
     if (!onFileKey) return;
     const ids = selection.size > 0 ? [...selection] : target ? [target] : [];
-    if (onFileKey(e, ids)) e.preventDefault();
+    if (onFileKey(e, ids)) {
+      e.preventDefault();
+      if (hiddenIds && selection.size === 0 && resolved?.source === "focus" && matchSuggestionShortcut(e)) {
+        const idx = visibleItems.findIndex((item) => item.id === resolved.id);
+        pendingFocusId.current = idx >= 0 ? (visibleItems[idx + 1]?.id ?? visibleItems[idx - 1]?.id ?? null) : null;
+      }
+    }
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1035,7 +1069,8 @@ export function MediaGrid({
         onFocus={() => {
           const now = performance.now();
           // ponytail: "arrived via Tab" = a Tab keydown just before this focus event
-          tabFocused.current = now - tabAt.current < 100 ? f.id : null;
+          if (now - tabAt.current < 100) tabFocused.current = f.id;
+          else if (tabFocused.current !== f.id) tabFocused.current = null;
           focusAt.current = now;
         }}
         onPointerDown={(e) => {
@@ -1098,7 +1133,10 @@ export function MediaGrid({
           }
         }}
         onPointerEnter={(e) => {
-          if (e.pointerType !== "touch") hoverAt.current = performance.now();
+          if (e.pointerType !== "touch") {
+            hoverAt.current = performance.now();
+            lastPointer.current = { x: e.clientX, y: e.clientY };
+          }
           // mouse/pen drag-select; touch scroll fires pointerenter too but dragFrom
           // stays -1 on touch (long-press branch), so this never fires for touch
           if (dragFrom.current >= 0 && (e.buttons & 1) === 1 && dragFrom.current !== index && e.pointerType !== "touch") {

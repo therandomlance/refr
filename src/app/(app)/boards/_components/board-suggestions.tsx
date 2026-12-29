@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, type CSSProperties } from "react";
 import { api } from "refr/trpc/react";
 import { Icon } from "refr/app/_components/icon";
 import { staticSuggestionOptions } from "refr/app/_components/tag-actions";
+import { useSuggestionHotkeys } from "refr/app/_components/suggestion-hotkeys";
+import { FILE_SHORTCUTS } from "refr/lib/keyboard";
 import { usePersistentBoolean, usePersistentNumber } from "refr/lib/persistent-state";
 import { PHONE_MAX_WIDTH, PHONE_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { thumbUrl } from "refr/lib/thumbs";
@@ -58,7 +60,17 @@ export function BoardSuggestions({
   );
   const hiddenSet = useMemo(() => new Set(hidden), [hidden]);
   const onBoard = useMemo(() => new Set(fileIds), [fileIds]);
-  const items = (q.data ?? []).filter((s) => !hiddenSet.has(s.fileId) && !onBoard.has(s.fileId));
+  const items = useMemo(
+    () => (q.data ?? []).filter((s) => !hiddenSet.has(s.fileId) && !onBoard.has(s.fileId)),
+    [q.data, hiddenSet, onBoard],
+  );
+  const itemIds = useMemo(() => items.map((s) => s.fileId), [items]);
+  const { containerRef, tileProps } = useSuggestionHotkeys({
+    enabled: ready && open && items.length > 0,
+    itemIds,
+    onAccept: onAdd,
+    onDeny: onHide,
+  });
 
   if (!ready) return null;
   if (!open) {
@@ -111,7 +123,10 @@ export function BoardSuggestions({
             <Icon name="right" />
           </button>
         </div>
-        <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 pb-3">
+        <div
+          ref={(el) => { containerRef.current = el; }}
+          className="scroll-thin flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 pb-3"
+        >
           {key.length === 0 ? (
             <p className="text-xs text-fg-subtle">Add images to the board to get suggestions.</p>
           ) : q.isLoading ? (
@@ -120,15 +135,25 @@ export function BoardSuggestions({
             <p className="text-xs text-fg-subtle">No suggestions.</p>
           ) : (
             items.map((s) => (
-              <div key={s.fileId} className="tile board-suggest-tile">
+              <div key={s.fileId} className="tile board-suggest-tile" {...tileProps(s.fileId)}>
                 <button type="button" className="tile-open" aria-label="Open suggested image" onClick={() => onOpen(items.map((i) => i.fileId), s.fileId)}>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={thumbUrl(s.fileId)} alt="" loading="lazy" decoding="async" />
                 </button>
-                <button className="check review" title="Add to board" aria-label="Add to board" onClick={() => onAdd(s.fileId)}>
+                <button
+                  className="check review"
+                  title={`Add to board (${FILE_SHORTCUTS.acceptSuggestion.hint()})`}
+                  aria-label="Add to board"
+                  onClick={() => onAdd(s.fileId)}
+                >
                   <Icon name="check" />
                 </button>
-                <button className="deny review" title="Hide from suggestions" aria-label="Hide from suggestions" onClick={() => onHide(s.fileId)}>
+                <button
+                  className="deny review"
+                  title={`Hide from suggestions (${FILE_SHORTCUTS.denySuggestion.hint()})`}
+                  aria-label="Hide from suggestions"
+                  onClick={() => onHide(s.fileId)}
+                >
                   <Icon name="close" />
                 </button>
               </div>

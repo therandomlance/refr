@@ -641,7 +641,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
   // ---- keyboard
   const keyRef = useRef<(e: KeyboardEvent) => void>(() => undefined);
   keyRef.current = (e) => {
-    if (isTypingTarget(e.target) || overlayOpen() || !board || !viewRef.current) return;
+    if (e.defaultPrevented || isTypingTarget(e.target) || overlayOpen() || !board || !viewRef.current) return;
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     if (mod && !e.altKey) {

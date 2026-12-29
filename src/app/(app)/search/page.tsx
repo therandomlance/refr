@@ -13,6 +13,7 @@ import { commitToken, isPositiveColorToken, isVectorToken, parseQuery, serialize
 import { KEYWORD_HINTS, KEYWORD_NAMES, parseColorKeyword } from "refr/lib/keywords";
 import { QUICK_SEARCH_COLORS } from "refr/lib/color";
 import { useSuggestionActions } from "refr/app/_components/tag-actions";
+import { FILE_SHORTCUTS, matchSuggestionShortcut } from "refr/lib/keyboard";
 import { Icon } from "refr/app/_components/icon";
 import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
@@ -597,7 +598,27 @@ export default function SearchPage() {
           selection={selection}
           onSelectionChange={setSelection}
           onContextMenu={fileMenu.open}
-          onFileKey={fileMenu.handleKey}
+          onFileKey={(e, fileIds) => {
+            if (suggestTag && fileIds.length > 0) {
+              const action = matchSuggestionShortcut(e);
+              if (action) {
+                if (e.repeat) return true;
+                const eligible = fileIds.filter((id) => !decisions.hiddenIds.has(id) && !decisions.isPending(id));
+                if (eligible.length === 0) return false;
+                if (action === "accept") decisions.acceptMany(eligible);
+                else decisions.denyMany(eligible);
+                if (selection.size > 0) {
+                  const acted = new Set(eligible);
+                  setSelection((prev) => {
+                    const next = new Set([...prev].filter((id) => !acted.has(id)));
+                    return next.size === prev.size ? prev : next;
+                  });
+                }
+                return true;
+              }
+            }
+            return fileMenu.handleKey(e, fileIds);
+          }}
           emptyState={tokens.length === 0 ? "Type a tag to search." : "No matches."}
           hiddenIds={suggestTag && hideReviewed ? decisions.hiddenIds : undefined}
           toolbarActions={
@@ -617,17 +638,29 @@ export default function SearchPage() {
                   <>
                     <button
                       className="check review"
-                      title="Accept tag"
+                      title={`Accept tag (${FILE_SHORTCUTS.acceptSuggestion.hint()})`}
                       disabled={decisions.isPending(f.id)}
-                      onClick={(e) => { e.stopPropagation(); decisions.accept(f.id); }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        decisions.accept(f.id);
+                        if (selection.has(f.id)) {
+                          setSelection((prev) => { const next = new Set(prev); next.delete(f.id); return next; });
+                        }
+                      }}
                     >
                       <Icon name="check" />
                     </button>
                     <button
                       className="deny review"
-                      title="Exclude from suggestions"
+                      title={`Exclude from suggestions (${FILE_SHORTCUTS.denySuggestion.hint()})`}
                       disabled={decisions.isPending(f.id)}
-                      onClick={(e) => { e.stopPropagation(); decisions.deny(f.id); }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        decisions.deny(f.id);
+                        if (selection.has(f.id)) {
+                          setSelection((prev) => { const next = new Set(prev); next.delete(f.id); return next; });
+                        }
+                      }}
                     >
                       <Icon name="close" />
                     </button>
