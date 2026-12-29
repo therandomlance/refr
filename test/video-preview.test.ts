@@ -17,9 +17,14 @@ import {
 } from "refr/server/services/videoPreview";
 import { videoPreviewUrl, VIDEO_PREVIEW_URL_VERSION } from "refr/lib/thumbs";
 import {
+  cancelPrewarmVideoPreview,
   clearFailedVideoPreviews,
+  enqueuePrewarmVideoPreview,
+  getCachedVideoPreviewUrl,
   hasFailedVideoPreview,
+  loadVideoPreviewUrl,
   markFailedVideoPreview,
+  resetClientVideoPreviewCache,
 } from "refr/lib/video-preview";
 import { filterSettingsSections } from "refr/lib/settings-search";
 
@@ -41,10 +46,10 @@ describe("video preview helpers", () => {
     expect(computePreviewSeek(600)).toBeCloseTo(60);
 
     const large = buildPreviewFilter(1920, 1080);
-    expect(large).toBe("scale=320:320:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=12");
+    expect(large).toBe("scale=640:640:force_original_aspect_ratio=decrease:flags=bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=20");
     expect(large).not.toContain("'");
     expect(buildPreviewFilter(200, 150)).toContain("scale=200:200:");
-    expect(buildPreviewFilter(null, null)).toContain("scale=320:320:");
+    expect(buildPreviewFilter(null, null)).toContain("scale=640:640:");
   });
 
   it("builds versioned preview URLs and indexes the setting in settings search", () => {
@@ -75,6 +80,63 @@ describe("video preview helpers", () => {
     expect(hasFailedVideoPreview("v1")).toBe(true);
     clearFailedVideoPreviews();
     expect(hasFailedVideoPreview("v1")).toBe(false);
+  });
+
+  it("caches fetched preview blobs, aborts unrelated pre-warms on hover, and shares same-id pre-warms", async () => {
+    resetClientVideoPreviewCache();
+    let seq = 0;
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:test-${++seq}`);
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+
+    const pending = new Map<string, { resolve: (r: Response) => void; signal?: AbortSignal }>();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const m = /\/api\/thumb\/([^/]+)\/preview/.exec(url);
+      const id = m?.[1] ?? url;
+      return new Promise<Response>((resolve, reject) => {
+        const sig = init?.signal ?? undefined;
+        sig?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        pending.set(id, { resolve, signal: sig });
+      });
+    });
+
+    try {
+      // Pre-warm tile A in the background.
+      enqueuePrewarmVideoPreview("a");
+      expect(pending.has("a")).toBe(true);
+      const prewarmA = pending.get("a")!;
+
+      // Hovering tile B immediately aborts tile A's background pre-warm and fetches B.
+      const hoverB = new AbortController();
+      const bPromise = loadVideoPreviewUrl("b", hoverB.signal);
+      expect(prewarmA.signal?.aborted).toBe(true);
+      expect(pending.has("b")).toBe(true);
+      pending.get("b")!.resolve(new Response(new Uint8Array([1, 2, 3]), { status: 200 }));
+      const bUrl = await bPromise;
+      expect(bUrl).toBe("blob:test-1");
+      expect(getCachedVideoPreviewUrl("b")).toBe("blob:test-1");
+
+      // Re-hovering B hits the in-memory Blob cache with zero network requests.
+      const callsBefore = fetchMock.mock.calls.length;
+      expect(await loadVideoPreviewUrl("b", new AbortController().signal)).toBe("blob:test-1");
+      expect(fetchMock.mock.calls.length).toBe(callsBefore);
+
+      // Hovering tile C while C is already pre-warming shares the in-flight request instead of aborting it.
+      enqueuePrewarmVideoPreview("c");
+      expect(pending.has("c")).toBe(true);
+      const prewarmC = pending.get("c")!;
+      const cPromise = loadVideoPreviewUrl("c", new AbortController().signal);
+      expect(prewarmC.signal?.aborted).toBe(false);
+      prewarmC.resolve(new Response(new Uint8Array([4, 5, 6]), { status: 200 }));
+      expect(await cPromise).toBe("blob:test-2");
+
+      cancelPrewarmVideoPreview("d");
+    } finally {
+      resetClientVideoPreviewCache();
+      fetchMock.mockRestore();
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+    }
   });
 });
 

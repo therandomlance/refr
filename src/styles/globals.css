@@ -1230,7 +1230,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .tile video {
   position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block;
   pointer-events: none; opacity: 0;
-  transition: opacity var(--dur-med) var(--ease-out), transform var(--dur-med) var(--ease-out), filter var(--dur-med);
+  transition: opacity 80ms var(--ease-out), transform var(--dur-med) var(--ease-out), filter var(--dur-med);
 }
 .tile video.video-thumb-ready { opacity: 1; }
 @keyframes tile-in { from { opacity: 0; } }

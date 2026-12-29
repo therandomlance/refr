@@ -8,12 +8,12 @@ import { promisify } from "node:util";
 
 const execFileP = promisify(execFile);
 
-export const PREVIEW_MAX_DIM = 320;
-export const PREVIEW_FPS = 12;
+export const PREVIEW_MAX_DIM = 640;
+export const PREVIEW_FPS = 20;
 export const PREVIEW_DURATION_SEC = 4;
 export const PREVIEW_SHORT_THRESHOLD_SEC = 4.5;
-export const PREVIEW_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-export const PREVIEW_MAX_ITEM_BYTES = 2 * 1024 * 1024;
+export const PREVIEW_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+export const PREVIEW_MAX_ITEM_BYTES = 4 * 1024 * 1024;
 export const PREVIEW_CONCURRENCY = 2;
 const PREVIEW_TIMEOUT_MS = 20_000;
 const PREVIEW_FAILED_TTL_MS = 5 * 60_000;
@@ -47,7 +47,7 @@ type PreviewState = {
   queue: QueuedTask[];
 };
 
-const FILTER_VERSION = 2;
+const FILTER_VERSION = 3;
 const globalForPreview = globalThis as typeof globalThis & { refrVideoPreview?: PreviewState };
 const state: PreviewState = (globalForPreview.refrVideoPreview ??= {
   filterVersion: FILTER_VERSION,
@@ -79,7 +79,7 @@ export function buildPreviewFilter(width?: number | null, height?: number | null
       ? Math.max(width, height)
       : PREVIEW_MAX_DIM;
   const maxBox = Math.max(2, Math.min(PREVIEW_MAX_DIM, Math.round(longest)));
-  return `scale=${maxBox}:${maxBox}:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=${PREVIEW_FPS}`;
+  return `scale=${maxBox}:${maxBox}:force_original_aspect_ratio=decrease:flags=bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=${PREVIEW_FPS}`;
 }
 
 /**
@@ -196,16 +196,16 @@ async function runFfmpegPreview(
           "-profile:v", "main",
           "-level:v", "3.1",
           "-preset", "veryfast",
-          "-crf", "30",
-          "-maxrate", "500k",
-          "-bufsize", "1000k",
+          "-crf", "24",
+          "-maxrate", "2000k",
+          "-bufsize", "4000k",
           "-pix_fmt", "yuv420p",
           "-movflags", "+faststart",
         ]
       : [
           "-c:v", "libvpx",
-          "-crf", "35",
-          "-b:v", "500k",
+          "-crf", "28",
+          "-b:v", "1500k",
           "-deadline", "realtime",
           "-cpu-used", "5",
           "-pix_fmt", "yuv420p",
@@ -215,7 +215,7 @@ async function runFfmpegPreview(
     "-y",
     "-hide_banner",
     "-loglevel", "error",
-    "-threads", "2",
+    "-threads", "4",
     ...(seek > 0 ? ["-ss", seek.toFixed(3)] : []),
     "-i", videoPath,
     "-t", String(PREVIEW_DURATION_SEC),

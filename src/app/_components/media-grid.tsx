@@ -1120,7 +1120,7 @@ export function MediaGrid({
         >
           <ThumbImg id={f.id} />
           {(f.mediaType === "video" || f.animated) && animatedVideoThumbnails && (
-            <VideoThumbPreview id={f.id} paused={Boolean(viewerId)} />
+            <VideoThumbPreview id={f.id} scrollRootRef={scrollRef} paused={Boolean(viewerId)} />
           )}
           <span className="ovl" />
           {tagBadges && showThumbnailTags && (
