@@ -15,7 +15,8 @@ your images already live. refr indexes them by content hash without modifying th
 gives you hierarchical tags, a booru-style search, and tools for studying from references:
 a study queue, timed drawing sessions, moodboards, and color palettes.
 
-See [refr](refr.md) for the vision and [SPEC](SPEC.md) for the implementation outline.
+See [refr](refr.md) for the vision, [SPEC](SPEC.md) for the implementation outline, and the
+[CLIP guide](docs/clip.md) for semantic search, suggestions, and visual grouping.
 
 ![Main timeline: every image in the library, grouped by month](docs/screenshots/timeline.webp)
 
@@ -89,11 +90,12 @@ ml:
 Video thumbnails/probing require system `ffmpeg`/`ffprobe` on PATH (optional — without
 them videos still index, just without thumbs/dimensions).
 
-Semantic (CLIP) features are off by default; enable in Settings. Requires system
+Semantic (CLIP) features are off by default; enable in **Settings → CLIP**. Requires system
 python ≥ 3.10 — first enable creates `ml/.venv/` and downloads several GB
 (torch + model weights). The default model is SigLIP 2 (`ViT-B-16-SigLIP2`); a CUDA GPU is
-used when available. ML powers *Find similar*, semantic text search, tag suggestions, and
-board suggestions. Everything else works without it.
+used when available. CLIP powers semantic text search, *Find similar (Visual)*, tag and
+image suggestions, moodboard suggestions, and visual grouping. Everything else works without
+it. See [docs/clip.md](docs/clip.md) for full details on features, usage, and how it works.
 
 ## Tour
 
