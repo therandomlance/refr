@@ -5,7 +5,7 @@ import path from "node:path";
 import { db } from "refr/server/db";
 import * as config from "refr/server/services/config";
 import * as ml from "refr/server/services/ml";
-import { semanticSearch, vectorSearch } from "refr/server/services/semantic";
+import { semanticSearch, suggestSearch, vectorSearch } from "refr/server/services/semantic";
 import { setTags } from "refr/server/services/tags";
 import { paths } from "refr/server/services/dataDir";
 import { saveRules } from "refr/server/services/tagRules";
@@ -34,7 +34,7 @@ let imageBatchSizes: number[] = [];
 let holdTexts = false;
 let releaseTexts: (() => void) | undefined;
 let textBatches = 0;
-let lastKnn: { vector: number[]; excludeIds?: string[] } | undefined;
+let lastKnn: { vector: number[]; excludeIds?: string[]; includeIds?: string[] } | undefined;
 let lastSuggestImages: {
   tag: string;
   mode: string;
@@ -930,6 +930,113 @@ describe("ml (stub sidecar)", () => {
       fs.rmSync(paths.tagRules, { force: true });
       await db.file.deleteMany({ where: { id: { in: [fDay, fNight, fNeutral] } } });
       await db.tag.deleteMany({ where: { name: { startsWith: "mlex/" } } });
+    }
+  });
+
+  it("suggestSearch pre-filters selective tag chips via includeIds in a single sidecar call", async () => {
+    const ids = Array.from({ length: 6 }, (_, i) => `spf-${i}`);
+    await db.file.createMany({
+      data: ids.map((id, i) => ({ id, size: 1, mtime: new Date(1000 + i), mediaType: "image" })),
+    });
+    try {
+      await setTags(["spf-0", "spf-2", "spf-4"], ["spftag"], []);
+
+      // Page 1: selective tag narrows to 3 files -> single sidecar call with includeIds + p: cursor
+      lastSuggestImages = undefined;
+      const p1 = await suggestSearch("rating/explicit", [makeToken({ tag: "spftag" })], null, 2);
+      expect(lastSuggestImages).toBeDefined();
+      expect(lastSuggestImages!.k).toBe(3); // pageSize + 1 for exact hasMore
+      expect(lastSuggestImages!.skip).toBe(0);
+      expect(lastSuggestImages!.includeIds?.slice().sort()).toEqual(["spf-0", "spf-2", "spf-4"]);
+      expect(p1.items).toHaveLength(2);
+      expect(p1.nextCursor).toBe("p:2");
+
+      // Page 2: continues with skip=2 inside filtered pool, terminates cleanly with nextCursor=null
+      lastSuggestImages = undefined;
+      const p2 = await suggestSearch("rating/explicit", [makeToken({ tag: "spftag" })], p1.nextCursor, 2);
+      expect(lastSuggestImages!.skip).toBe(2);
+      expect(p2.items).toHaveLength(1);
+      expect(p2.nextCursor).toBeNull();
+
+      // Empty filter short-circuits without calling the sidecar at all
+      lastSuggestImages = undefined;
+      const empty = await suggestSearch("rating/explicit", [makeToken({ tag: "spftag-nonexistent" })], null, 2);
+      expect(empty.items).toEqual([]);
+      expect(empty.nextCursor).toBeNull();
+      expect(lastSuggestImages).toBeUndefined();
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: "spftag" } });
+    }
+  });
+
+  it("vectorSearch falls back to adaptive streaming when candidate count exceeds prefilterLimit, and ml.knn forwards includeIds", async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `vsb-${i}`);
+    await db.file.createMany({
+      data: ids.map((id, i) => ({ id, size: 1, mtime: new Date(2000 + i), mediaType: "image" })),
+    });
+    try {
+      await setTags(ids.slice(0, 6), ["vsbtag"], []);
+
+      // Selective (6 <= prefilterLimit 10): uses fetchFiltered once and excludes excludeId
+      const filteredCalls: { k: number; skip: number; includeIds: string[] }[] = [];
+      const streamCalls: { k: number; skip: number }[] = [];
+      const sel = await vectorSearch(
+        new Float32Array(4),
+        [makeToken({ tag: "vsbtag" })],
+        null,
+        3,
+        "vsb-0",
+        async (_q, k, skip) => {
+          streamCalls.push({ k, skip });
+          return [];
+        },
+        {
+          prefilterLimit: 10,
+          fetchFiltered: async (_q, k, skip, includeIds) => {
+            filteredCalls.push({ k, skip, includeIds });
+            return includeIds.slice(skip, skip + k).map((fileId, i) => ({ fileId, score: 1 - i * 0.1 }));
+          },
+        },
+      );
+      expect(filteredCalls).toHaveLength(1);
+      expect(streamCalls).toHaveLength(0);
+      expect(filteredCalls[0]!.includeIds).not.toContain("vsb-0");
+      expect(sel.items).toHaveLength(3);
+      expect(sel.nextCursor).toBe("p:3");
+
+      // Broad (6 > prefilterLimit 3): skips fetchFiltered and streams with CROSS JOIN json_each
+      filteredCalls.length = 0;
+      const allHits = ids.map((fileId, i) => ({ fileId, score: 1 - i * 0.05 }));
+      const broad = await vectorSearch(
+        new Float32Array(4),
+        [makeToken({ tag: "vsbtag" })],
+        null,
+        3,
+        "vsb-0",
+        async (_q, k, skip) => {
+          streamCalls.push({ k, skip });
+          return allHits.slice(skip, skip + k);
+        },
+        {
+          prefilterLimit: 3,
+          fetchFiltered: async (_q, k, skip, includeIds) => {
+            filteredCalls.push({ k, skip, includeIds });
+            return [];
+          },
+        },
+      );
+      expect(filteredCalls).toHaveLength(0);
+      expect(streamCalls.length).toBeGreaterThan(0);
+      expect(broad.items.map((f) => f.id)).toEqual(["vsb-1", "vsb-2", "vsb-3"]);
+
+      // ml.knn forwards includeIds to /knn
+      lastKnn = undefined;
+      await ml.knn(new Float32Array([1, 0, 0, 0]), 10, 0, undefined, undefined, ["vsb-1", "vsb-2"]);
+      expect(lastKnn!.includeIds).toEqual(["vsb-1", "vsb-2"]);
+    } finally {
+      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: "vsbtag" } });
     }
   });
 });

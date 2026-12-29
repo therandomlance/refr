@@ -241,7 +241,7 @@ async function executeColorRankedList(input: {
     for (let i = checked; i < candidates.length && passed.length < need; i += BATCH) {
       const chunk = candidates.slice(i, i + BATCH);
       const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM File f JOIN json_each(?) j ON j.value = f.id WHERE ${filterWhere.text}`,
+        `SELECT f.id FROM json_each(?) j CROSS JOIN File f ON f.id = j.value WHERE (${filterWhere.text})`,
         JSON.stringify(chunk),
         ...filterWhere.params,
       );

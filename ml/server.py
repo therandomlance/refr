@@ -377,6 +377,7 @@ class KnnReq(BaseModel):
     skip: int = 0
     excludeTag: str | None = None
     excludeIds: list[str] | None = None
+    includeIds: list[str] | None = None
 
 
 def encode_text(texts):
@@ -431,7 +432,6 @@ def knn(req: KnnReq):
     if q.ndim != 1 or mat.shape[1] != q.shape[0]:
         return []
     q = q / (np.linalg.norm(q) + 1e-12)
-    scores = mat @ q
 
     exclude_ids = set()
     if req.excludeIds:
@@ -439,6 +439,33 @@ def knn(req: KnnReq):
     if req.excludeTag:
         # union with the ids already excluded (manual denials) — don't clobber
         exclude_ids.update(tag_file_ids(req.excludeTag))
+
+    # Selective pre-filter fast path: only dot-product and sort the candidate subset.
+    if req.includeIds is not None:
+        seen_rows = set()
+        cand_rows = []
+        for fid in req.includeIds:
+            if fid in exclude_ids:
+                continue
+            r = index.get(fid)
+            if r is not None and r not in seen_rows:
+                seen_rows.add(r)
+                cand_rows.append(r)
+        avail = len(cand_rows)
+        if avail <= skip:
+            return []
+        cand_arr = np.array(cand_rows, dtype=np.int64)
+        sub_scores = mat[cand_arr] @ q
+        over = min(k + skip, avail)
+        idx = np.argpartition(-sub_scores, over - 1)[:over]
+        idx = idx[np.argsort(-sub_scores[idx])]
+        return [
+            {"fileId": ids[int(cand_arr[i])], "score": float(sub_scores[i])}
+            for i in idx[skip : k + skip]
+            if np.isfinite(sub_scores[i])
+        ]
+
+    scores = mat @ q
 
     # Mask excluded rows directly in `scores` (already a fresh per-request vector)
     # so argpartition only selects `k + skip` candidates instead of `k + skip + len(exclude_ids)`.

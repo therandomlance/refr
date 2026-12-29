@@ -597,6 +597,123 @@ class SuggestEngineTest(unittest.TestCase):
         self.assertEqual(snap_calls, before_req)
         engine.mtl.clear()
 
+    def test_include_ids_fast_path_and_order_cache_match_full_ranking(self):
+        X, ids, index, mem, centers = make_anisotropic_dataset(seed=53)
+        engine = suggest_engine.SuggestionEngine("subset-test__v1", "cpu", None, None)
+        stamp = (len(X), 1, 1)
+        snap_fn = lambda: (X, index, stamp, mem)
+        text_fn = lambda texts: np.stack([suggest_engine.unit_vec(centers[0]) for _ in texts])
+
+        # Full ranking excluding art/alpha, ref/gamma, and one denied id
+        denied = ids[21]
+        full = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=len(ids),
+            skip=0,
+            exclude_tag="art/alpha",
+            exclude_tags=["ref/gamma"],
+            deny_ids=[denied],
+        )
+        # Subset includes duplicates, unknown IDs, an excluded art/alpha id, a ref/gamma id, and the denied id
+        subset_pool = [
+            ids[0], ids[20], ids[21], ids[22], ids[22], ids[25],
+            ids[30], ids[60], ids[100], ids[150], "missing-id",
+        ]
+        subset_set = set(subset_pool)
+        expected_ids = [r["fileId"] for r in full if r["fileId"] in subset_set]
+        self.assertGreater(len(expected_ids), 3)
+
+        # Page 1 and page 2 via include_ids fast path match exact global order
+        page1 = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=3,
+            skip=0,
+            exclude_tag="art/alpha",
+            exclude_tags=["ref/gamma"],
+            deny_ids=[denied],
+            include_ids=subset_pool,
+        )
+        page2 = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=10,
+            skip=3,
+            exclude_tag="art/alpha",
+            exclude_tags=["ref/gamma"],
+            deny_ids=[denied],
+            include_ids=subset_pool,
+        )
+        got_ids = [r["fileId"] for r in page1] + [r["fileId"] for r in page2]
+        self.assertEqual(got_ids, expected_ids)
+
+        # Order cache path (k + skip > 4096) returns identical slices and respects mask changes
+        deep = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=5000,
+            skip=5,
+            exclude_tag="art/alpha",
+            exclude_tags=["ref/gamma"],
+            deny_ids=[denied],
+        )
+        self.assertEqual([r["fileId"] for r in deep], [r["fileId"] for r in full[5:]])
+        # Second call hits order_cache; adding exclude_ids busts mask key and drops that id
+        drop_id = full[5]["fileId"]
+        deep2 = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=5000,
+            skip=5,
+            exclude_tag="art/alpha",
+            exclude_tags=["ref/gamma"],
+            deny_ids=[denied],
+            exclude_ids=[drop_id],
+        )
+        self.assertNotIn(drop_id, [r["fileId"] for r in deep2])
+        engine.mtl.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

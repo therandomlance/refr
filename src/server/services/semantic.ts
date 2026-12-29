@@ -7,10 +7,69 @@ import * as ml from "./ml";
 
 type Hit = { fileId: string; score: number };
 type FetchPage = (q: Float32Array, k: number, skip: number) => Promise<Hit[]>;
+type FetchFilteredPage = (q: Float32Array, k: number, skip: number, includeIds: string[]) => Promise<Hit[]>;
+
+/** When non-vector filter chips narrow the catalog to at most this many files,
+ *  resolve the candidate IDs in one SQL query and pass `includeIds` directly to
+ *  the sidecar so we rank the filtered set in a single HTTP roundtrip instead of
+ *  streaming through tens of thousands of non-matching hits. */
+export const VECTOR_PREFILTER_LIMIT = 60_000;
+const MAX_STREAM_BATCH = 16_000;
+
+function parseSkip(raw: string | null | undefined): number {
+  const n = raw ? Number(raw) : 0;
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+async function resolvePrefilterIds(input: {
+  sqlTokens: Token[];
+  where: { text: string; params: unknown[] };
+  colorMatch: { mode: "include" | "exclude"; ids: string[] } | null;
+  colorSet: ReadonlySet<string> | null;
+  excludeId: string | null;
+  limit: number;
+}): Promise<string[] | null> {
+  const { sqlTokens, where, colorMatch, colorSet, excludeId, limit } = input;
+
+  // Color-only include filter (or combined with SQL when the color set is already selective):
+  // filter the color IDs via CROSS JOIN json_each so SQLite always drives from the small JSON list.
+  if (colorMatch?.mode === "include" && colorMatch.ids.length <= limit) {
+    const rows = await db.$queryRawUnsafe<{ id: string }[]>(
+      `SELECT f.id FROM json_each(?) j CROSS JOIN File f ON f.id = j.value WHERE (${where.text})`,
+      JSON.stringify(colorMatch.ids),
+      ...where.params,
+    );
+    return excludeId ? rows.map((r) => r.id).filter((id) => id !== excludeId) : rows.map((r) => r.id);
+  }
+
+  if (sqlTokens.length === 0) return null;
+
+  const probeRows = await db.$queryRawUnsafe<{ id: string }[]>(
+    `SELECT f.id FROM File f WHERE ${where.text} LIMIT ?`,
+    ...where.params,
+    limit + 1,
+  );
+  if (probeRows.length > limit) return null;
+
+  const ids: string[] = [];
+  for (const r of probeRows) {
+    if (excludeId && r.id === excludeId) continue;
+    if (colorSet) {
+      const inColor = colorSet.has(r.id);
+      if (colorMatch!.mode === "include" ? !inColor : inColor) continue;
+    }
+    ids.push(r.id);
+  }
+  return ids;
+}
 
 /**
- * Shared kNN loop (§13.5): paginate the sidecar kNN by `skip`, filter by the
- * tag-chip candidate set, optionally exclude one id (the similar seed itself).
+ * Shared kNN / suggestion search loop (§13.5):
+ * - When filter chips are selective (<= VECTOR_PREFILTER_LIMIT) and the sidecar
+ *   supports `includeIds`, resolves matching IDs once in SQLite and ranks only
+ *   those candidates in a single sidecar call.
+ * - Otherwise paginates the sidecar by `skip` with adaptive batch sizing and a
+ *   `CROSS JOIN json_each` filter (so SQLite never loops over `json_each`).
  * Caller guarantees ML is ready (or degrades before calling).
  */
 export async function vectorSearch(
@@ -20,6 +79,7 @@ export async function vectorSearch(
   pageSize: number,
   excludeId: string | null,
   fetchPage: FetchPage = ml.knn,
+  opts?: { fetchFiltered?: FetchFilteredPage; prefilterLimit?: number },
 ) {
   const model = ml.currentModelId();
   const colorExtracted = extractColorFilter(tagChips);
@@ -31,10 +91,44 @@ export async function vectorSearch(
   const sqlTokens = colorExtracted ? colorExtracted.rest : tagChips;
   const where = tokensToWhere(sqlTokens, { model });
 
-  const rawSkip = cursor ? Number(cursor) : 0;
-  const skip = Number.isFinite(rawSkip) && rawSkip > 0 ? Math.floor(rawSkip) : 0;
+  const fetchFiltered: FetchFilteredPage | undefined =
+    opts?.fetchFiltered ??
+    (fetchPage === ml.knn
+      ? (vec, k, skip, includeIds) => ml.knn(vec, k, skip, undefined, undefined, includeIds)
+      : undefined);
+
+  const isPrefilterCursor = cursor?.startsWith("p:") ?? false;
+  if (fetchFiltered && tagChips.length > 0 && (!cursor || isPrefilterCursor)) {
+    const baseLimit = opts?.prefilterLimit ?? VECTOR_PREFILTER_LIMIT;
+    const prefilterIds = await resolvePrefilterIds({
+      sqlTokens,
+      where,
+      colorMatch,
+      colorSet,
+      excludeId,
+      limit: isPrefilterCursor ? baseLimit * 2 : baseLimit,
+    });
+    if (prefilterIds !== null) {
+      if (prefilterIds.length === 0) {
+        return { items: [], nextCursor: null, prevCursor: null };
+      }
+      const skip = isPrefilterCursor ? parseSkip(cursor!.slice(2)) : 0;
+      const batch = await fetchFiltered(q, pageSize + 1, skip, prefilterIds);
+      const filtered = excludeId ? batch.filter((h) => h.fileId !== excludeId) : batch;
+      const hasMore = filtered.length > pageSize;
+      const pageHits = filtered.slice(0, pageSize);
+      const summaries = await listByOrderedIds(pageHits.map((i) => i.fileId));
+      return {
+        items: summaries,
+        nextCursor: hasMore ? `p:${skip + pageHits.length}` : null,
+        prevCursor: null,
+      };
+    }
+  }
+
+  const skip = parseSkip(isPrefilterCursor ? cursor!.slice(2) : cursor);
   // Without tag/filter chips, avoid over-fetching 2000 kNN hits + 134KB json_each just to return 200.
-  const batchSize = tagChips.length === 0 ? Math.min(2000, Math.max(pageSize + 16, 64)) : 2000;
+  let batchSize = tagChips.length === 0 ? Math.min(2000, Math.max(pageSize + 16, 64)) : 2000;
   const items: Hit[] = [];
   let consumed = skip;
   while (items.length < pageSize) {
@@ -47,22 +141,29 @@ export async function vectorSearch(
       : batch.map((hit) => hit.fileId);
     const allowed = new Set<string>();
     if (prefilteredIds.length > 0) {
+      // CROSS JOIN forces SQLite to drive from the small json_each batch via File's PK
+      // instead of scanning json_each for every file matching a tag/path IN subquery.
       const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM File f JOIN json_each(?) j ON j.value = f.id WHERE ${where.text}`,
+        `SELECT f.id FROM json_each(?) j CROSS JOIN File f ON f.id = j.value WHERE (${where.text})`,
         JSON.stringify(prefilteredIds), ...where.params,
       );
       for (const r of rows) allowed.add(r.id);
     }
     let examined = 0;
+    let matchedInBatch = 0;
     for (const hit of batch) {
       examined++;
       if (excludeId && hit.fileId === excludeId) continue;
       if (!allowed.has(hit.fileId)) continue;
       items.push(hit);
+      matchedInBatch++;
       if (items.length >= pageSize) break;
     }
     consumed += examined;
     if (batch.length < batchSize) break;
+    if (tagChips.length > 0 && items.length < pageSize && matchedInBatch * 10 < batch.length) {
+      batchSize = Math.min(MAX_STREAM_BATCH, batchSize * 2);
+    }
   }
 
   const summaries = await listByOrderedIds(items.map((i) => i.fileId));
@@ -144,7 +245,17 @@ export async function suggestSearch(
   pageSize: number,
 ) {
   return withFallback(tagChips, cursor, pageSize, async () =>
-    vectorSearch(new Float32Array(0), tagChips, cursor, pageSize, null, (_vec, k, skip) =>
-      ml.suggestImagesViaEngine(tagName, { k, skip, excludeTag: tagName })),
+    vectorSearch(
+      new Float32Array(0),
+      tagChips,
+      cursor,
+      pageSize,
+      null,
+      (_vec, k, skip) => ml.suggestImagesViaEngine(tagName, { k, skip, excludeTag: tagName }),
+      {
+        fetchFiltered: (_vec, k, skip, includeIds) =>
+          ml.suggestImagesViaEngine(tagName, { k, skip, excludeTag: tagName, includeIds }),
+      },
+    ),
   );
 }

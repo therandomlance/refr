@@ -714,27 +714,58 @@ def fit_m5_model(
         m_parts.append(np.full(n_d, m_deny, dtype=np.float32))
         sw_parts.append(np.full(n_d, d_budget / n_d, dtype=np.float32))
 
-    X = torch.from_numpy(np.vstack(X_parts))
-    Y = torch.from_numpy(np.concatenate(y_parts))
-    MARG = torch.from_numpy(np.concatenate(m_parts))
-    SW = torch.from_numpy(np.concatenate(sw_parts))
+    X_np = np.vstack(X_parts).astype(np.float32, copy=False)
+    Y_np = np.concatenate(y_parts).astype(np.float64, copy=False)
+    MARG_np = np.concatenate(m_parts).astype(np.float64, copy=False)
+    SW_np = np.concatenate(sw_parts).astype(np.float64, copy=False)
 
     l2_eff = l2_lr * (2.0 if n_pos < 10 else 1.0)
-    w = torch.zeros(d, dtype=torch.float32, requires_grad=True)
-    b = torch.zeros(1, dtype=torch.float32, requires_grad=True)
-    opt = torch.optim.LBFGS([w, b], lr=1.0, max_iter=80, line_search_fn="strong_wolfe")
+    try:
+        from scipy.optimize import minimize
 
-    def closure():
-        opt.zero_grad()
-        logits = X @ w + b + MARG
-        loss = (SW * F.binary_cross_entropy_with_logits(logits, Y, reduction="none")).sum()
-        loss = loss + 0.5 * l2_eff * (w * w).sum()
-        loss.backward()
-        return loss
+        def obj_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+            w_f32 = params[:-1].astype(np.float32)
+            b_val = float(params[-1])
+            logits = (X_np @ w_f32).astype(np.float64) + b_val + MARG_np
+            # Numerically stable BCE with logits: max(z, 0) - z*y + log1p(exp(-|z|))
+            loss_vec = np.maximum(logits, 0.0) - logits * Y_np + np.log1p(np.exp(-np.abs(logits)))
+            loss = float(np.dot(SW_np, loss_vec) + 0.5 * l2_eff * np.dot(params[:-1], params[:-1]))
+            sig = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+            diff = ((sig - Y_np) * SW_np).astype(np.float32)
+            grad = np.empty(d + 1, dtype=np.float64)
+            grad[:-1] = (X_np.T @ diff).astype(np.float64) + l2_eff * params[:-1]
+            grad[-1] = float(diff.sum())
+            return loss, grad
 
-    with torch.enable_grad():
-        opt.step(closure)
-    return M5Model(w.detach().numpy().astype(np.float32), float(b.detach().item()), n_pos)
+        res = minimize(
+            obj_grad,
+            np.zeros(d + 1, dtype=np.float64),
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": 80},
+        )
+        return M5Model(res.x[:-1].astype(np.float32), float(res.x[-1]), n_pos)
+    except ImportError:
+        X = torch.from_numpy(X_np)
+        Y = torch.from_numpy(Y_np.astype(np.float32))
+        MARG = torch.from_numpy(MARG_np.astype(np.float32))
+        SW = torch.from_numpy(SW_np.astype(np.float32))
+
+        w = torch.zeros(d, dtype=torch.float32, requires_grad=True)
+        b = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+        opt = torch.optim.LBFGS([w, b], lr=1.0, max_iter=80, line_search_fn="strong_wolfe")
+
+        def closure():
+            opt.zero_grad()
+            logits = X @ w + b + MARG
+            loss = (SW * F.binary_cross_entropy_with_logits(logits, Y, reduction="none")).sum()
+            loss = loss + 0.5 * l2_eff * (w * w).sum()
+            loss.backward()
+            return loss
+
+        with torch.enable_grad():
+            opt.step(closure)
+        return M5Model(w.detach().numpy().astype(np.float32), float(b.detach().item()), n_pos)
 
 
 def score_m5_all(
@@ -1607,6 +1638,7 @@ class SuggestionEngine:
         self.geom_cache = GeometryCache()
         self.m5_cache = PerTagM5Cache()
         self.score_cache = TagScoreCache()
+        self.order_cache = TagScoreCache(max_entries=8)
         self.mtl = SharedMTLManager(shared_model_path, model_id, device)
         self.graph_cache = KnnGraphCache(knn_graph_path, model_id)
         # Bound concurrent heavy per-tag M5/Stage-2 fits so bursts of distinct
@@ -1748,41 +1780,115 @@ class SuggestionEngine:
 
         base_scores = self.score_cache.get_or_compute(score_key, _compute_base_scores)
 
-        # Apply include/exclude masks onto a fresh view without mutating cached base_scores
+        # Subset fast path (pre-filtered search or narrow scope): mask & sort only `cand_rows`
+        # instead of copying and argpartitioning the full catalog vector.
+        subset_rows: np.ndarray | None = None
         if include_ids is not None:
-            inc_rows = [index[fid] for fid in include_ids if fid in index]
-            if not inc_rows:
+            inc_list = [index[fid] for fid in include_ids if fid in index]
+            if not inc_list:
                 return []
-            mask = np.zeros(geom.n, dtype=bool)
-            mask[inc_rows] = True
-            scores = np.where(mask, base_scores, -np.inf).astype(np.float32)
+            subset_rows = np.array(inc_list, dtype=np.int64)
         elif scope_inc_rows is not None:
             if len(scope_inc_rows) == 0:
                 return []
-            mask = np.zeros(geom.n, dtype=bool)
-            mask[scope_inc_rows] = True
-            scores = np.where(mask, base_scores, -np.inf).astype(np.float32)
-        else:
-            scores = base_scores.copy()
+            subset_rows = scope_inc_rows
 
-        if len(mem.hidden_rows):
-            scores[mem.hidden_rows] = -np.inf
-        if eff_exclude_tag:
-            excl_tag_rows = mem.of(eff_exclude_tag)
-            if len(excl_tag_rows):
-                scores[excl_tag_rows] = -np.inf
-        if exclude_tags:
-            for ex_tag in exclude_tags:
-                excl_tag_rows = mem.of(ex_tag)
+        excl_id_rows = (
+            np.array(sorted({index[fid] for fid in exclude_ids if fid in index}), dtype=np.int64)
+            if exclude_ids
+            else np.zeros(0, dtype=np.int64)
+        )
+
+        if subset_rows is not None:
+            cand_mask = np.zeros(geom.n, dtype=bool)
+            cand_mask[subset_rows] = True
+            if len(mem.hidden_rows):
+                cand_mask[mem.hidden_rows] = False
+            if eff_exclude_tag:
+                excl_tag_rows = mem.of(eff_exclude_tag)
                 if len(excl_tag_rows):
-                    scores[excl_tag_rows] = -np.inf
-        if exclude_ids:
-            excl_rows = [index[fid] for fid in exclude_ids if fid in index]
-            if excl_rows:
-                scores[excl_rows] = -np.inf
-        if len(deny_rows):
-            scores[deny_rows] = -np.inf
+                    cand_mask[excl_tag_rows] = False
+            if exclude_tags:
+                for ex_tag in exclude_tags:
+                    excl_tag_rows = mem.of(ex_tag)
+                    if len(excl_tag_rows):
+                        cand_mask[excl_tag_rows] = False
+            if len(excl_id_rows):
+                cand_mask[excl_id_rows] = False
+            if len(deny_rows):
+                cand_mask[deny_rows] = False
 
+            cand_rows = np.flatnonzero(cand_mask)
+            if len(cand_rows) <= skip:
+                return []
+            sub_scores = base_scores[cand_rows]
+            finite_mask = np.isfinite(sub_scores)
+            if not bool(finite_mask.all()):
+                cand_rows = cand_rows[finite_mask]
+                sub_scores = sub_scores[finite_mask]
+            avail = len(cand_rows)
+            if avail <= skip:
+                return []
+            over = min(k + skip, avail)
+            idx = np.argpartition(-sub_scores, over - 1)[:over]
+            idx = idx[np.argsort(-sub_scores[idx])]
+            return [
+                {"fileId": ids[int(cand_rows[i])], "score": float(sub_scores[i])}
+                for i in idx[skip : k + skip]
+            ]
+
+        # Unrestricted catalog path: cache full descending order for deep pagination / streaming
+        # so multi-batch calls slice in O(k) instead of re-sorting growing (k + skip) prefixes.
+        def _masked_scores() -> np.ndarray:
+            s = base_scores.copy()
+            if len(mem.hidden_rows):
+                s[mem.hidden_rows] = -np.inf
+            if eff_exclude_tag:
+                excl_tag_rows = mem.of(eff_exclude_tag)
+                if len(excl_tag_rows):
+                    s[excl_tag_rows] = -np.inf
+            if exclude_tags:
+                for ex_tag in exclude_tags:
+                    excl_tag_rows = mem.of(ex_tag)
+                    if len(excl_tag_rows):
+                        s[excl_tag_rows] = -np.inf
+            if len(excl_id_rows):
+                s[excl_id_rows] = -np.inf
+            if len(deny_rows):
+                s[deny_rows] = -np.inf
+            return s
+
+        excl_tags_sorted = tuple(sorted(exclude_tags)) if exclude_tags else ()
+        order_key = (
+            score_key,
+            eff_exclude_tag,
+            _rows_hash(mem.of(eff_exclude_tag)) if eff_exclude_tag else b"",
+            excl_tags_sorted,
+            tuple(_rows_hash(mem.of(t)) for t in excl_tags_sorted),
+            _rows_hash(excl_id_rows),
+        )
+        with self.order_cache._lock:
+            cached_order = self.order_cache._cache.get(order_key)
+            if cached_order is not None:
+                self.order_cache._cache.move_to_end(order_key)
+
+        if cached_order is None and k + skip > 4096:
+            def _compute_order() -> np.ndarray:
+                s = _masked_scores()
+                valid = np.flatnonzero(np.isfinite(s))
+                if len(valid) == 0:
+                    return np.zeros(0, dtype=np.int32)
+                return valid[np.argsort(-s[valid])].astype(np.int32)
+
+            cached_order = self.order_cache.get_or_compute(order_key, _compute_order)
+
+        if cached_order is not None:
+            if len(cached_order) <= skip:
+                return []
+            page = cached_order[skip : k + skip]
+            return [{"fileId": ids[int(i)], "score": float(base_scores[int(i)])} for i in page]
+
+        scores = _masked_scores()
         avail = int(np.isfinite(scores).sum())
         if avail <= skip:
             return []

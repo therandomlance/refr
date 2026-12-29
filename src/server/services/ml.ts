@@ -852,6 +852,7 @@ export async function knn(
   skip = 0,
   excludeTag?: string,
   excludeIds?: string[],
+  includeIds?: string[],
 ): Promise<{ fileId: string; score: number }[]> {
   // near-duplicates hidden by the duplicate finder never surface as suggestions
   const hidden = await hiddenDuplicateIds();
@@ -862,6 +863,7 @@ export async function knn(
     skip,
     ...(excludeTag ? { excludeTag } : {}),
     ...(exclude?.length ? { excludeIds: exclude } : {}),
+    ...(includeIds !== undefined ? { includeIds } : {}),
   });
 }
 
