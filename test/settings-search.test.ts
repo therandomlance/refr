@@ -67,6 +67,7 @@ describe("settings search & highlighting", () => {
 
   it("resolves legacy and direct settings hash deep links", () => {
     expect(resolveSettingsHash("#services")).toEqual({ section: "ml", anchorId: undefined });
+    expect(resolveSettingsHash("#clip")).toEqual({ section: "ml", anchorId: undefined });
     expect(resolveSettingsHash("#workspace")).toEqual({ section: "appearance", anchorId: undefined });
     expect(resolveSettingsHash("#maintenance")).toEqual({ section: "backup", anchorId: "maintenance" });
     expect(resolveSettingsHash("#sessions")).toEqual({ section: "workflow", anchorId: "sessions" });
@@ -83,6 +84,12 @@ describe("settings search & highlighting", () => {
     expect(filterSettingsSections("folder matches").map((r) => r.section.id)).toEqual(["stats"]);
     expect(filterSettingsSections("tab order").map((r) => r.section.id)).toEqual(["navigation"]);
     expect(filterSettingsSections("export tags (json)").map((r) => r.section.id)).toEqual(["backup"]);
+
+    const mlMeta = SETTINGS_SECTIONS.find((s) => s.id === "ml");
+    expect(mlMeta?.label).toBe("CLIP");
+    expect(mlMeta?.title).toBe("Semantic Search, Suggestions, and Grouping (CLIP)");
+    expect(filterSettingsSections("maintenance").map((r) => r.section.id)).toEqual(["ml", "backup"]);
+    expect(filterSettingsSections("suggestions grouping").map((r) => r.section.id)).toEqual(["ml"]);
   });
 });
 

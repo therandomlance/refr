@@ -456,9 +456,7 @@ export default function SettingsPage() {
 
                 {activeSection === "ml" && (
                   <div className="settings-stack">
-                    <SettingsCard title="Semantic search (CLIP)">
-                      <MlControls ml={s.ml} />
-                    </SettingsCard>
+                    <MlControls ml={s.ml} />
                   </div>
                 )}
 
@@ -1527,97 +1525,58 @@ function MlControls({ ml }: { ml: MlSettings }) {
   const currentPreset = findModelPreset(ml.model, ml.pretrained);
   const currentTagOption = TAG_MODEL_OPTIONS.find((o) => o.value === ml.tagModel);
 
+  const disabledClass = ml.enabled ? "" : "opacity-50";
+
   return (
-    <div className="flex flex-col gap-3">
-      <label className="flex items-center gap-2 text-sm">
-        <input
-          type="checkbox"
-          checked={ml.enabled}
-          onChange={(e) => setEnabled.mutate({ enabled: e.target.checked })}
-        />
-        <span>
-          <Highlight text="Enable semantic features (downloads several GB on first run)" />
-        </span>
-      </label>
-      {ml.enabled && st && (
-        <div className="card rounded-lg p-3 text-xs">
-          <div className="kv">
-            <span><Highlight text="Status" /></span>
-            <b>{st.state}{st.error ? ` — ${st.error}` : ""}</b>
-          </div>
-          {st.device && (
-            <div className="kv">
-              <span><Highlight text="Device" /></span>
-              <b>{st.device}</b>
-            </div>
-          )}
-          {st.model && (
-            <div className="kv">
-              <span><Highlight text="Model" /></span>
-              <b>{st.model}</b>
-            </div>
-          )}
-          <div className="kv">
-            <span><Highlight text="Embedded" /></span>
-            <b>{st.embedded} / {st.total}</b>
-          </div>
-          {st.tags?.shared && (
-            <>
+    <>
+      <SettingsCard title="CLIP model">
+        <div className="flex flex-col gap-3">
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={ml.enabled}
+              onChange={(e) => setEnabled.mutate({ enabled: e.target.checked })}
+            />
+            <span>
+              <Highlight text="Enable semantic features (downloads several GB on first run)" />
+            </span>
+          </label>
+          {ml.enabled && st && (
+            <div className="card rounded-lg p-3 text-xs">
               <div className="kv">
-                <span><Highlight text="Suggestion model" /></span>
-                <b>
-                  {st.tags.shared.training
-                    ? "training…"
-                    : st.tags.shared.ready
-                      ? `${st.tags.shared.trainedTags} tags ready`
-                      : "warming up…"}
-                </b>
+                <span><Highlight text="Status" /></span>
+                <b>{st.state}{st.error ? ` — ${st.error}` : ""}</b>
               </div>
-              {st.tags.shared.error && (
-                <p className="mt-1 text-xs text-danger">{st.tags.shared.error}</p>
-              )}
-              {ml.tagModel === "graph" && (
+              {st.device && (
                 <div className="kv">
-                  <span><Highlight text="Neighbor graph" /></span>
-                  <b>
-                    {st.tags.shared.graphLoaded
-                      ? `${st.tags.shared.graphFiles.toLocaleString()} files loaded`
-                      : "not built yet — rebuild visual groups below"}
-                  </b>
+                  <span><Highlight text="Device" /></span>
+                  <b>{st.device}</b>
                 </div>
               )}
-            </>
-          )}
-          {vg && (
-            <div className="kv">
-              <span><Highlight text="Visual groups" /></span>
-              <b>
-                {vgJob?.running
-                  ? `building… ${vgJob.percent}%`
-                  : vg.built
-                    ? `${vg.groupCount.toLocaleString()} groups${vg.builtAt ? ` (${formatRelativeAge(vg.builtAt)}${vg.staleModel ? " · model changed" : vg.staleStrictness ? " · strictness changed" : vg.staleCount > 0 ? ` · ${vg.staleCount.toLocaleString()} changed` : ""})` : ""}`
-                    : "not built yet"}
-              </b>
+              {st.model && (
+                <div className="kv">
+                  <span><Highlight text="Model" /></span>
+                  <b>{st.model}</b>
+                </div>
+              )}
+              <div className="kv">
+                <span><Highlight text="Embedded" /></span>
+                <b>{st.embedded} / {st.total}</b>
+              </div>
+              {(st.state === "bootstrapping" || st.state === "starting") && st.log.length > 0 && (
+                <pre className="scroll-thin mt-2 max-h-32 overflow-y-auto text-[10px] text-fg-subtle">
+                  {st.log.slice(-8).join("\n")}
+                </pre>
+              )}
             </div>
           )}
-          {vgJob?.error && !vgJob.running && (
-            <p className="mt-1.5 text-xs text-danger">{vgJob.error}</p>
-          )}
-          {(st.state === "bootstrapping" || st.state === "starting") && st.log.length > 0 && (
-            <pre className="scroll-thin mt-2 max-h-32 overflow-y-auto text-[10px] text-fg-subtle">
-              {st.log.slice(-8).join("\n")}
-            </pre>
-          )}
-        </div>
-      )}
-      {ml.enabled && (
-        <>
-          <div className="flex flex-col gap-1">
+          <div className={`flex flex-col gap-1 ${disabledClass}`}>
             <label className="flex flex-wrap items-center gap-2 text-sm">
-              <span><Highlight text="CLIP model" /></span>
+              <span><Highlight text="Embedding model" /></span>
               <select
                 className="input w-full max-w-full min-w-0 sm:w-auto"
                 title="Drop-in open_clip embedding model; switching restarts the sidecar and re-embeds in the background"
+                disabled={!ml.enabled}
                 value={currentPresetKey}
                 onChange={(e) => {
                   const next = ML_MODEL_PRESETS.find((p) => modelPresetKey(p.model, p.pretrained) === e.target.value);
@@ -1641,18 +1600,52 @@ function MlControls({ ml }: { ml: MlSettings }) {
                 })}
               </select>
             </label>
+            <SelectOptionMatches options={ML_MODEL_PRESETS.map((p) => p.label)} />
             {currentPreset && (
               <p className="text-xs text-fg-subtle">
                 <Highlight text={currentPreset.note} />
               </p>
             )}
           </div>
-          <div className="flex flex-col gap-1">
+        </div>
+      </SettingsCard>
+
+      <SettingsCard title="Suggestions">
+        <div className="flex flex-col gap-3">
+          {ml.enabled && st?.tags?.shared && (
+            <div className="card rounded-lg p-3 text-xs">
+              <div className="kv">
+                <span><Highlight text="Suggestion model" /></span>
+                <b>
+                  {st.tags.shared.training
+                    ? "training…"
+                    : st.tags.shared.ready
+                      ? `${st.tags.shared.trainedTags} tags ready`
+                      : "warming up…"}
+                </b>
+              </div>
+              {st.tags.shared.error && (
+                <p className="mt-1 text-xs text-danger">{st.tags.shared.error}</p>
+              )}
+              {ml.tagModel === "graph" && (
+                <div className="kv">
+                  <span><Highlight text="Neighbor graph" /></span>
+                  <b>
+                    {st.tags.shared.graphLoaded
+                      ? `${st.tags.shared.graphFiles.toLocaleString()} files loaded`
+                      : "not built yet — build visual groups in Maintenance below"}
+                  </b>
+                </div>
+              )}
+            </div>
+          )}
+          <div className={`flex flex-col gap-1 ${disabledClass}`}>
             <label className="flex flex-wrap items-center gap-2 text-sm">
               <span><Highlight text="Suggestion mode" /></span>
               <select
                 className="input w-full max-w-full min-w-0 sm:w-auto"
                 title="Controls how suggested images and tags are ranked"
+                disabled={!ml.enabled}
                 value={ml.tagModel}
                 onChange={(e) =>
                   patch.mutate(
@@ -1668,23 +1661,49 @@ function MlControls({ ml }: { ml: MlSettings }) {
                 ))}
               </select>
             </label>
+            <SelectOptionMatches options={TAG_MODEL_OPTIONS.map((opt) => opt.label)} />
             {currentTagOption && (
               <p className="text-xs text-fg-subtle">
                 <Highlight text={currentTagOption.description} />
               </p>
             )}
-            {ml.tagModel === "graph" && st?.tags?.shared && !st.tags.shared.graphLoaded && (
+            {ml.enabled && ml.tagModel === "graph" && st?.tags?.shared && !st.tags.shared.graphLoaded && (
               <p className="text-xs text-fg-subtle">
-                Neighbor graph is exported automatically when you build or rebuild Visual groups below; until then, this falls back to the base model.
+                Neighbor graph is exported automatically when you build or rebuild Visual groups in Maintenance below; until then, this falls back to the base model.
               </p>
             )}
           </div>
-          <div className="flex flex-col gap-1">
+        </div>
+      </SettingsCard>
+
+      <SettingsCard title="Visual Grouping">
+        <div className="flex flex-col gap-3">
+          {ml.enabled && (Boolean(vg) || Boolean(vgJob?.error && !vgJob.running)) && (
+            <div className="card rounded-lg p-3 text-xs">
+              {vg && (
+                <div className="kv">
+                  <span><Highlight text="Visual groups" /></span>
+                  <b>
+                    {vgJob?.running
+                      ? `building… ${vgJob.percent}%`
+                      : vg.built
+                        ? `${vg.groupCount.toLocaleString()} groups${vg.builtAt ? ` (${formatRelativeAge(vg.builtAt)}${vg.staleModel ? " · model changed" : vg.staleStrictness ? " · strictness changed" : vg.staleCount > 0 ? ` · ${vg.staleCount.toLocaleString()} changed` : ""})` : ""}`
+                        : "not built yet"}
+                  </b>
+                </div>
+              )}
+              {vgJob?.error && !vgJob.running && (
+                <p className="mt-1.5 text-xs text-danger">{vgJob.error}</p>
+              )}
+            </div>
+          )}
+          <div className={`flex flex-col gap-1 ${disabledClass}`}>
             <label className="flex flex-wrap items-center gap-2 text-sm">
-              <span><Highlight text="Visual grouping" /></span>
+              <span><Highlight text="Strictness" /></span>
               <select
                 className="input w-full max-w-full min-w-0 sm:w-auto"
                 title="Controls how strictly images are grouped in Browse → Visual and Search"
+                disabled={!ml.enabled}
                 value={ml.clusterStrictness}
                 onChange={(e) =>
                   patch.mutate(
@@ -1711,9 +1730,10 @@ function MlControls({ ml }: { ml: MlSettings }) {
               ]}
             />
           </div>
-          <label className="flex items-center gap-2 text-sm">
+          <label className={`flex items-center gap-2 text-sm ${disabledClass}`}>
             <input
               type="checkbox"
+              disabled={!ml.enabled}
               checked={ml.autoCluster}
               onChange={(e) => patch.mutate({ ml: { autoCluster: e.target.checked } })}
             />
@@ -1721,26 +1741,64 @@ function MlControls({ ml }: { ml: MlSettings }) {
               <Highlight text="Refresh visual groups after nightly scan" />
             </span>
           </label>
-          <div className="flex flex-wrap gap-2">
-            <button className="btn" onClick={() => setReembedConfirm(true)}>
-              <Highlight text="Re-embed all" />
+        </div>
+      </SettingsCard>
+
+      <SettingsCard title="Maintenance">
+        <div className={`maintenance-panel ${disabledClass}`}>
+          <div className="maintenance-row">
+            <div>
+              <div className="text-sm font-medium text-fg">
+                <Highlight text="Re-embed all" />
+              </div>
+              <div className="text-xs text-fg-subtle">
+                <Highlight text="Drops all embeddings and regenerates them in the background. Required after changing models." />
+              </div>
+            </div>
+            <button
+              className="btn sm"
+              disabled={!ml.enabled || reembed.isPending}
+              onClick={() => setReembedConfirm(true)}
+            >
+              <Highlight text="Re-embed" />
             </button>
-            {vgJob?.running ? (
-              <button className="btn danger" disabled={cancelGroups.isPending} onClick={() => cancelGroups.mutate()}>
-                Cancel grouping
+          </div>
+          <div className="maintenance-row">
+            <div>
+              <div className="text-sm font-medium text-fg">
+                <Highlight text={vg?.built ? "Rebuild visual groups" : "Build visual groups"} />
+              </div>
+              <div className="text-xs text-fg-subtle">
+                {ml.enabled && vgJob?.running ? (
+                  `${vgJob.percent}% — ${vgJob.message ?? "building…"}`
+                ) : ml.enabled && (vg?.currentModelEmbedded ?? 0) < 4 ? (
+                  "Requires at least 4 embedded images for the active model"
+                ) : (
+                  <Highlight text="Recomputes visual groups and refreshes the neighbor graph from current embeddings" />
+                )}
+              </div>
+            </div>
+            {ml.enabled && vgJob?.running ? (
+              <button
+                className="btn danger sm"
+                disabled={cancelGroups.isPending}
+                onClick={() => cancelGroups.mutate()}
+              >
+                Cancel
               </button>
             ) : (
               <button
-                className="btn"
-                disabled={rebuildGroups.isPending || (vg?.currentModelEmbedded ?? 0) < 4}
+                className="btn sm"
+                disabled={!ml.enabled || rebuildGroups.isPending || (vg?.currentModelEmbedded ?? 0) < 4}
                 onClick={() => rebuildGroups.mutate()}
               >
-                <Highlight text={vg?.built ? "Rebuild visual groups" : "Build visual groups"} />
+                <Highlight text={vg?.built ? "Rebuild" : "Build"} />
               </button>
             )}
           </div>
-        </>
-      )}
+        </div>
+      </SettingsCard>
+
       {reembedConfirm && (
         <ConfirmDialog
           title="Re-embed all"
@@ -1771,7 +1829,7 @@ function MlControls({ ml }: { ml: MlSettings }) {
           onClose={() => setPendingPreset(null)}
         />
       )}
-    </div>
+    </>
   );
 }
 
