@@ -175,25 +175,25 @@ export default function SearchPage() {
     [visualTreeQ.data?.nodes],
   );
 
-  const addChip = useCallback(
-    (raw: string, suggestion?: string) => {
+  const applyChipToken = useCallback(
+    (token: Token) => {
       const idx = editingIndexRef.current;
-      const apply = (ts: Token[], token: Token) => {
+      setEditingIndex(null);
+      setColorPickerOpen(false);
+      applyTokens((ts) => {
         if (idx !== null && idx >= 0 && idx < ts.length) {
           if (isVectorToken(token) && ts.some((x, j) => j !== idx && isVectorToken(x))) return ts;
           return ts.map((x, j) => (j === idx ? token : x));
         }
         if (isVectorToken(token) && ts.some(isVectorToken)) return ts;
         return [...ts, token];
-      };
-      if (raw.startsWith('"')) {
-        const value = raw.replace(/^"+/, "").replace(/"$/, "").trim();
-        if (!value) return;
-        setEditingIndex(null);
-        setColorPickerOpen(false);
-        applyTokens((ts) => apply(ts, { kind: "text", tag: value, negate: false, exact: false, or: false, wildcard: false }));
-        return;
-      }
+      });
+    },
+    [applyTokens],
+  );
+
+  const addChip = useCallback(
+    (raw: string, suggestion?: string) => {
       if (/^[-~=]*color:$/i.test(raw.trim())) {
         const mods = /^[-~=]*/.exec(raw.trim())?.[0] ?? "";
         setExactColor(mods.includes("="));
@@ -203,12 +203,24 @@ export default function SearchPage() {
       }
       const token = commitToken(raw, suggestion);
       if (!token) return;
-      setEditingIndex(null);
-      setColorPickerOpen(false);
-      applyTokens((ts) => apply(ts, token));
+      applyChipToken(token);
     },
-    [applyTokens],
+    [applyChipToken],
   );
+
+  const addSemanticChip = useCallback(
+    (text: string) => {
+      const value = text.trim();
+      if (!value) return;
+      applyChipToken({ kind: "text", tag: value, negate: false, exact: false, or: false, wildcard: false });
+    },
+    [applyChipToken],
+  );
+
+  const editingSemantic = editingIndex !== null && tokens[editingIndex]?.kind === "text";
+  const canSemantic =
+    mlStatus.data?.state === "ready" &&
+    (!hasVectorChip || (editingIndex !== null && tokens[editingIndex] !== undefined && isVectorToken(tokens[editingIndex])));
 
   const commitColorChip = useCallback(
     (colors: string[]) => {
@@ -280,7 +292,7 @@ export default function SearchPage() {
     setColorPickerOpen(false);
     setPickerColors([]);
     setEditingIndex(i);
-    const text = t.kind === "text" ? `"${t.tag}` : serializeQuery([t]);
+    const text = t.kind === "text" ? t.tag : serializeQuery([t]);
     setSeed({ text, key: Date.now() });
   };
 
@@ -421,15 +433,18 @@ export default function SearchPage() {
                     ? "Search tags, color:, path:…"
                     : "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:, path:, w>2000, added:7d)"
                   : editingIndex !== null
-                    ? "Edit filter… (Enter to apply, Esc to cancel)"
+                    ? editingSemantic
+                      ? "Edit semantic search… (Enter to apply, Esc to cancel)"
+                      : "Edit filter… (Enter to apply, Esc to cancel)"
                     : ""
               }
               onCommit={addChip}
+              onCommitSemantic={canSemantic ? addSemanticChip : undefined}
+              preferSemantic={editingSemantic}
               onRawChange={handleSearchRawChange}
               onEscape={editingIndex !== null ? cancelChipEdit : undefined}
               keywords={KEYWORD_NAMES}
               keywordHints={KEYWORD_HINTS}
-              semanticFallback={mlStatus.data?.state === "ready" && (!hasVectorChip || (editingIndex !== null && tokens[editingIndex] !== undefined && isVectorToken(tokens[editingIndex])))}
               pathAutocomplete
               suggestAutocomplete
               colorAutocomplete

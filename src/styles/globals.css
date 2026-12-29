@@ -1587,6 +1587,10 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 }
 .ctx-hint { margin-left: auto; padding-left: 16px; font: inherit; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--fg-subtle); background: none; }
 .ctxmenu hr { border: 0; border-top: 1px solid var(--line-subtle); margin: 5px 4px; }
+.taginput-menu { display: flex; flex-direction: column; overflow: hidden; }
+.taginput-menu-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.taginput-semantic-footer { flex: none; }
+.taginput-semantic-footer.divided { border-top: 1px solid var(--line-subtle); margin-top: 4px; padding-top: 4px; }
 @media (hover: none) {
   .ctx-hint { display: none; }
 }

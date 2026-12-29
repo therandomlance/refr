@@ -38,7 +38,7 @@ describe("query grammar", () => {
     // typed text (no row picked) is one chip too — not split on spaces
     expect(commitToken("-" + tag)).toMatchObject({ tag, negate: true });
     expect(commitToken(" =path:refs/My Folder ")).toMatchObject({ tag: "path:refs/My Folder", exact: true });
-    expect(commitToken('"red car"')).toMatchObject({ kind: "text", tag: "red car" });
+    expect(commitToken('"red car"')).toMatchObject({ kind: "tag", tag: '"red car"' });
     expect(commitToken("-")).toBeNull();
   });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyModifiers, defaultHighlight, keywordRowsFor, resolveEnter } from "refr/lib/tag-input-pick";
+import { applyModifiers, canShowSemantic, defaultHighlight, keywordRowsFor, resolveEnter } from "refr/lib/tag-input-pick";
 import { matchRank } from "refr/lib/match";
 
 const base = {
@@ -44,8 +44,33 @@ describe("resolveEnter", () => {
     expect(resolveEnter({ ...base, open: false, raw: "", debounced: "", rows: [] })).toEqual({ kind: "none" });
   });
 
-  it("selects the semantic fallback row", () => {
+  it("selects the semantic row when highlighted or via Shift+Enter", () => {
     expect(resolveEnter({ ...base, raw: "red car", debounced: "red car", rows: [], showSemantic: true }))
+      .toEqual({ kind: "semantic" });
+    // Shift+Enter forces semantic even when an exact tag is highlighted, stale, pending, or closed
+    expect(resolveEnter({ ...base, raw: "sunset", debounced: "sunset", rows: [{ name: "sunset" }], highlight: 0, showSemantic: true, shiftKey: true }))
+      .toEqual({ kind: "semantic" });
+    expect(resolveEnter({ ...base, raw: "sunset", debounced: "sun", rows: [{ name: "sunset" }], highlight: 0, showSemantic: true, shiftKey: true }))
+      .toEqual({ kind: "semantic" });
+    expect(resolveEnter({ ...base, raw: "sunset", debounced: "sunset", open: false, rows: [{ name: "sunset" }], highlight: 0, showSemantic: true, shiftKey: true }))
+      .toEqual({ kind: "semantic" });
+    // Shift+Enter falls back to normal Enter when semantic isn't eligible
+    expect(resolveEnter({ ...base, raw: "-sunset", debounced: "sunset", rows: [{ name: "sunset" }], highlight: 0, showSemantic: false, shiftKey: true }))
+      .toEqual({ kind: "pick", name: "sunset" });
+  });
+
+  it("keeps editing a semantic chip semantic unless a tag row is navigated to", () => {
+    const rows = [{ name: "sunset" }, { name: "sunset/beach" }];
+    expect(resolveEnter({ ...base, raw: "sunset", debounced: "sunset", rows, highlight: 2, showSemantic: true, preferSemantic: true }))
+      .toEqual({ kind: "semantic" });
+    expect(resolveEnter({ ...base, raw: "sunset glow", debounced: "sunset", rows, highlight: 2, showSemantic: true, preferSemantic: true }))
+      .toEqual({ kind: "semantic" });
+    expect(resolveEnter({ ...base, raw: "sunset", debounced: "sunset", rows, highlight: 0, showSemantic: true, preferSemantic: true, navigated: true }))
+      .toEqual({ kind: "pick", name: "sunset" });
+  });
+
+  it("allows an explicit semantic pick even while tag rows are stale", () => {
+    expect(resolveEnter({ ...base, raw: "sunsets", debounced: "sunset", rows: [{ name: "sunset" }], highlight: 1, showSemantic: true, navigated: true }))
       .toEqual({ kind: "semantic" });
   });
 
@@ -133,6 +158,13 @@ describe("default highlight (match-aware)", () => {
     expect(defaultHighlight({ rows: [{ name: "path:refs/bold" }], typed: "path:ol", pending: false, showSemantic: false })).toBe(-1);
   });
 
+  it("highlights exact/strong tags over semantic, and falls through to semantic when only weak matches exist", () => {
+    expect(defaultHighlight({ rows: [{ name: "sunset" }, { name: "sunset/beach" }], typed: "sunset", pending: false, showSemantic: true })).toBe(0);
+    expect(defaultHighlight({ rows: [{ name: "tired" }], typed: "red", pending: false, showSemantic: true })).toBe(1);
+    expect(defaultHighlight({ rows: [{ name: "sunset" }], typed: "sunset", pending: false, showSemantic: true, preferSemantic: true })).toBe(1);
+    expect(defaultHighlight({ rows: [{ name: "sunset" }], typed: "sunset", pending: true, showSemantic: true, preferSemantic: true })).toBe(1);
+  });
+
   it("highlights nothing while results load; the semantic row when it's alone", () => {
     expect(defaultHighlight({ rows: [{ name: "type:image" }], typed: "image", pending: true, showSemantic: false })).toBe(-1);
     expect(defaultHighlight({ rows: [], typed: "red car", pending: false, showSemantic: true })).toBe(0);
@@ -144,6 +176,27 @@ describe("default highlight (match-aware)", () => {
       .toEqual({ kind: "literal", value: "image" });
     expect(resolveEnter({ ...base, raw: "image", debounced: "image", rows, pending: true, navigated: true }))
       .toEqual({ kind: "pick", name: "type:image" });
+  });
+});
+
+describe("canShowSemantic", () => {
+  const keywords = ["fav", "tagged:no", "orient:portrait", "filetype:image"];
+
+  it("allows regular terms even when tags may match, and hides for modifiers, wildcards, modes, and keywords", () => {
+    expect(canShowSemantic({ enabled: true, raw: "sunset", modeActive: false, keywords })).toBe(true);
+    expect(canShowSemantic({ enabled: true, raw: "red car", modeActive: false, keywords })).toBe(true);
+    expect(canShowSemantic({ enabled: false, raw: "sunset", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "   ", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "-sunset", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "~sunset", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "=sunset", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "sun*", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "path:refs", modeActive: true, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "color:", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "color:#ff0000", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "w>2000", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "tagged:no", modeActive: false, keywords })).toBe(false);
+    expect(canShowSemantic({ enabled: true, raw: "orient:", modeActive: false, keywords })).toBe(false);
   });
 });
 

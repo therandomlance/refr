@@ -3,8 +3,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
 import { isTypingTarget, overlayOpen } from "refr/lib/keyboard";
-import { applyModifiers, defaultHighlight, isFillRow, keywordRowsFor, resolveEnter, stripModifiers } from "refr/lib/tag-input-pick";
-import { expandFiletypeExt, parseValueKeyword } from "refr/lib/keywords";
+import { applyModifiers, canShowSemantic, defaultHighlight, isFillRow, keywordRowsFor, resolveEnter, stripModifiers } from "refr/lib/tag-input-pick";
+import { expandFiletypeExt } from "refr/lib/keywords";
 
 /**
  * Autocomplete tag input (§10.3). Debounced 150ms, keyboard navigable,
@@ -17,7 +17,8 @@ export function TagInput({
   onEmptyArrow,
   onRawChange,
   onEscape,
-  semanticFallback = false,
+  onCommitSemantic,
+  preferSemantic = false,
   keywords = [],
   keywordHints = [],
   autoFocus = false,
@@ -39,8 +40,10 @@ export function TagInput({
   onRawChange?: (raw: string) => void;
   /** called on Escape when the autocomplete dropdown is already closed (or suppressed) */
   onEscape?: () => void;
-  /** when true and no tag matches, last row is "Semantic: '<input>'" */
-  semanticFallback?: boolean;
+  /** when provided, shows a pinned "Semantic: '<input>'" option and enables Shift+Enter */
+  onCommitSemantic?: (text: string) => void;
+  /** when true (e.g. editing an existing semantic chip), defaults highlight/Enter to the semantic row */
+  preferSemantic?: boolean;
   /** metadata keywords (e.g. search's `tagged:no`) offered as suggestions */
   keywords?: readonly string[];
   /** value-keyword prefixes (`w>`, `added:`…) offered as fill rows once typing starts toward them */
@@ -156,7 +159,21 @@ export function TagInput({
     ...keywordRows,
     ...filetypeRows,
   ];
-  const showSemantic = semanticFallback && !pathMode && !suggestMode && !filetypeMode && raw.trim().length > 0 && !parseValueKeyword(debounced) && rows.length === 0 && suggestions.isFetched;
+  const rawTrimmed = raw.trim();
+  const rawLower = rawTrimmed.toLowerCase();
+  const modeActive =
+    pathMode ||
+    suggestMode ||
+    filetypeMode ||
+    (pathAutocomplete && rawLower.startsWith("path:")) ||
+    (suggestAutocomplete && rawLower.startsWith("suggest:")) ||
+    (hasFiletypeKeywords && rawLower.startsWith("filetype:"));
+  const showSemantic = canShowSemantic({
+    enabled: Boolean(onCommitSemantic),
+    raw,
+    modeActive,
+    keywords,
+  });
   const rowCount = rows.length + (showSemantic ? 1 : 0);
   // server rows for the current term not back yet (keyword rows show instantly)
   const pending = (tagsEnabled && !suggestions.isFetched) || (pathMode && !pathSuggestions.isFetched) || (filetypeMode && !filetypeSuggestions.isFetched);
@@ -165,8 +182,8 @@ export function TagInput({
 
   // exact row (so Enter on a full tag name — e.g. a chip put back for editing —
   // doesn't pick a longer descendant), else the first prefix/segment match, else
-  // nothing: Enter then commits exactly what was typed
-  const initial = defaultHighlight({ rows, typed: debounced, pending, showSemantic });
+  // semantic row (when eligible), else nothing
+  const initial = defaultHighlight({ rows, typed: debounced, pending, showSemantic, preferSemantic });
   useEffect(() => {
     setHighlight(initial);
     setNavigated(false);
@@ -225,8 +242,14 @@ export function TagInput({
   };
 
   const commitSemantic = () => {
-    // quote-prefixed — the caller's parser turns this into a text chip
-    commit(`"${stripModifiers(raw)}"`);
+    const value = raw.trim();
+    if (!value || !onCommitSemantic) return;
+    const left = keepOnCommit ? value : "";
+    setRaw(left);
+    setDebounced(stripModifiers(left));
+    setOpen(false);
+    onRawChange?.(left);
+    onCommitSemantic(value);
   };
 
   // selecting a fill-row keyword ("suggest:" / "path:" / "filetype:"…) fills the
@@ -279,8 +302,8 @@ export function TagInput({
       const maxHeight = Math.max(120, Math.min(280, openUp ? spaceAbove : spaceBelow));
       setDropStyle(
         openUp
-          ? { position: "fixed", left, width, bottom: window.innerHeight - r.top + 4, maxHeight, overflowY: "auto", zIndex: 110 }
-          : { position: "fixed", left, width, top: r.bottom + 4, maxHeight, overflowY: "auto", zIndex: 110 },
+          ? { position: "fixed", left, width, bottom: window.innerHeight - r.top + 4, maxHeight, zIndex: 110 }
+          : { position: "fixed", left, width, top: r.bottom + 4, maxHeight, zIndex: 110 },
       );
     };
     update();
@@ -323,14 +346,18 @@ export function TagInput({
             // after Esc, the first arrow just brings the list back
             if (!open) { setOpen(true); return; }
             if (rowCount === 0) return;
-            setHighlight((h) => (e.key === "ArrowDown" ? Math.min(h + 1, rowCount - 1) : Math.max(h - 1, 0)));
+            setHighlight((h) =>
+              e.key === "ArrowDown"
+                ? (h < 0 || h >= rowCount - 1 ? 0 : h + 1)
+                : (h <= 0 ? rowCount - 1 : h - 1),
+            );
             setNavigated(true);
           }
           else if (e.key === "Tab" && open && rows.length > 0 && (stale || pending)) {
             // rows describe an older prefix — don't overwrite newer typing
             e.preventDefault();
           }
-          else if (e.key === "Tab" && open && (rows[highlight] ?? rows[0])) {
+          else if (e.key === "Tab" && open && highlight !== rows.length && (rows[highlight] ?? rows[0])) {
             e.preventDefault();
             const picked = (rows[highlight] ?? rows[0])!.name;
             const filled = applyModifiers(raw, picked);
@@ -350,7 +377,18 @@ export function TagInput({
           else if (e.key === "Enter") {
             e.preventDefault();
             if (suppressDropdown && isFillRow(stripModifiers(raw).toLowerCase())) return;
-            const action = resolveEnter({ raw, debounced, open: dropdownVisible, rows, highlight, showSemantic, navigated, pending });
+            const action = resolveEnter({
+              raw,
+              debounced,
+              open: dropdownVisible,
+              rows,
+              highlight,
+              showSemantic,
+              navigated,
+              pending,
+              shiftKey: e.shiftKey,
+              preferSemantic,
+            });
             if (action.kind === "none") onEmptyEnter?.();
             else if (action.kind === "literal") commit(action.value);
             else if (action.kind === "semantic") commitSemantic();
@@ -367,41 +405,49 @@ export function TagInput({
           ref={listRef}
           id={listId}
           role="listbox"
-          className="ctxmenu"
-          style={dropStyle ?? { position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, maxHeight: 280, overflowY: "auto" }}
+          className="ctxmenu taginput-menu"
+          style={dropStyle ?? { position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, maxHeight: 280 }}
         >
-          {rows.map((r, i) => (
-            <button
-              key={r.name}
-              id={`${listId}-${i}`}
-              data-row={i}
-              role="option"
-              aria-selected={i === highlight}
-              tabIndex={-1}
-              style={i === highlight ? { background: "var(--accent-soft)" } : undefined}
-              // keep focus in the input so typing continues after a click
-              onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => { setHighlight(i); setNavigated(true); }}
-              onClick={() => choose(r.name)}
-            >
-              {r.alias && <span className="text-fg-subtle">{r.alias} →</span>}
-              {r.name} {r.count != null && <span className="text-fg-subtle ml-auto">{r.count}</span>}
-            </button>
-          ))}
+          {rows.length > 0 && (
+            <div className="taginput-menu-list">
+              {rows.map((r, i) => (
+                <button
+                  key={r.name}
+                  id={`${listId}-${i}`}
+                  data-row={i}
+                  role="option"
+                  aria-selected={i === highlight}
+                  tabIndex={-1}
+                  style={i === highlight ? { background: "var(--accent-soft)" } : undefined}
+                  // keep focus in the input so typing continues after a click
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => { setHighlight(i); setNavigated(true); }}
+                  onClick={() => choose(r.name)}
+                >
+                  {r.alias && <span className="text-fg-subtle">{r.alias} →</span>}
+                  {r.name} {r.count != null && <span className="text-fg-subtle ml-auto">{r.count}</span>}
+                </button>
+              ))}
+            </div>
+          )}
           {showSemantic && (
-            <button
-              id={`${listId}-${rows.length}`}
-              data-row={rows.length}
-              role="option"
-              aria-selected={highlight === rows.length}
-              tabIndex={-1}
-              style={highlight === rows.length ? { background: "var(--accent-soft)" } : undefined}
-              onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => { setHighlight(rows.length); setNavigated(true); }}
-              onClick={commitSemantic}
-            >
-              Semantic: &lsquo;{stripModifiers(raw)}&rsquo;
-            </button>
+            <div className={`taginput-semantic-footer${rows.length > 0 ? " divided" : ""}`}>
+              <button
+                id={`${listId}-${rows.length}`}
+                data-row={rows.length}
+                role="option"
+                aria-selected={highlight === rows.length}
+                tabIndex={-1}
+                style={highlight === rows.length ? { background: "var(--accent-soft)" } : undefined}
+                onMouseDown={(e) => e.preventDefault()}
+                onMouseEnter={() => { setHighlight(rows.length); setNavigated(true); }}
+                onClick={commitSemantic}
+              >
+                <span className="shrink-0 text-fg-muted" aria-hidden="true">⌕</span>
+                <span className="min-w-0 truncate">Semantic: &lsquo;{rawTrimmed}&rsquo;</span>
+                <kbd className="ctx-hint">⇧↵</kbd>
+              </button>
+            </div>
           )}
         </div>
       )}

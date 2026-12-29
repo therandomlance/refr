@@ -59,27 +59,56 @@ export function rowMatches(row: { name: string; alias?: string }, typed: string)
   return isStrongMatch(name, term) || (row.alias !== undefined && isStrongMatch(row.alias, typed));
 }
 
-/** Initial highlight once rows describe `typed`: the exact row, else the first
- *  strong match, else the semantic fallback (when it's the only row), else none
- *  (-1 → Enter commits the typed text). While results are still loading nothing
- *  is highlighted, so a keyword row can't be picked before tag rows arrive. */
+/** Whether the current typed input is eligible for a semantic text search row. */
+export function canShowSemantic({
+  enabled,
+  raw,
+  modeActive,
+  keywords,
+}: {
+  enabled: boolean;
+  raw: string;
+  /** true when inside path:, suggest:, or filetype: completion mode */
+  modeActive: boolean;
+  keywords: readonly string[];
+}): boolean {
+  if (!enabled || modeActive) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  // Tag modifiers (-not, ~or, =exact) and wildcards don't apply to semantic text chips
+  if (/^[-~=]/.test(trimmed) || trimmed.includes("*")) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("color:") || isFillRow(lower)) return false;
+  if (parseValueKeyword(trimmed)) return false;
+  if (keywords.some((k) => k.includes(":") && k.toLowerCase() === lower)) return false;
+  return true;
+}
+
+/** Initial highlight once rows describe `typed`: the semantic row when editing an
+ *  existing semantic chip, else the exact row, else the first strong match, else
+ *  the semantic row (when eligible), else none (-1 → Enter commits the typed text).
+ *  While results are still loading nothing is highlighted (unless editing a
+ *  semantic chip), so a keyword or semantic row can't beat pending tag rows. */
 export function defaultHighlight({
   rows,
   typed,
   pending,
   showSemantic,
+  preferSemantic = false,
 }: {
   rows: readonly { name: string; alias?: string }[];
   typed: string;
   pending: boolean;
   showSemantic: boolean;
+  preferSemantic?: boolean;
 }): number {
+  if (preferSemantic && showSemantic) return rows.length;
   if (pending) return -1;
   const exact = rows.findIndex((r) => r.name.toLowerCase() === typed.toLowerCase());
   if (exact >= 0) return exact;
   const strong = rows.findIndex((r) => rowMatches(r, typed));
   if (strong >= 0) return strong;
-  return rows.length === 0 && showSemantic ? 0 : -1;
+  return showSemantic ? rows.length : -1;
 }
 
 export type EnterAction =
@@ -98,6 +127,8 @@ export function resolveEnter({
   showSemantic,
   navigated,
   pending = false,
+  shiftKey = false,
+  preferSemantic = false,
 }: {
   raw: string;
   /** the (debounced) term the visible rows were built from */
@@ -110,20 +141,33 @@ export function resolveEnter({
   navigated: boolean;
   /** server results for the current term haven't arrived yet */
   pending?: boolean;
+  /** Shift+Enter forces a semantic search whenever eligible */
+  shiftKey?: boolean;
+  /** true while editing an existing semantic chip */
+  preferSemantic?: boolean;
 }): EnterAction {
   const typed = raw.trim();
+  if (shiftKey && showSemantic && typed) return { kind: "semantic" };
   const literal: EnterAction = typed ? { kind: "literal", value: typed } : { kind: "none" };
-  // dropdown closed (Esc / outside click) → exactly what was typed
-  if (!open) return literal;
-  // rows still describe an older prefix → never let a stale row win
-  if (stripModifiers(raw) !== debounced) return literal;
+  // dropdown closed (Esc / outside click) → keep semantic when editing one, else literal
+  if (!open) return preferSemantic && showSemantic && typed ? { kind: "semantic" } : literal;
+  // rows still describe an older prefix → never let a stale tag row win
+  // (the semantic row always reflects live `raw`, so picking it stays valid)
+  if (stripModifiers(raw) !== debounced) {
+    if (showSemantic && typed && ((navigated && highlight === rows.length) || (preferSemantic && !navigated))) {
+      return { kind: "semantic" };
+    }
+    return literal;
+  }
   // tag/path rows not back yet → the visible rows are incomplete (keywords only)
-  if (pending && !navigated) return literal;
+  if (pending && !navigated) {
+    return preferSemantic && showSemantic && typed ? { kind: "semantic" } : literal;
+  }
   if (!navigated) {
     // bare Enter on an empty box shouldn't fill a keyword row
     if (!typed) return { kind: "none" };
     // keep a typed wildcard / complete value keyword (w>2000, added:7d) unless a
-    // row was explicitly chosen — never let the semantic fallback swallow it
+    // row was explicitly chosen — never let the semantic row swallow it
     if (typed.includes("*") || parseValueKeyword(stripModifiers(typed))) return literal;
   }
   if (showSemantic && highlight === rows.length) return { kind: "semantic" };

@@ -10,7 +10,7 @@ const tiState = vi.hoisted(() => ({
     autoComplete?: string;
     onFocus?: () => void;
     onChange?: (e: { target: { value: string } }) => void;
-    onKeyDown?: (e: { key: string; preventDefault: () => void; stopPropagation: () => void }) => void;
+    onKeyDown?: (e: { key: string; shiftKey?: boolean; preventDefault: () => void; stopPropagation: () => void }) => void;
   },
   // Simulate cached React Query data for term: "" (populated after using `suggest:` in Search)
   cachedByTerm: new Map<string, { name: string; count: number }[]>(),
@@ -235,5 +235,66 @@ describe("TagInput autocomplete visibility", () => {
       stopPropagation: vi.fn(),
     });
     expect(onCommit).toHaveBeenCalledWith("filetype:gif", "filetype:gif");
+  });
+
+  it("pins semantic search below matching tags, supports ArrowUp wrap and Shift+Enter, and hides for tag modifiers", () => {
+    const onCommit = vi.fn();
+    const onCommitSemantic = vi.fn();
+    const render = () => {
+      tiState.sIdx = 0;
+      tiState.rIdx = 0;
+      tiState.pendingEffects = [];
+      return renderToStaticMarkup(
+        <TagInput onCommit={onCommit} onCommitSemantic={onCommitSemantic} />,
+      );
+    };
+
+    render();
+    tiState.inputProps!.onChange!({ target: { value: "por" } });
+    render();
+    flushDebounce();
+    const html = render();
+    expect(html).toContain("portrait");
+    expect(html).toContain("Semantic: ‘por’");
+    expect(html).toContain("⇧↵");
+    expect(html).toContain("taginput-semantic-footer divided");
+
+    // Shift+Enter commits semantic even though tag "portrait" is highlighted
+    tiState.inputProps!.onKeyDown!({
+      key: "Enter",
+      shiftKey: true,
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    expect(onCommitSemantic).toHaveBeenCalledWith("por");
+    expect(onCommit).not.toHaveBeenCalled();
+
+    // Type again, ArrowUp wraps from row 0 directly to the pinned semantic row
+    onCommitSemantic.mockClear();
+    tiState.inputProps!.onChange!({ target: { value: "por" } });
+    render();
+    flushDebounce();
+    render();
+    tiState.inputProps!.onKeyDown!({
+      key: "ArrowUp",
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    render();
+    tiState.inputProps!.onKeyDown!({
+      key: "Enter",
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    expect(onCommitSemantic).toHaveBeenCalledWith("por");
+    expect(onCommit).not.toHaveBeenCalled();
+
+    // Modifiers hide the semantic footer
+    tiState.inputProps!.onChange!({ target: { value: "-por" } });
+    render();
+    flushDebounce();
+    const negHtml = render();
+    expect(negHtml).toContain("portrait");
+    expect(negHtml).not.toContain("Semantic:");
   });
 });

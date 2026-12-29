@@ -92,13 +92,11 @@ export function commitToken(raw: string, suggestion?: string): Token | null {
       exact: mods.includes("="),
     });
   }
-  // typed text is one chip, spaces and all (multi-word tags, `path:My Folder`);
-  // only a quoted semantic chip goes through the string grammar
+  // typed text is one chip, spaces and all (multi-word tags, `path:My Folder`)
   const s = raw.trim();
   const mods = /^[-~=]*/.exec(s)?.[0] ?? "";
   const body = s.slice(mods.length).trim();
   if (!body) return null;
-  if (body.startsWith('"')) return parseQuery(s)[0] ?? null;
   return makeToken({
     tag: body,
     negate: mods.includes("-"),

@@ -59,8 +59,6 @@ export function TokenField({
           keywordHints={KEYWORD_HINTS}
           pathAutocomplete
           onCommit={(raw, suggestion) => {
-            // semantic fallback rows arrive quote-prefixed; sessions only take tag chips
-            if (raw.startsWith('"')) return;
             const token = commitToken(raw, suggestion);
             if (token?.kind === "tag" && !token.tag.startsWith("suggest:")) onChange([...tokens, token]);
           }}
