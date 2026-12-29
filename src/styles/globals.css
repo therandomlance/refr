@@ -242,7 +242,6 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 .gallery-toolbar-secondary::-webkit-scrollbar { display: none; }
 .gallery-toolbar-secondary > * { flex: none; flex-wrap: nowrap; }
 .gallery-search { flex: 1 1 260px; min-width: 0; }
-.gallery-search .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .gallery-extra-controls, .gallery-toolbar-end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .gallery-toolbar-end { margin-left: auto; }
 .gallery-toolbar .btn, .gallery-toolbar .input, .gallery-toolbar .seg { min-height: 36px; }
@@ -1120,8 +1119,12 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 /* ---------- chips ---------- */
 .chip {
   display: inline-flex; align-items: center; gap: 4px; padding: 3px 4px 3px 10px;
+  max-width: 100%; min-width: 0;
   background: var(--fill-strong); border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap;
   color: var(--fg);
+}
+.chip:has(> .x), .vside .chip, .dialog .chip, .gallery-search .chip {
+  white-space: normal; overflow-wrap: anywhere; border-radius: 14px;
 }
 .chip .mod { color: var(--accent); font-weight: 600; }
 /* search chips: invisible button over the label → click to edit; × stays on top */
@@ -1131,7 +1134,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 .chip.editing { outline: 1.5px dashed var(--accent); background: var(--accent-soft); opacity: 0.75; }
 .chip:has(> .chip-edit) .x { position: relative; z-index: 1; }
 @media (hover: hover) { .chip:has(> .chip-edit:hover) { background: var(--accent-soft); } }
-.chip .x { cursor: pointer; color: var(--fg-subtle); border-radius: 50%; width: 22px; height: 22px; display: grid; place-items: center; border: 0; background: transparent; font-size: 13px; padding: 0; }
+.chip .x { flex: none; cursor: pointer; color: var(--fg-subtle); border-radius: 50%; width: 22px; height: 22px; display: grid; place-items: center; border: 0; background: transparent; font-size: 13px; padding: 0; }
 @media (hover: hover) {
   .chip .x:hover { background: var(--fill-strong); color: var(--fg); }
 }
@@ -1385,7 +1388,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 }
 
 .vside {
-  width: 300px; flex: none; background: var(--surface-1); padding: 20px; overflow-y: auto;
+  width: 300px; flex: none; background: var(--surface-1); padding: 20px; overflow-y: auto; overflow-x: hidden;
   border-left: 1px solid var(--line-subtle);
   animation: vside-in var(--dur-med) var(--ease-out);
 }
