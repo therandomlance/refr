@@ -280,7 +280,13 @@ export default function SettingsPage() {
 
                 {activeSection === "tags" && (
                   <div className="settings-tags-canvas">
-                    <TagRulesEditor aliases={libraryAliases} />
+                    <TagRulesEditor
+                      aliases={libraryAliases}
+                      onOpenMaintenance={() => {
+                        selectSection("backup");
+                        setPendingAnchor("maintenance");
+                      }}
+                    />
                   </div>
                 )}
 
@@ -1099,6 +1105,20 @@ function MaintenanceControls() {
     },
   });
   const [redundantConfirm, setRedundantConfirm] = useState(false);
+  const hardConflicts = api.tags.countHardExclusivityConflicts.useQuery();
+  const clearHardConflicts = api.tags.clearHardExclusivityConflicts.useMutation({
+    onSuccess: () => {
+      void utils.tags.countHardExclusivityConflicts.invalidate();
+      void utils.tags.countRedundantParents.invalidate();
+      void utils.tags.forFiles.invalidate();
+      void utils.tags.tree.invalidate();
+      void utils.browse.tagTree.invalidate();
+      void utils.files.invalidate();
+      void utils.search.invalidate();
+      void utils.ml.invalidate();
+    },
+  });
+  const [hardConflictsConfirm, setHardConflictsConfirm] = useState(false);
   return (
     <div className="maintenance-panel">
       <div className="maintenance-row">
@@ -1191,6 +1211,36 @@ function MaintenanceControls() {
           <Highlight text="Clear" />
         </button>
       </div>
+      <div className="maintenance-row">
+        <div>
+          <div className="text-sm font-medium text-fg">
+            <Highlight text="Clear hard exclusivity conflicts" />
+          </div>
+          <div className="text-xs text-fg-subtle">
+            {clearHardConflicts.data !== undefined ? (
+              clearHardConflicts.data.removed > 0
+                ? `Removed ${clearHardConflicts.data.removed.toLocaleString()} conflicting ${clearHardConflicts.data.removed === 1 ? "tag" : "tags"} across ${clearHardConflicts.data.files.toLocaleString()} ${clearHardConflicts.data.files === 1 ? "image" : "images"}`
+                : "No hard exclusivity conflicts found"
+            ) : hardConflicts.data && hardConflicts.data.links > 0 ? (
+              <>
+                {hardConflicts.data.links.toLocaleString()}{" "}
+                <Highlight
+                  text={`conflicting ${hardConflicts.data.links === 1 ? "tag" : "tags"} across ${hardConflicts.data.files.toLocaleString()} ${hardConflicts.data.files === 1 ? "image" : "images"}`}
+                />
+              </>
+            ) : (
+              <Highlight text="Removes conflicting tags on images that violate a hard mutual-exclusivity rule" />
+            )}
+          </div>
+        </div>
+        <button
+          className="btn sm"
+          onClick={() => setHardConflictsConfirm(true)}
+          disabled={!hardConflicts.data?.links || clearHardConflicts.isPending}
+        >
+          <Highlight text="Clear" />
+        </button>
+      </div>
       {purgeConfirm && (
         <ConfirmDialog
           title="Purge vanished files"
@@ -1244,6 +1294,24 @@ function MaintenanceControls() {
           confirmLabel="Clear"
           onConfirm={() => clearRedundantParents.mutate()}
           onClose={() => setRedundantConfirm(false)}
+        />
+      )}
+      {hardConflictsConfirm && (
+        <ConfirmDialog
+          title="Clear hard exclusivity conflicts"
+          body={
+            <>
+              Remove <b>{(hardConflicts.data?.links ?? 0).toLocaleString()}</b> conflicting{" "}
+              {hardConflicts.data?.links === 1 ? "tag" : "tags"} across{" "}
+              <b>{(hardConflicts.data?.files ?? 0).toLocaleString()}</b>{" "}
+              {hardConflicts.data?.files === 1 ? "image" : "images"}? All conflicting tags from each violated hard
+              exclusivity rule are removed from those images so they can be re-tagged cleanly.
+            </>
+          }
+          confirmLabel="Clear"
+          danger
+          onConfirm={() => clearHardConflicts.mutate()}
+          onClose={() => setHardConflictsConfirm(false)}
         />
       )}
     </div>

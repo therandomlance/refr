@@ -2,7 +2,13 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api } from "refr/trpc/react";
-import { appendStagedTag, collectPendingTags, excludedSuggestionSet, sampleSuggestFileIds } from "refr/lib/tag-prompt";
+import {
+  appendStagedTag,
+  collectPendingTags,
+  excludedSuggestionPrefixSet,
+  excludedSuggestionSet,
+  sampleSuggestFileIds,
+} from "refr/lib/tag-prompt";
 import { Icon } from "./icon";
 import { SuggestedTagGroups } from "./suggested-tag-groups";
 import { TagLabel } from "./tag-label";
@@ -165,6 +171,7 @@ export function TagPromptDialog({
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const sampledSuggestFor = useMemo(() => sampleSuggestFileIds(suggestFor, 64), [suggestFor]);
+  const tagRulesQ = api.tagRules?.get?.useQuery?.(undefined, { staleTime: 5 * 60_000 });
   const mlStatus = api.ml.ready.useQuery(undefined, {
     enabled: sampledSuggestFor.length > 0,
     staleTime: 60_000,
@@ -181,10 +188,14 @@ export function TagPromptDialog({
 
   const overrideAncestors = confirmLabel !== "Remove";
   const pendingTags = useMemo(
-    () => collectPendingTags(staged, draft, { overrideAncestors }),
-    [staged, draft, overrideAncestors],
+    () => collectPendingTags(staged, draft, { overrideAncestors, rules: overrideAncestors ? tagRulesQ?.data : undefined }),
+    [staged, draft, overrideAncestors, tagRulesQ?.data],
   );
   const excludedSuggestions = useMemo(() => excludedSuggestionSet(staged), [staged]);
+  const excludedSuggestionPrefixes = useMemo(
+    () => (overrideAncestors ? excludedSuggestionPrefixSet(staged, tagRulesQ?.data) : undefined),
+    [staged, overrideAncestors, tagRulesQ?.data],
+  );
 
   const keepDialogFocus = () => {
     if (typeof requestAnimationFrame !== "function") return;
@@ -197,7 +208,9 @@ export function TagPromptDialog({
   };
 
   const stageTag = (raw: string) => {
-    setStaged((prev) => appendStagedTag(prev, raw, { overrideAncestors }));
+    setStaged((prev) =>
+      appendStagedTag(prev, raw, { overrideAncestors, rules: overrideAncestors ? tagRulesQ?.data : undefined }),
+    );
     keepDialogFocus();
   };
 
@@ -290,6 +303,7 @@ export function TagPromptDialog({
             <SuggestedTagGroups
               groups={suggestedQ.data}
               excludeTags={excludedSuggestions}
+              excludePrefixes={excludedSuggestionPrefixes}
               heading={
                 <div className="mb-2 mt-4 text-xs font-medium uppercase tracking-wide text-fg-subtle">
                   Suggested

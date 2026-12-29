@@ -5,7 +5,16 @@ import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vites
 import { db } from "refr/server/db";
 import { paths } from "refr/server/services/dataDir";
 import { getRules, migrateTimelineHidden, saveRules, TagRulesInvalid } from "refr/server/services/tagRules";
-import { applyRulesToExisting, merge, rename, searchTags, setTags } from "refr/server/services/tags";
+import {
+  applyRulesToExisting,
+  clearHardExclusivityConflicts,
+  countHardExclusivityConflicts,
+  merge,
+  rename,
+  searchTags,
+  setTags,
+  undoTags,
+} from "refr/server/services/tags";
 import { scanNow } from "refr/server/services/scanner";
 import { makeToken, resolveTagAliases } from "refr/server/services/search";
 import { searchRouter } from "refr/server/api/routers/search";
@@ -14,17 +23,25 @@ import * as config from "refr/server/services/config";
 import {
   addFolderImplication,
   addImplication,
+  addTagToExclusivityRule,
+  conflictingExclusiveTags,
+  createExclusivityRuleId,
   expandImplications,
   groupAliasesByTarget,
   groupAllImplicationsByImplied,
   groupImplicationsByImplied,
+  isExcludedByExclusivity,
   normalizeFolderPath,
   removeAliasTarget,
+  removeExclusivityRule,
   removeFolderImplication,
   removeImplication,
   removeImpliedTarget,
+  removeTagFromExclusivityRule,
   resolveAlias,
+  resolveExplicitTagsBatch,
   sanitizeRules,
+  setExclusivityMode,
   validateRules,
   type TagRules,
 } from "refr/lib/tag-rules";
@@ -145,6 +162,77 @@ describe("tag rules (pure)", () => {
     expect(r.implications).toEqual({});
     expect(r.folderImplications).toEqual({ "refs/hands": ["study/hands"] });
   });
+
+  it("sanitizes, validates, queries, and mutates mutual exclusivity rules", () => {
+    // Sanitize normalizes, dedupes, sorts, drops empty sets, and deduplicates IDs
+    const sanitized = sanitizeRules({
+      exclusivities: [
+        { id: "ex-1", mode: "hard", tags: ["Time/Night", "time/day", "time/day"] },
+        { id: "ex-1", mode: "soft", tags: ["mood/calm", "mood/tense"] },
+        { id: "empty", mode: "hard", tags: ["   "] },
+      ],
+    });
+    expect(sanitized.exclusivities).toHaveLength(2);
+    expect(sanitized.exclusivities[0]).toEqual({ id: "ex-1", mode: "hard", tags: ["time/day", "time/night"] });
+    expect(sanitized.exclusivities[1]!.id).not.toBe("ex-1");
+    expect(sanitized.exclusivities[1]!.mode).toBe("soft");
+
+    // Validation catches aliases, parent/child overlap, and implication contradictions
+    expect(
+      validateRules(rules({ aliases: { fig: "ref/figure" }, exclusivities: [{ id: "e1", mode: "soft", tags: ["fig", "env"] }] })),
+    ).not.toEqual([]);
+    expect(
+      validateRules(rules({ exclusivities: [{ id: "e1", mode: "hard", tags: ["time", "time/day"] }] })),
+    ).not.toEqual([]);
+    expect(
+      validateRules(rules({
+        implications: { "time/day": ["lighting/bright"] },
+        exclusivities: [{ id: "e1", mode: "soft", tags: ["time/day", "lighting/bright"] }],
+      })),
+    ).not.toEqual([]);
+    expect(
+      validateRules(rules({
+        implications: { "time/day/noon": ["time/night"] },
+        exclusivities: [{ id: "e1", mode: "hard", tags: ["time/day", "time/night"] }],
+      })),
+    ).not.toEqual([]);
+
+    // Overlapping sets (same tag in both a hard and soft rule) are valid
+    const valid = rules({
+      implications: { sunrise: ["time/day"] },
+      exclusivities: [
+        { id: "e1", mode: "hard", tags: ["time/day", "time/night"] },
+        { id: "e2", mode: "soft", tags: ["time/day", "indoor"] },
+      ],
+    });
+    expect(validateRules(valid)).toEqual([]);
+
+    // Hierarchy matching: descendants trigger member; ancestors do not
+    expect(conflictingExclusiveTags(valid, "time/day/noon")).toEqual(["indoor", "time/night"]);
+    expect(conflictingExclusiveTags(valid, "time/day/noon", { mode: "hard" })).toEqual(["time/night"]);
+    expect(conflictingExclusiveTags(valid, "time/day/noon", { mode: "soft" })).toEqual(["indoor"]);
+    expect(conflictingExclusiveTags(valid, "time")).toEqual([]);
+    expect(conflictingExclusiveTags(valid, "sunrise", { includeImplications: true })).toEqual(["indoor", "time/night"]);
+    expect(isExcludedByExclusivity(valid, "time/night/midnight", ["time/day/noon"])).toBe(true);
+    expect(isExcludedByExclusivity(valid, "sunrise", ["time/night"], { includeImplications: true })).toBe(true);
+    expect(isExcludedByExclusivity(valid, "time", ["time/day"])).toBe(false);
+
+    // Ordered batch resolution: later hard-exclusive tag wins, soft pairs survive
+    expect(resolveExplicitTagsBatch(valid, ["time/day/noon", "indoor", "time/night"])).toEqual(["indoor", "time/night"]);
+    expect(resolveExplicitTagsBatch(valid, ["time/day", "indoor"])).toEqual(["time/day", "indoor"]);
+
+    // CRUD helpers
+    let r = rules({});
+    const id = createExclusivityRuleId(r);
+    r = addTagToExclusivityRule(r, id, "Day", "soft");
+    r = addTagToExclusivityRule(r, id, "Night", "soft");
+    r = setExclusivityMode(r, id, "hard");
+    expect(r.exclusivities).toEqual([{ id, mode: "hard", tags: ["day", "night"] }]);
+    r = removeTagFromExclusivityRule(r, id, "day");
+    expect(r.exclusivities).toEqual([{ id, mode: "hard", tags: ["night"] }]);
+    r = removeExclusivityRule(r, id);
+    expect(r.exclusivities).toEqual([]);
+  });
 });
 
 describe("tag rules (applied)", () => {
@@ -246,6 +334,7 @@ describe("tag rules (applied)", () => {
       aliases: { trx: "try" },
       implications: {},
       folderImplications: {},
+      exclusivities: [],
     });
     migrateTimelineHidden(); // idempotent
     expect(config.get().timelineExclude.tags).toEqual(["trkeep", "trold"]);
@@ -328,5 +417,80 @@ describe("tag rules (applied)", () => {
     // Tag rename rewrites folderImplications targets too
     await rename("trfolder/hands", "trfolder/anatomy/hands");
     expect(getRules().folderImplications[path.join(libDir, "hands")]).toEqual(["trfolder/anatomy/hands"]);
+  });
+
+  it("enforces hard vs soft exclusivity on setTags, undo, rename/merge, backfill, and maintenance cleanup", async () => {
+    const exIds = ["trex1", "trex2", "trex3", "trex4"];
+    for (const id of exIds) {
+      await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    }
+    onTestFinished(async () => {
+      clearRules();
+      await db.file.deleteMany({ where: { id: { in: exIds } } });
+      await db.tag.deleteMany({ where: { name: { startsWith: "trex" } } });
+    });
+
+    // Seed pre-existing conflicts BEFORE creating the hard exclusivity rule
+    clearRules();
+    await setTags(["trex1"], ["trextime/day/noon", "trextime/night/midnight", "trexkeep"], []);
+    await setTags(["trex2"], ["trexmood/happy", "trexmood/sad"], []);
+    await setTags(["trex3"], ["trextime/day/morning", "trextime/day/noon"], []); // same member -> NOT a conflict
+
+    saveRules(rules({
+      implications: { trexsunrise: ["trextime/day"] },
+      exclusivities: [
+        { id: "hard-time", mode: "hard", tags: ["trextime/day", "trextime/night"] },
+        { id: "soft-mood", mode: "soft", tags: ["trexmood/happy", "trexmood/sad"] },
+      ],
+    }));
+
+    // Maintenance count detects only trex1 (hard conflict with 2 tags), ignoring soft rule (trex2) & same-member (trex3)
+    expect(await countHardExclusivityConflicts()).toEqual({ links: 2, files: 1 });
+
+    // Maintenance cleanup removes ALL conflicting tags from trex1, leaving unrelated tag intact
+    const cleaned = await clearHardExclusivityConflicts();
+    expect(cleaned).toEqual({ removed: 2, files: 1 });
+    expect(await tagsOf("trex1")).toEqual(["trexkeep"]);
+    expect(await tagsOf("trex2")).toEqual(["trexmood/happy", "trexmood/sad"]);
+    expect(await tagsOf("trex3")).toEqual(["trextime/day/morning", "trextime/day/noon"]);
+    expect(await countHardExclusivityConflicts()).toEqual({ links: 0, files: 0 });
+
+    // Hard exclusivity overwrites present conflicting tag (including descendants) on manual add, and undo restores it
+    await setTags(["trex4"], ["trextime/day/noon", "trexkeep"], []);
+    const { changes } = await setTags(["trex4"], ["trextime/night"], []);
+    expect(await tagsOf("trex4")).toEqual(["trexkeep", "trextime/night"]);
+    expect(changes).toEqual([
+      { fileId: "trex4", before: ["trexkeep", "trextime/day/noon"], after: ["trexkeep", "trextime/night"] },
+    ]);
+    await undoTags(changes);
+    expect(await tagsOf("trex4")).toEqual(["trexkeep", "trextime/day/noon"]);
+
+    // Implied tag from manual add also overwrites hard-conflicting tag
+    await setTags(["trex4"], ["trextime/night"], []);
+    await setTags(["trex4"], ["trexsunrise"], []);
+    expect(await tagsOf("trex4")).toEqual(["trexkeep", "trexsunrise", "trextime/day"]);
+
+    // Soft exclusivity allows adding both tags manually
+    await setTags(["trex4"], ["trexmood/happy"], []);
+    await setTags(["trex4"], ["trexmood/sad"], []);
+    expect(await tagsOf("trex4")).toEqual(["trexkeep", "trexmood/happy", "trexmood/sad", "trexsunrise", "trextime/day"]);
+
+    // Backfill (applyRulesToExisting) skips an implied tag if the file already has a hard-conflicting tag
+    clearRules();
+    await setTags(["trex1"], ["trextrig", "trextime/night"], []);
+    saveRules(rules({
+      implications: { trextrig: ["trextime/day"] },
+      exclusivities: [
+        { id: "hard-time", mode: "hard", tags: ["trextime/day", "trextime/night"] },
+      ],
+    }));
+    await applyRulesToExisting();
+    expect(await tagsOf("trex1")).toEqual(["trexkeep", "trextime/night", "trextrig"]);
+
+    // Rename & merge rewrite exclusivity members
+    await rename("trextime/day", "trextime/daylight");
+    expect(getRules().exclusivities[0]!.tags).toEqual(["trextime/daylight", "trextime/night"]);
+    await merge(["trextime/night"], "trextime/evening");
+    expect(getRules().exclusivities[0]!.tags).toEqual(["trextime/daylight", "trextime/evening"]);
   });
 });

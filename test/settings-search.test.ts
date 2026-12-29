@@ -37,6 +37,8 @@ describe("settings search & highlighting", () => {
   it("requires all space-separated search terms to match within a section", () => {
     expect(filterSettingsSections("folder implications").map((r) => r.section.id)).toEqual(["stats", "tags"]);
     expect(filterSettingsSections("shorthand prefix").map((r) => r.section.id)).toEqual(["tags"]);
+    expect(filterSettingsSections("mutually exclusive").map((r) => r.section.id)).toEqual(["tags"]);
+    expect(filterSettingsSections("hard exclusivity conflicts").map((r) => r.section.id)).toEqual(["backup"]);
     expect(filterSettingsSections("send-to overwritten").map((r) => r.section.id)).toEqual(["workflow"]);
     expect(filterSettingsSections("password thumbnails")).toEqual([]);
   });

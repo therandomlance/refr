@@ -48,4 +48,8 @@ export const tagsRouter = createTRPCRouter({
   countRedundantParents: protectedProcedure.query(() => tags.countRedundantParentTags()),
 
   clearRedundantParents: protectedProcedure.mutation(() => tags.clearRedundantParentTags()),
+
+  countHardExclusivityConflicts: protectedProcedure.query(() => tags.countHardExclusivityConflicts()),
+
+  clearHardExclusivityConflicts: protectedProcedure.mutation(() => tags.clearHardExclusivityConflicts()),
 });

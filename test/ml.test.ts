@@ -7,6 +7,8 @@ import * as config from "refr/server/services/config";
 import * as ml from "refr/server/services/ml";
 import { semanticSearch, vectorSearch } from "refr/server/services/semantic";
 import { setTags } from "refr/server/services/tags";
+import { paths } from "refr/server/services/dataDir";
+import { saveRules } from "refr/server/services/tagRules";
 import { makeToken } from "refr/server/services/search";
 import { thumbPath } from "refr/server/services/thumbs";
 
@@ -32,7 +34,18 @@ let holdTexts = false;
 let releaseTexts: (() => void) | undefined;
 let textBatches = 0;
 let lastKnn: { vector: number[]; excludeIds?: string[] } | undefined;
-let lastSuggestImages: { tag: string; mode: string; k: number; skip: number; scope?: string; excludeTag?: string; excludeIds?: string[]; denyIds?: string[]; includeIds?: string[] } | undefined;
+let lastSuggestImages: {
+  tag: string;
+  mode: string;
+  k: number;
+  skip: number;
+  scope?: string;
+  excludeTag?: string;
+  excludeTags?: string[];
+  excludeIds?: string[];
+  denyIds?: string[];
+  includeIds?: string[];
+} | undefined;
 let lastSuggestTags: { vector?: number[]; vectors?: number[][]; excludeNames: string[]; limit?: number; perGroup?: number } | undefined;
 let sharedSuggestReady = false;
 let sharedWarmCount = 0;
@@ -799,6 +812,81 @@ describe("ml (stub sidecar)", () => {
       await ml.restoreSuggestion("mlshared/a", "ml1");
       await db.file.deleteMany({ where: { id: { in: [id, id2] } } });
       await db.tag.deleteMany({ where: { name: "mlshared/a" } });
+    }
+  });
+
+  it("applies mutual exclusivity rules to image and tag suggestions, with ignoreExclusivity override", async () => {
+    const fDay = "mlexcl-day";
+    const fNight = "mlexcl-night";
+    const fNeutral = "mlexcl-neutral";
+    await db.file.createMany({
+      data: [
+        { id: fDay, size: 1, mtime: new Date(), mediaType: "image" },
+        { id: fNight, size: 1, mtime: new Date(), mediaType: "image" },
+        { id: fNeutral, size: 1, mtime: new Date(), mediaType: "image" },
+      ],
+    });
+    await db.fileEmbedding.createMany({
+      data: [
+        { fileId: fDay, vector: Buffer.from(new Float32Array(vec(31)).buffer), model: mlModel() },
+        { fileId: fNight, vector: Buffer.from(new Float32Array(vec(32)).buffer), model: mlModel() },
+        { fileId: fNeutral, vector: Buffer.from(new Float32Array(vec(33)).buffer), model: mlModel() },
+      ],
+    });
+    await setTags([fDay], ["mlex/day/noon"], []);
+    await setTags([fNight], ["mlex/night/midnight", "mlex/sunset"], []);
+    await setTags([fNeutral], ["mlex/neutral"], []);
+    saveRules({
+      aliases: {},
+      implications: { "mlex/sunset": ["mlex/night"] },
+      folderImplications: {},
+      exclusivities: [
+        { id: "e-hard", mode: "hard", tags: ["mlex/day", "mlex/night"] },
+        { id: "e-soft", mode: "soft", tags: ["mlex/day", "mlex/indoor"] },
+      ],
+    });
+    try {
+      // Image suggestions pass conflicting exclusive tags (both hard and soft) to the sidecar across scopes
+      lastSuggestImages = undefined;
+      await ml.suggestImagesByScope("mlex/day", "global");
+      expect(lastSuggestImages!.excludeTags).toEqual(["mlex/indoor", "mlex/night"]);
+
+      lastSuggestImages = undefined;
+      await ml.suggestImagesByScope("mlex/day/noon", "siblings");
+      expect(lastSuggestImages!.scope).toBe("siblings");
+      expect(lastSuggestImages!.excludeTags).toEqual(["mlex/indoor", "mlex/night"]);
+
+      // ignoreExclusivity omits excludeTags for any scope
+      lastSuggestImages = undefined;
+      await ml.suggestImagesByScope("mlex/day", "global", { ignoreExclusivity: true });
+      expect(lastSuggestImages!.excludeTags).toBeUndefined();
+
+      lastSuggestImages = undefined;
+      await ml.suggestImagesByScope("mlex/day/noon", "siblings", { ignoreExclusivity: true });
+      expect(lastSuggestImages!.scope).toBe("siblings");
+      expect(lastSuggestImages!.excludeTags).toBeUndefined();
+
+      // Tag suggestions exclude mutually exclusive tags, their descendants, and implication triggers
+      sharedSuggestReady = true;
+      lastSuggestTags = undefined;
+      await ml.suggestTagsForFile(fDay);
+      expect(lastSuggestTags!.excludeNames).toEqual(
+        expect.arrayContaining([
+          "mlex/day/noon",
+          "mlex/day",
+          "mlex",
+          "mlex/night",
+          "mlex/night/midnight",
+          "mlex/indoor",
+          "mlex/sunset",
+        ]),
+      );
+      expect(lastSuggestTags!.excludeNames).not.toContain("mlex/neutral");
+    } finally {
+      sharedSuggestReady = false;
+      fs.rmSync(paths.tagRules, { force: true });
+      await db.file.deleteMany({ where: { id: { in: [fDay, fNight, fNeutral] } } });
+      await db.tag.deleteMany({ where: { name: { startsWith: "mlex/" } } });
     }
   });
 });

@@ -1,8 +1,8 @@
 import { ancestors, isUnder, normalize } from "./tag-names";
 
 /**
- * Tag aliases and implications (Hydrus-style), stored as `data/tag-rules.json`.
- * Pure + client-safe: the server applies them in `setTags`, scanning, and search,
+ * Tag aliases, implications, and mutual exclusivity (Hydrus-style), stored as `data/tag-rules.json`.
+ * Pure + client-safe: the server applies them in `setTags`, scanning, suggestions, and search,
  * and Settings → Tags validates edits with the same functions.
  *
  * - alias `from → to`: typing/searching `from` (or `from/...`) means `to` (or `to/...`).
@@ -10,16 +10,33 @@ import { ancestors, isUnder, normalize } from "./tag-names";
  *   `implied`, transitively.
  * - folderImplication `folder ⇒ [implied]`: files in `folder` (or a subfolder)
  *   get `implied` (and its transitive implications) on scan and backfill.
+ * - exclusivity `{ id, mode, tags }`: unordered set of mutually exclusive tags
+ *   (and their descendants). Images carrying one member are not suggested for
+ *   another; `hard` rules also overwrite conflicting tags on manual add.
  *
  * Tags hidden from the main timeline live in config (`timelineExclude`), not here.
  */
+export type ExclusivityMode = "hard" | "soft";
+
+export type ExclusivityRule = {
+  id: string;
+  mode: ExclusivityMode;
+  tags: string[];
+};
+
 export type TagRules = {
   aliases: Record<string, string>;
   implications: Record<string, string[]>;
   folderImplications: Record<string, string[]>;
+  exclusivities: ExclusivityRule[];
 };
 
-export const EMPTY_RULES: TagRules = { aliases: {}, implications: {}, folderImplications: {} };
+export const EMPTY_RULES: TagRules = {
+  aliases: {},
+  implications: {},
+  folderImplications: {},
+  exclusivities: [],
+};
 
 /** Normalize a folder rule path: strip optional `path:` prefix, collapse slashes, drop trailing `/`.
  *  Preserves case so case-sensitive filesystems match accurately. */
@@ -86,7 +103,21 @@ export function sanitizeRules(rules: Partial<TagRules>): TagRules {
       .sort();
     if (list.length) folderImplications[folder] = list;
   }
-  return { aliases, implications, folderImplications };
+  const exclusivities: ExclusivityRule[] = [];
+  const usedIds = new Set<string>();
+  let fallbackIdx = 1;
+  for (const raw of rules.exclusivities ?? []) {
+    const tags = [...new Set((raw?.tags ?? []).map(normalize).filter(Boolean))].sort();
+    if (tags.length === 0) continue;
+    const mode: ExclusivityMode = raw?.mode === "hard" ? "hard" : "soft";
+    let id = (raw?.id ?? "").trim();
+    while (!id || usedIds.has(id)) {
+      id = `ex-${fallbackIdx++}`;
+    }
+    usedIds.add(id);
+    exclusivities.push({ id, mode, tags });
+  }
+  return { aliases, implications, folderImplications, exclusivities };
 }
 
 /** Problems that make a rule set ambiguous or loop. Empty = valid. Expects sanitized rules. */
@@ -112,6 +143,48 @@ export function validateRules(rules: TagRules): string[] {
       }
     }
   }
+  for (const rule of rules.exclusivities ?? []) {
+    for (const t of rule.tags) {
+      if (resolveAlias(rules, t) !== t) {
+        errors.push(`Exclusivity tag "${t}" is an alias. Use "${resolveAlias(rules, t)}".`);
+      }
+    }
+    for (let i = 0; i < rule.tags.length; i++) {
+      const a = rule.tags[i]!;
+      for (let j = i + 1; j < rule.tags.length; j++) {
+        const b = rule.tags[j]!;
+        if (isUnder(b, a)) {
+          errors.push(`"${b}" and "${a}" can't be mutually exclusive because "${b}" is under "${a}".`);
+        } else if (isUnder(a, b)) {
+          errors.push(`"${a}" and "${b}" can't be mutually exclusive because "${a}" is under "${b}".`);
+        }
+      }
+    }
+    if (rule.tags.length >= 2) {
+      for (const a of rule.tags) {
+        const implied = expandImplications(rules, [a]);
+        for (const imp of implied) {
+          for (const b of rule.tags) {
+            if (b !== a && isUnder(imp, b)) {
+              errors.push(`"${a}" implies "${imp}", which conflicts with mutually exclusive tag "${b}".`);
+            }
+          }
+        }
+      }
+      for (const trig of Object.keys(rules.implications)) {
+        const matched = rule.tags.find((a) => trig !== a && isUnder(trig, a));
+        if (!matched) continue;
+        const implied = expandImplications(rules, [trig]);
+        for (const imp of implied) {
+          for (const b of rule.tags) {
+            if (b !== matched && isUnder(imp, b)) {
+              errors.push(`"${trig}" implies "${imp}", which conflicts with mutually exclusive tags "${matched}" and "${b}".`);
+            }
+          }
+        }
+      }
+    }
+  }
   return [...new Set(errors)];
 }
 
@@ -130,8 +203,9 @@ function reachesUnder(rules: TagRules, start: string[], root: string): boolean {
 }
 
 /** Rewrite every tag reference (alias targets, implication keys and values,
- *  folder-implication values). `map` returns the new name, or the input unchanged.
- *  Alias *sources* and folder paths aren't tags, so they're left alone. */
+ *  folder-implication values, exclusivity members). `map` returns the new name,
+ *  or the input unchanged. Alias *sources* and folder paths aren't tags, so
+ *  they're left alone. */
 export function rewriteRuleTags(rules: TagRules, map: (name: string) => string): TagRules {
   const aliases = Object.fromEntries(Object.entries(rules.aliases).map(([f, t]) => [f, map(t)]));
   const implications: Record<string, string[]> = {};
@@ -143,7 +217,14 @@ export function rewriteRuleTags(rules: TagRules, map: (name: string) => string):
   for (const [folder, vs] of Object.entries(rules.folderImplications ?? {})) {
     folderImplications[folder] = [...(folderImplications[folder] ?? []), ...vs.map(map)];
   }
-  return sanitizeRules({ aliases, implications, folderImplications });
+  const exclusivities: ExclusivityRule[] = [];
+  for (const rule of rules.exclusivities ?? []) {
+    const mapped = [...new Set(rule.tags.map(map).map(normalize).filter(Boolean))].sort();
+    // Drop any tag that became a descendant of another member in the same set
+    const cleaned = mapped.filter((t) => !mapped.some((other) => other !== t && isUnder(t, other)));
+    if (cleaned.length > 0) exclusivities.push({ id: rule.id, mode: rule.mode, tags: cleaned });
+  }
+  return sanitizeRules({ aliases, implications, folderImplications, exclusivities });
 }
 
 /** Group tag + folder implications as many triggers → one implied tag, sorted alphabetically. */
@@ -271,4 +352,150 @@ export function removeAliasTarget(rules: TagRules, target: string): TagRules {
     if (to !== target) next[from] = to;
   }
   return { ...rules, aliases: next };
+}
+
+/** Member prefixes mutually exclusive with `tags` (and optionally their
+ *  transitive implications). A tag matches a rule member `m` when `isUnder(t, m)`,
+ *  which excludes every other member of that rule (and their descendants). */
+export function conflictingExclusiveTags(
+  rules: TagRules,
+  tags: string | readonly string[],
+  opts: { mode?: ExclusivityMode; includeImplications?: boolean } = {},
+): string[] {
+  const list = (typeof tags === "string" ? [tags] : tags).map(normalize).filter(Boolean);
+  if (list.length === 0) return [];
+  const effective = opts.includeImplications
+    ? [...new Set([...list, ...expandImplications(rules, list)])]
+    : list;
+  const out = new Set<string>();
+  for (const rule of rules.exclusivities ?? []) {
+    if (rule.tags.length < 2) continue;
+    if (opts.mode && rule.mode !== opts.mode) continue;
+    for (const t of effective) {
+      for (const member of rule.tags) {
+        if (isUnder(t, member)) {
+          for (const other of rule.tags) {
+            if (other !== member) out.add(other);
+          }
+        }
+      }
+    }
+  }
+  return [...out].sort();
+}
+
+/** Implication triggers whose transitive implications hit any tag in `forbiddenPrefixes`.
+ *  Used so suggesting a trigger (e.g. `sunrise ⇒ time/day`) is also suppressed when
+ *  `time/day` is mutually exclusive with an existing tag (`time/night`). */
+export function exclusiveImplicationTriggers(
+  rules: TagRules,
+  forbiddenPrefixes: readonly string[],
+): string[] {
+  if (forbiddenPrefixes.length === 0) return [];
+  const triggers: string[] = [];
+  for (const trigger of Object.keys(rules.implications ?? {})) {
+    const implied = expandImplications(rules, [trigger]);
+    if (implied.some((imp) => forbiddenPrefixes.some((p) => isUnder(imp, p)))) {
+      triggers.push(trigger);
+    }
+  }
+  return triggers.sort();
+}
+
+/** Whether `candidateTag` (or anything it implies, when `includeImplications` is true)
+ *  is mutually exclusive with any tag in `existingTags`. */
+export function isExcludedByExclusivity(
+  rules: TagRules,
+  candidateTag: string,
+  existingTags: readonly string[],
+  opts: { mode?: ExclusivityMode; includeImplications?: boolean } = {},
+): boolean {
+  const cand = normalize(candidateTag);
+  if (!cand || existingTags.length === 0) return false;
+  const forbidden = conflictingExclusiveTags(rules, existingTags, opts);
+  if (forbidden.length === 0) return false;
+  if (forbidden.some((p) => isUnder(cand, p))) return true;
+  if (opts.includeImplications) {
+    const implied = expandImplications(rules, [cand]);
+    if (implied.some((imp) => forbidden.some((p) => isUnder(imp, p)))) return true;
+  }
+  return false;
+}
+
+/** Resolve an ordered batch of explicit (already alias-resolved) tags against both
+ *  hierarchy redundancy and hard exclusivity rules. Later tags overwrite conflicting
+ *  earlier tags from the same hard exclusivity set. */
+export function resolveExplicitTagsBatch(rules: TagRules, tagsInOrder: readonly string[]): string[] {
+  let kept: string[] = [];
+  for (const raw of tagsInOrder) {
+    const t = normalize(raw);
+    if (!t) continue;
+    // Already covered by a kept tag (exact or more specific descendant)
+    if (kept.some((existing) => isUnder(existing, t))) continue;
+    const hardConflicts = conflictingExclusiveTags(rules, [t], { mode: "hard", includeImplications: true });
+    kept = kept.filter(
+      (existing) => !isUnder(t, existing) && !hardConflicts.some((p) => isUnder(existing, p)),
+    );
+    kept.push(t);
+  }
+  return kept;
+}
+
+/** Generate a fresh ID for a new exclusivity rule. */
+export function createExclusivityRuleId(rules: TagRules): string {
+  const existing = new Set((rules.exclusivities ?? []).map((r) => r.id));
+  let n = (rules.exclusivities?.length ?? 0) + 1;
+  while (existing.has(`ex-${n}`)) n++;
+  return `ex-${n}`;
+}
+
+export function setExclusivityMode(rules: TagRules, id: string, mode: ExclusivityMode): TagRules {
+  return {
+    ...rules,
+    exclusivities: (rules.exclusivities ?? []).map((r) => (r.id === id ? { ...r, mode } : r)),
+  };
+}
+
+export function addTagToExclusivityRule(
+  rules: TagRules,
+  id: string,
+  tag: string,
+  defaultMode: ExclusivityMode = "soft",
+): TagRules {
+  const n = normalize(tag);
+  if (!n) return rules;
+  const list = rules.exclusivities ?? [];
+  const exists = list.some((r) => r.id === id);
+  if (!exists) {
+    return {
+      ...rules,
+      exclusivities: [...list, { id, mode: defaultMode, tags: [n] }],
+    };
+  }
+  return {
+    ...rules,
+    exclusivities: list.map((r) =>
+      r.id === id ? { ...r, tags: r.tags.includes(n) ? r.tags : [...r.tags, n].sort() } : r,
+    ),
+  };
+}
+
+export function removeTagFromExclusivityRule(rules: TagRules, id: string, tag: string): TagRules {
+  const next: ExclusivityRule[] = [];
+  for (const r of rules.exclusivities ?? []) {
+    if (r.id !== id) {
+      next.push(r);
+      continue;
+    }
+    const tags = r.tags.filter((t) => t !== tag);
+    if (tags.length > 0) next.push({ ...r, tags });
+  }
+  return { ...rules, exclusivities: next };
+}
+
+export function removeExclusivityRule(rules: TagRules, id: string): TagRules {
+  return {
+    ...rules,
+    exclusivities: (rules.exclusivities ?? []).filter((r) => r.id !== id),
+  };
 }

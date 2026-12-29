@@ -461,6 +461,7 @@ class SuggestImagesReq(BaseModel):
     skip: int = 0
     scope: str | None = None
     excludeTag: str | None = None
+    excludeTags: list[str] | None = None
     excludeIds: list[str] | None = None
     denyIds: list[str] | None = None
     includeIds: list[str] | None = None
@@ -492,6 +493,7 @@ def suggest_images(req: SuggestImagesReq):
         skip=max(0, req.skip),
         scope=req.scope,
         exclude_tag=req.excludeTag,
+        exclude_tags=req.excludeTags,
         exclude_ids=req.excludeIds,
         deny_ids=req.denyIds,
         include_ids=req.includeIds,

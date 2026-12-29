@@ -18,6 +18,10 @@ const rules: TagRules = {
     "portrait/female": ["portrait/person"],
   },
   folderImplications: {},
+  exclusivities: [
+    { id: "ex-time", mode: "hard", tags: ["time/day", "time/night"] },
+    { id: "ex-mood", mode: "soft", tags: ["mood/calm", "mood/tense"] },
+  ],
 };
 
 const mkFile = (id: string, tags: string[], mtime = 1700000000000): FileSummary => ({
@@ -56,6 +60,16 @@ describe("optimistic tag computation", () => {
     // Replacing a descendant with its parent in the same operation adds the parent
     expect(computeOptimisticTags(["fanart/bna/michiru"], ["fanart/bna"], ["fanart/bna/michiru"], rules)).toEqual([
       "fanart/bna",
+    ]);
+
+    // Hard exclusivity overwrites conflicting tags (and descendants); soft allows co-tagging
+    expect(computeOptimisticTags(["time/day/noon", "sketch"], ["time/night"], [], rules)).toEqual([
+      "sketch",
+      "time/night",
+    ]);
+    expect(computeOptimisticTags(["mood/calm"], ["mood/tense"], [], rules)).toEqual([
+      "mood/calm",
+      "mood/tense",
     ]);
   });
 

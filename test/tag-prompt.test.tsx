@@ -4,11 +4,13 @@ import {
   appendStagedTag,
   cleanPromptTag,
   collectPendingTags,
+  excludedSuggestionPrefixSet,
   excludedSuggestionSet,
   filterSuggestedTagGroups,
   sampleSuggestFileIds,
   type SuggestedTagGroup,
 } from "refr/lib/tag-prompt";
+import type { TagRules } from "refr/lib/tag-rules";
 
 const groups: SuggestedTagGroup[] = [
   {
@@ -74,6 +76,34 @@ describe("tag-prompt helpers", () => {
     const filtered = filterSuggestedTagGroups(groups, excluded);
     expect(filtered.map((g) => g.root)).toEqual(["lighting", null]);
     expect(filtered[0]!.tags.map((t) => t.tag)).toEqual(["lighting/warm"]);
+  });
+
+  it("handles mutual exclusivity when staging tags and filtering suggested tag groups", () => {
+    const exclRules: TagRules = {
+      aliases: {},
+      implications: {},
+      folderImplications: {},
+      exclusivities: [
+        { id: "e1", mode: "hard", tags: ["lighting/warm", "lighting/cool"] },
+        { id: "e2", mode: "soft", tags: ["art/portrait", "sketch"] },
+      ],
+    };
+
+    // Staging a hard-exclusive tag replaces the conflicting staged tag in place
+    expect(appendStagedTag(["lighting/warm/sunset", "sketch"], "lighting/cool", { rules: exclRules })).toEqual([
+      "lighting/cool",
+      "sketch",
+    ]);
+    // Soft-exclusive tags can be staged together
+    expect(appendStagedTag(["art/portrait"], "sketch", { rules: exclRules })).toEqual(["art/portrait", "sketch"]);
+
+    // Both hard and soft exclusivity filter suggestions (including descendants)
+    const exclGroups: SuggestedTagGroup[] = [
+      { root: "lighting", tags: [{ tag: "lighting/warm", score: 0.9 }, { tag: "lighting/warm/golden", score: 0.8 }] },
+      { root: null, tags: [{ tag: "sketch", score: 0.7 }] },
+    ];
+    const prefixes = excludedSuggestionPrefixSet(["lighting/cool", "art/portrait"], exclRules);
+    expect(filterSuggestedTagGroups(exclGroups, excludedSuggestionSet(["lighting/cool", "art/portrait"]), prefixes)).toEqual([]);
   });
 
   it("dedupes, sorts, and deterministically samples large file selections for tag suggestions", () => {

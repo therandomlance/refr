@@ -53,6 +53,7 @@ export type CatalogStats = {
   tagRules: {
     implicationCount: number;
     aliasCount: number;
+    exclusivityCount: number;
     targets: {
       target: string;
       ruleCount: number;
@@ -277,6 +278,7 @@ export async function getCatalogStats(): Promise<CatalogStats> {
 
   const implicationCount = impGroups.reduce((sum, g) => sum + g.triggers.length + g.folders.length, 0);
   const aliasCount = Object.keys(rules.aliases).length;
+  const exclusivityCount = (rules.exclusivities ?? []).filter((r) => r.tags.length >= 2).length;
 
   // Storage & workspace
   const dbBytes =
@@ -301,7 +303,7 @@ export async function getCatalogStats(): Promise<CatalogStats> {
     libraries,
     formats: formatRows.map((r) => ({ label: r.format, count: Number(r.count) })).filter((r) => r.count > 0),
     tagTree: buildTagStatTree(flatTagTree),
-    tagRules: { implicationCount, aliasCount, targets },
+    tagRules: { implicationCount, aliasCount, exclusivityCount, targets },
     storage: {
       totalBytes: totalDataBytes,
       dbBytes,

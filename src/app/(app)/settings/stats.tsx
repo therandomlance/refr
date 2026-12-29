@@ -265,6 +265,10 @@ export function StatsPanel({ onOpenTagRules }: { onOpenTagRules: () => void }) {
               <strong>{data.tagRules.aliasCount.toLocaleString()}</strong>
               <span><Highlight text="Aliases" /></span>
             </div>
+            <div className="stats-mini-tile">
+              <strong>{data.tagRules.exclusivityCount.toLocaleString()}</strong>
+              <span><Highlight text="Exclusivity" /></span>
+            </div>
           </div>
 
           {data.tagRules.targets.length > 0 ? (

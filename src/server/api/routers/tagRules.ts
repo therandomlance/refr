@@ -4,10 +4,17 @@ import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import { getRules, saveRules, TagRulesInvalid } from "refr/server/services/tagRules";
 import { applyRulesToExisting } from "refr/server/services/tags";
 
+const exclusivityRuleInput = z.object({
+  id: z.string().default(""),
+  mode: z.enum(["hard", "soft"]).default("soft"),
+  tags: z.array(z.string()).default([]),
+});
+
 const rulesInput = z.object({
   aliases: z.record(z.string(), z.string()),
   implications: z.record(z.string(), z.array(z.string())),
   folderImplications: z.record(z.string(), z.array(z.string())).default({}),
+  exclusivities: z.array(exclusivityRuleInput).default([]),
 });
 
 /** Tag aliases + implications (data/tag-rules.json), edited on Settings → Tag rules. */

@@ -1,8 +1,20 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { KEYWORD_NAMES, parseValueKeyword } from "./keywords";
 import { ancestors, isUnder, normalize } from "./tag-names";
-import { EMPTY_RULES, expandImplications, resolveAlias, type TagRules } from "./tag-rules";
-import { excludedSuggestionSet, filterSuggestedTagGroups, type SuggestedTagGroup } from "./tag-prompt";
+import {
+  conflictingExclusiveTags,
+  EMPTY_RULES,
+  expandImplications,
+  resolveAlias,
+  resolveExplicitTagsBatch,
+  type TagRules,
+} from "./tag-rules";
+import {
+  excludedSuggestionPrefixSet,
+  excludedSuggestionSet,
+  filterSuggestedTagGroups,
+  type SuggestedTagGroup,
+} from "./tag-prompt";
 import type { TimelineBucket } from "./timeline";
 import type { FileSummary, ListResult, Token } from "refr/server/services/search";
 
@@ -34,24 +46,28 @@ const KEYWORD_SET = new Set<string>(KEYWORD_NAMES);
 
 /** Client-side mirror of server `setTags` (`src/server/services/tags.ts`).
  *  Resolves aliases, skips additions already covered by a descendant, expands
- *  implications (only for uncovered files), removes redundant strict ancestors,
- *  and applies removals. */
+ *  implications (only for uncovered files), removes redundant strict ancestors
+ *  and hard-exclusivity conflicts, and applies removals. */
 export function computeOptimisticTags(
   current: readonly string[],
   add: readonly string[],
   remove: readonly string[],
   rules: TagRules = EMPTY_RULES,
 ): string[] {
-  const rawExplicit = [...new Set(add.map((name) => resolveAlias(rules, name)).filter(Boolean))];
-  const explicit = rawExplicit.filter((t) => !rawExplicit.some((other) => other !== t && isUnder(other, t)));
+  const rawExplicit = add.map((name) => resolveAlias(rules, name)).filter(Boolean);
+  const explicit = resolveExplicitTagsBatch(rules, rawExplicit);
+  const explicitHardConflicts = conflictingExclusiveTags(rules, explicit, { mode: "hard" });
   const implied = expandImplications(rules, explicit).filter(
-    (t) => !explicit.some((e) => isUnder(e, t)),
+    (t) => !explicit.some((e) => isUnder(e, t)) && !explicitHardConflicts.some((p) => isUnder(t, p)),
   );
+  const hardConflictPrefixes = conflictingExclusiveTags(rules, [...explicit, ...implied], { mode: "hard" });
   const removeSet = new Set(remove.map(normalize).filter(Boolean));
   const set = new Set<string>();
   for (const t of current) {
     const n = normalize(t);
-    if (n && !removeSet.has(n)) set.add(n);
+    if (!n || removeSet.has(n)) continue;
+    if (hardConflictPrefixes.length > 0 && hardConflictPrefixes.some((p) => isUnder(n, p))) continue;
+    set.add(n);
   }
 
   const isCovered = (tag: string) => {
@@ -481,19 +497,19 @@ export function patchOptimisticTagCaches(
     }
   }
 
-  // 7. ml.suggestTagGroupsForFile (immediately hide newly added tags + ancestors)
+  // 7. ml.suggestTagGroupsForFile (immediately hide newly added tags, ancestors, and exclusive peers)
   if (opts.add.length > 0) {
-    const addedSet = excludedSuggestionSet(
-      computeOptimisticTags([], opts.add, [], rules),
-    );
-    if (addedSet.size > 0) {
+    const effectiveAdded = computeOptimisticTags([], opts.add, [], rules);
+    const addedSet = excludedSuggestionSet(effectiveAdded);
+    const exclusivePrefixes = excludedSuggestionPrefixSet(effectiveAdded, rules);
+    if (addedSet.size > 0 || exclusivePrefixes.size > 0) {
       for (const [key, data] of queryClient.getQueriesData<SuggestedTagGroup[]>({
         queryKey: [["ml", "suggestTagGroupsForFile"]],
       })) {
         if (!Array.isArray(data)) continue;
         const input = queryInputOf<{ fileId?: string }>(key);
         if (!input?.fileId || !fileIdSet.has(input.fileId)) continue;
-        const next = filterSuggestedTagGroups(data, addedSet);
+        const next = filterSuggestedTagGroups(data, addedSet, exclusivePrefixes);
         saveAndSet(key, data, next);
       }
     }
@@ -594,6 +610,7 @@ export function applyExactTagChangesToCaches(
     const after = input?.fileId ? byFile.get(input.fileId) : undefined;
     if (!after || after.length === 0) continue;
     const excluded = excludedSuggestionSet(after);
-    queryClient.setQueryData(key, filterSuggestedTagGroups(data, excluded));
+    const exclusivePrefixes = excludedSuggestionPrefixSet(after, rules);
+    queryClient.setQueryData(key, filterSuggestedTagGroups(data, excluded, exclusivePrefixes));
   }
 }

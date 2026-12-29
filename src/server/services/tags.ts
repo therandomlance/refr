@@ -6,7 +6,14 @@ import { finishTagVectorInvalidation, invalidateAllTagVectors, invalidateTagVect
 
 import { ancestors, isUnder, normalize } from "refr/lib/tag-names";
 import { matchTier } from "refr/lib/match";
-import { expandImplications, resolveAlias, rewriteRuleTags, type TagRules } from "refr/lib/tag-rules";
+import {
+  conflictingExclusiveTags,
+  expandImplications,
+  resolveAlias,
+  resolveExplicitTagsBatch,
+  rewriteRuleTags,
+  type TagRules,
+} from "refr/lib/tag-rules";
 import { resolveAliasedPath } from "refr/lib/timeline";
 import { getRules, updateRules } from "./tagRules";
 import * as config from "./config";
@@ -103,30 +110,56 @@ async function getOrCreateTag(name: string): Promise<number> {
   return row.id;
 }
 
-/** Bulk add/remove tags on files. Added names go through the tag-rule aliases
- *  and pull in their implications (src/lib/tag-rules.ts). Adding a tag skips
- *  files that already carry it or a more specific descendant, and removes any
+/** Bulk add/remove tags on files. Added names go through the tag-rule aliases,
+ *  pull in their implications, and overwrite conflicting tags from any hard
+ *  mutual-exclusivity rule (src/lib/tag-rules.ts). Adding a tag skips files
+ *  that already carry it or a more specific descendant, and removes any
  *  now-redundant ancestor tags from the affected files (a child implies its
  *  parents). */
 export async function setTags(fileIds: string[], add: string[], remove: string[]) {
   const rules = getRules();
-  const rawExplicit = [...new Set(add.map((name) => resolveAlias(rules, name)).filter(Boolean))];
-  const explicit = rawExplicit.filter((t) => !rawExplicit.some((other) => other !== t && isUnder(other, t)));
-  // an implied tag that's an ancestor of an explicit one is already covered
-  const implied = expandImplications(rules, explicit).filter((t) => !explicit.some((e) => isUnder(e, t)));
-  return applyTags(fileIds, explicit, remove, implied);
+  const rawExplicit = add.map((name) => resolveAlias(rules, name)).filter(Boolean);
+  const explicit = resolveExplicitTagsBatch(rules, rawExplicit);
+  const explicitHardConflicts = conflictingExclusiveTags(rules, explicit, { mode: "hard" });
+  // an implied tag that's an ancestor of an explicit one is already covered,
+  // and shouldn't contradict an explicitly added hard-exclusive tag
+  const implied = expandImplications(rules, explicit).filter(
+    (t) => !explicit.some((e) => isUnder(e, t)) && !explicitHardConflicts.some((p) => isUnder(t, p)),
+  );
+  const hardConflictPrefixes = conflictingExclusiveTags(rules, [...explicit, ...implied], { mode: "hard" });
+  return applyTags(fileIds, explicit, remove, implied, {
+    rules,
+    hardConflictPrefixes,
+    overwriteHardConflicts: true,
+  });
 }
 
 /** Explicit and implied tags are only added to files that don't already carry
  *  them or a more specific descendant (after accounting for `remove`), so bulk
- *  tagging and rules never stack a redundant parent onto an already-tagged file. */
-async function applyTags(fileIds: string[], add: string[], remove: string[], implied: string[]) {
+ *  tagging and rules never stack a redundant parent onto an already-tagged file.
+ *  When `overwriteHardConflicts` is true (manual `setTags`), existing tags that
+ *  conflict with added/implied tags under a hard exclusivity rule are removed;
+ *  otherwise (scan/backfill implications) conflicting implied tags are skipped. */
+async function applyTags(
+  fileIds: string[],
+  add: string[],
+  remove: string[],
+  implied: string[],
+  opts: {
+    rules?: TagRules;
+    hardConflictPrefixes?: string[];
+    overwriteHardConflicts?: boolean;
+  } = {},
+) {
   if (fileIds.length === 0) return { changes: [] as TagChange[] };
   fileIds = [...new Set(fileIds)];
   const rawAddNorm = [...new Set(add.map(normalize).filter(Boolean))];
   const addNorm = rawAddNorm.filter((t) => !rawAddNorm.some((other) => other !== t && isUnder(other, t)));
   const impliedNorm = [...new Set(implied.map(normalize).filter(Boolean))];
   const removeNorm = [...new Set(remove.map(normalize).filter(Boolean))];
+  const rules = opts.rules ?? getRules();
+  const overwriteHardConflicts = opts.overwriteHardConflicts ?? false;
+  const hardConflictPrefixes = overwriteHardConflicts ? (opts.hardConflictPrefixes ?? []) : [];
   if (addNorm.length === 0 && impliedNorm.length === 0 && removeNorm.length === 0) {
     return { changes: [] as TagChange[] };
   }
@@ -135,15 +168,24 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
     const before = await namesFor(tx, fileIds);
     const removeSet = new Set(removeNorm);
     const presentNames = new Set<string>();
-    // Track surviving tags per file (excluding tags being removed in this call)
-    // so neither explicit nor implied additions stack a redundant parent onto a
-    // file that already carries a more specific descendant.
+    const overwrittenByTag = new Map<string, string[]>();
+    // Track surviving tags per file (excluding tags being removed or overwritten
+    // by hard exclusivity rules in this call) so neither explicit nor implied
+    // additions stack a redundant parent onto a file that already carries a
+    // more specific descendant.
     const effectiveByFile = new Map<string, Set<string>>();
     for (const [fid, tags] of before) {
       const s = new Set<string>();
       for (const t of tags) {
         presentNames.add(t);
-        if (!removeSet.has(t)) s.add(t);
+        if (removeSet.has(t)) continue;
+        if (hardConflictPrefixes.length > 0 && hardConflictPrefixes.some((p) => isUnder(t, p))) {
+          const list = overwrittenByTag.get(t);
+          if (list) list.push(fid);
+          else overwrittenByTag.set(t, [fid]);
+          continue;
+        }
+        s.add(t);
       }
       effectiveByFile.set(fid, s);
     }
@@ -167,14 +209,21 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
 
     const impliedTargets = new Map<string, string[]>();
     for (const n of impliedNorm) {
+      const impliedHardConflicts = overwriteHardConflicts
+        ? []
+        : conflictingExclusiveTags(rules, [n], { mode: "hard" });
       const uncovered: string[] = [];
       for (const fid of fileIds) {
         const cur = effectiveByFile.get(fid)!;
-        let covered = false;
+        let skip = false;
         for (const existing of cur) {
-          if (isUnder(existing, n)) { covered = true; break; }
+          if (isUnder(existing, n)) { skip = true; break; }
+          if (impliedHardConflicts.length > 0 && impliedHardConflicts.some((p) => isUnder(existing, p))) {
+            skip = true;
+            break;
+          }
         }
-        if (!covered) {
+        if (!skip) {
           uncovered.push(fid);
           cur.add(n);
         }
@@ -242,6 +291,22 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
       }
     }
 
+    // Remove tags overwritten by hard mutual exclusivity rules.
+    const overwrittenNames = [...overwrittenByTag.keys()];
+    if (overwrittenNames.length > 0) {
+      const ovPlaceholders = overwrittenNames.map(() => "?").join(",");
+      for (let i = 0; i < fileIds.length; i += 400) {
+        const batch = fileIds.slice(i, i + 400);
+        await tx.$executeRawUnsafe(
+          `DELETE FROM FileTag
+           WHERE fileId IN (${batch.map(() => "?").join(",")})
+             AND tagId IN (SELECT id FROM Tag WHERE name IN (${ovPlaceholders}))`,
+          ...batch,
+          ...overwrittenNames,
+        );
+      }
+    }
+
     const removedNames = removeNorm.filter((n) => presentNames.has(n));
     if (removedNames.length > 0) {
       const remPlaceholders = removedNames.map(() => "?").join(",");
@@ -255,7 +320,9 @@ async function applyTags(fileIds: string[], add: string[], remove: string[], imp
           ...removedNames,
         );
       }
-      await pruneUnusedTags(tx, removedNames);
+    }
+    if (removedNames.length > 0 || overwrittenNames.length > 0) {
+      await pruneUnusedTags(tx, [...removedNames, ...overwrittenNames]);
     }
 
     const after = await namesFor(tx, fileIds);
@@ -865,6 +932,124 @@ export async function clearRedundantParentTags(): Promise<{ removed: number; fil
     const affectedTags = [...new Set([...tagNames].flatMap((n) => ancestors(n)))];
     await invalidateTagVectorsInTx(tx, affectedTags);
     return { removed: rows.length, files: files.size, affectedTags };
+  });
+
+  if (result.removed > 0) {
+    invalidateTreeCache();
+    finishTagVectorInvalidation(result.affectedTags);
+  }
+  return { removed: result.removed, files: result.files };
+}
+
+async function findHardExclusivityConflicts(
+  tx: { $queryRawUnsafe: typeof db.$queryRawUnsafe },
+): Promise<{ links: { fileId: string; tagId: number; name: string }[]; files: number }> {
+  const hardRules = (getRules().exclusivities ?? []).filter(
+    (r) => r.mode === "hard" && r.tags.length >= 2,
+  );
+  if (hardRules.length === 0) return { links: [], files: 0 };
+
+  const allTags = await tx.$queryRawUnsafe<{ id: bigint | number; name: string }[]>(
+    `SELECT id, name FROM Tag`,
+  );
+  if (allTags.length === 0) return { links: [], files: 0 };
+
+  const tagNameById = new Map<number, string>();
+  const normalizedTags: { id: number; name: string }[] = [];
+  for (const t of allTags) {
+    const id = Number(t.id);
+    const norm = normalize(t.name);
+    tagNameById.set(id, norm);
+    normalizedTags.push({ id, name: norm });
+  }
+
+  const seen = new Set<string>();
+  const links: { fileId: string; tagId: number; name: string }[] = [];
+  const files = new Set<string>();
+
+  for (const rule of hardRules) {
+    const memberPairs: [number, number][] = [];
+    const matchedMembers = new Set<number>();
+    for (const t of normalizedTags) {
+      for (let mIdx = 0; mIdx < rule.tags.length; mIdx++) {
+        if (isUnder(t.name, rule.tags[mIdx]!)) {
+          memberPairs.push([t.id, mIdx]);
+          matchedMembers.add(mIdx);
+          break;
+        }
+      }
+    }
+    if (matchedMembers.size < 2) continue;
+
+    const rows = await tx.$queryRawUnsafe<{ fileId: string; tagId: bigint | number }[]>(
+      `WITH members(tagId, mIdx) AS (
+         SELECT CAST(json_extract(value, '$[0]') AS INTEGER),
+                CAST(json_extract(value, '$[1]') AS INTEGER)
+         FROM json_each(?)
+       ),
+       conflicts(fileId) AS (
+         SELECT ft.fileId
+         FROM FileTag ft
+         JOIN members m ON m.tagId = ft.tagId
+         GROUP BY ft.fileId
+         HAVING COUNT(DISTINCT m.mIdx) >= 2
+       )
+       SELECT ft.fileId AS fileId, ft.tagId AS tagId
+       FROM conflicts c
+       JOIN FileTag ft ON ft.fileId = c.fileId
+       JOIN members m ON m.tagId = ft.tagId`,
+      JSON.stringify(memberPairs),
+    );
+    for (const r of rows) {
+      const tid = Number(r.tagId);
+      const key = `${r.fileId}\0${tid}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      files.add(r.fileId);
+      links.push({ fileId: r.fileId, tagId: tid, name: tagNameById.get(tid) ?? "" });
+    }
+  }
+  return { links, files: files.size };
+}
+
+/** Count FileTag links where a file carries tags from two or more members of the
+ *  same hard mutual-exclusivity rule. */
+export async function countHardExclusivityConflicts(): Promise<{ links: number; files: number }> {
+  const { links, files } = await findHardExclusivityConflicts(db);
+  return { links: links.length, files };
+}
+
+/** Remove all conflicting FileTag links from every file violating a hard
+ *  mutual-exclusivity rule (so the user can re-tag cleanly without guessing). */
+export async function clearHardExclusivityConflicts(): Promise<{ removed: number; files: number }> {
+  const result = await db.$transaction(async (tx) => {
+    const { links, files } = await findHardExclusivityConflicts(tx);
+    if (links.length === 0) return { removed: 0, files: 0, affectedTags: [] as string[] };
+
+    const byTag = new Map<number, string[]>();
+    const tagNames = new Set<string>();
+    for (const r of links) {
+      const list = byTag.get(r.tagId);
+      if (list) list.push(r.fileId);
+      else byTag.set(r.tagId, [r.fileId]);
+      if (r.name) tagNames.add(r.name);
+    }
+
+    for (const [tid, fileIds] of byTag) {
+      for (let i = 0; i < fileIds.length; i += 400) {
+        const batch = fileIds.slice(i, i + 400);
+        await tx.$executeRawUnsafe(
+          `DELETE FROM FileTag WHERE tagId = ? AND fileId IN (${batch.map(() => "?").join(",")})`,
+          tid,
+          ...batch,
+        );
+      }
+    }
+
+    await pruneUnusedTags(tx, tagNames);
+    const affectedTags = [...new Set([...tagNames].flatMap((n) => ancestors(n)))];
+    await invalidateTagVectorsInTx(tx, affectedTags);
+    return { removed: links.length, files, affectedTags };
   });
 
   if (result.removed > 0) {

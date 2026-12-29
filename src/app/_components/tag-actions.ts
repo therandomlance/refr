@@ -154,6 +154,12 @@ export function useTagEdit() {
       const result = await edit.mutateAsync(input);
       if (state) state.inFlight = Math.max(0, state.inFlight - 1);
 
+      const removedAnyTag =
+        hadRemovals ||
+        result.changes.some((c) => {
+          const afterSet = new Set(c.after);
+          return c.before.some((t) => !afterSet.has(t));
+        });
       if (queryClient && result.changes.length > 0) {
         applyExactTagChangesToCaches(queryClient, result.changes, {
           rules,
@@ -161,8 +167,8 @@ export function useTagEdit() {
         });
       }
       if (!callbacks.deferInvalidate) {
-        if (queryClient) scheduleSurgicalInvalidate(queryClient, hadRemovals);
-        else invalidate(hadRemovals);
+        if (queryClient) scheduleSurgicalInvalidate(queryClient, removedAnyTag);
+        else invalidate(removedAnyTag);
       }
       callbacks.onSuccess?.();
       notify({

@@ -361,6 +361,74 @@ class SuggestEngineTest(unittest.TestCase):
         self.assertEqual(s_appended.shape[0], len(X))
         self.assertEqual(mtl._logits_fp16.shape[0], len(X))
 
+    def test_exclude_tags_masks_exclusive_members_across_scopes(self):
+        X, ids, index, mem, centers = make_anisotropic_dataset(seed=31)
+        engine = suggest_engine.SuggestionEngine("test-excl__v1", "cpu", None, None)
+        stamp = (len(X), 1)
+        snap_fn = lambda: (X, index, stamp, mem)
+        text_fn = lambda texts: np.stack([suggest_engine.unit_vec(centers[0]) for _ in texts])
+
+        beta_ids = {ids[i] for i in mem.of("art/beta")}
+        gamma_ids = {ids[i] for i in mem.of("ref/gamma")}
+
+        # Global scope with exclude_tags drops art/beta and ref/gamma rows
+        res_excl = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=200,
+            scope="global",
+            exclude_tag="art/alpha",
+            exclude_tags=["art/beta", "ref/gamma"],
+        )
+        got_excl = {r["fileId"] for r in res_excl}
+        self.assertTrue(got_excl.isdisjoint(beta_ids))
+        self.assertTrue(got_excl.isdisjoint(gamma_ids))
+
+        # Siblings scope with exclude_tags=["art/beta"] excludes all sibling rows -> []
+        res_sib_excl = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=200,
+            scope="siblings",
+            exclude_tag="art/alpha",
+            exclude_tags=["art/beta"],
+        )
+        self.assertEqual(res_sib_excl, [])
+
+        # Same siblings scope without exclude_tags (ignoreExclusivity) returns art/beta rows
+        res_sib_ign = engine.suggest_images(
+            tag="art/alpha",
+            mode="local",
+            mat=X,
+            ids=ids,
+            index=index,
+            mat_stamp=stamp,
+            mem=mem,
+            mem_stamp=1,
+            get_snapshot=snap_fn,
+            encode_text_fn=text_fn,
+            k=200,
+            scope="siblings",
+            exclude_tag="art/alpha",
+        )
+        self.assertEqual({r["fileId"] for r in res_sib_ign}, beta_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

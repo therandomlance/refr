@@ -13,6 +13,7 @@ export function SuggestedTagGroups({
   disabled = false,
   storageKey = "refr:viewer-suggest-collapsed",
   excludeTags,
+  excludePrefixes,
   heading,
   className,
 }: {
@@ -22,14 +23,16 @@ export function SuggestedTagGroups({
   storageKey?: string;
   /** Normalized tags (and ancestors) to hide from suggestions. */
   excludeTags?: ReadonlySet<string>;
+  /** Normalized tag prefixes (e.g. mutually exclusive tags) to hide from suggestions. */
+  excludePrefixes?: ReadonlySet<string>;
   /** Optional heading rendered only when at least one suggestion remains visible. */
   heading?: React.ReactNode;
   className?: string;
 }) {
   const [collapsedRoots, setCollapsedRoots] = usePersistentStringSet(storageKey);
   const visible = useMemo(
-    () => filterSuggestedTagGroups(groups, excludeTags),
-    [groups, excludeTags],
+    () => filterSuggestedTagGroups(groups, excludeTags, excludePrefixes),
+    [groups, excludeTags, excludePrefixes],
   );
   if (visible.length === 0) return null;
 

@@ -23,7 +23,12 @@ import { StudyFilterDefs, StudyImage } from "./study-image";
 import { Markdown } from "./markdown";
 import { thumbUrl } from "refr/lib/thumbs";
 import { isUnder } from "refr/lib/tag-names";
-import { appendStagedTag, cleanPromptTag, excludedSuggestionSet } from "refr/lib/tag-prompt";
+import {
+  appendStagedTag,
+  cleanPromptTag,
+  excludedSuggestionPrefixSet,
+  excludedSuggestionSet,
+} from "refr/lib/tag-prompt";
 import { PHONE_MAX_WIDTH, PHONE_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { createSwipeController, type SwipeController, type SwipeDir } from "refr/lib/viewer-swipe";
 import { createWheelNavController, type WheelNavController } from "refr/lib/viewer-wheel";
@@ -199,6 +204,7 @@ export function Viewer({
   const mlStatus = api.ml.ready.useQuery(undefined, { staleTime: 60_000 });
 
   const tagsQ = api.tags.forFiles.useQuery({ fileIds: [currentId] }, { staleTime: 60_000 });
+  const tagRulesQ = api.tagRules?.get?.useQuery?.(undefined, { staleTime: 5 * 60_000 });
   // Load suggestions immediately when the Tags sidebar is open without waiting on ml.ready
   // (server serves from cached embeddings + in-RAM tag matrix without hitting the sidecar).
   const suggestedQ = api.ml.suggestTagGroupsForFile.useQuery(
@@ -230,6 +236,10 @@ export function Viewer({
     () => excludedSuggestionSet([...(tagsQ.data ?? []), ...queuedTags]),
     [tagsQ.data, queuedTags],
   );
+  const excludedSuggestionPrefixes = useMemo(
+    () => excludedSuggestionPrefixSet([...(tagsQ.data ?? []), ...queuedTags], tagRulesQ?.data),
+    [tagsQ.data, queuedTags, tagRulesQ?.data],
+  );
 
   const flushQueued = useCallback(() => {
     const { fileId: targetId, tags } = stagedRef.current;
@@ -252,7 +262,7 @@ export function Viewer({
     if ((tagsQ.data ?? []).some((existing) => isUnder(existing, tag))) return;
     setStaged((prev) => {
       const base = prev.fileId === currentId ? prev.tags : [];
-      const nextTags = appendStagedTag(base, tag);
+      const nextTags = appendStagedTag(base, tag, { rules: tagRulesQ?.data });
       const next = { fileId: currentId, tags: nextTags };
       stagedRef.current = next;
       return next;
@@ -881,6 +891,7 @@ export function Viewer({
             <SuggestedTagGroups
               groups={suggestedQ.data!}
               excludeTags={excludedSuggestions}
+              excludePrefixes={excludedSuggestionPrefixes}
               heading={<h3>Suggested</h3>}
               onPick={stageTag}
             />

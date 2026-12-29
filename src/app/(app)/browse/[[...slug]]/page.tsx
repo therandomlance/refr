@@ -504,13 +504,14 @@ export default function BrowsePage() {
     "global",
     SUGGESTION_SCOPES,
   );
+  const [ignoreExclusivity, setIgnoreExclusivity] = useState(false);
   const scopeOptions = useMemo(() => availableSuggestionScopes(mode === "tags" ? selected : null), [mode, selected]);
   const effectiveScope = useMemo(
     () => resolveSuggestionScope(suggestionScope, mode === "tags" ? selected : null),
     [suggestionScope, mode, selected],
   );
   const suggestions = api.ml.suggestImages.useQuery(
-    { tag: selected ?? "", scope: effectiveScope },
+    { tag: selected ?? "", scope: effectiveScope, ignoreExclusivity },
     {
       ...staticSuggestionOptions,
       enabled: mode === "tags" && selected !== null && suggestionsOpen && mlStatus.data?.state === "ready",
@@ -1181,13 +1182,18 @@ export default function BrowsePage() {
                     hasRawData={(suggestions.data?.length ?? 0) > 0}
                     isLoading={suggestions.isLoading}
                     isFetching={suggestions.isFetching}
-                    refreshKey={`${selected}\0${effectiveScope}\0${suggestions.dataUpdatedAt}`}
+                    refreshKey={`${selected}\0${effectiveScope}\0${ignoreExclusivity}\0${suggestions.dataUpdatedAt}`}
                     open={suggestionsOpen}
                     setOpen={setSuggestionsOpen}
                     scope={effectiveScope}
                     scopeOptions={scopeOptions}
                     onScopeChange={(nextScope) => {
                       setSuggestionScope(nextScope);
+                      if (!suggestionsOpen) setSuggestionsOpen(true);
+                    }}
+                    ignoreExclusivity={ignoreExclusivity}
+                    onIgnoreExclusivityChange={(next) => {
+                      setIgnoreExclusivity(next);
                       if (!suggestionsOpen) setSuggestionsOpen(true);
                     }}
                     onRefresh={() => void suggestions.refetch()}
@@ -1357,6 +1363,8 @@ function SuggestionStrip({
   scope,
   scopeOptions,
   onScopeChange,
+  ignoreExclusivity,
+  onIgnoreExclusivityChange,
   onRefresh,
   onOpen,
   onAccept,
@@ -1373,6 +1381,8 @@ function SuggestionStrip({
   scope: SuggestionScope;
   scopeOptions: SuggestionScopeOption[];
   onScopeChange: (scope: SuggestionScope) => void;
+  ignoreExclusivity: boolean;
+  onIgnoreExclusivityChange: (ignore: boolean) => void;
   onRefresh: () => void;
   onOpen: (id: string) => void;
   onAccept: (id: string) => void;
@@ -1425,6 +1435,17 @@ function SuggestionStrip({
             </option>
           ))}
         </select>
+        <label
+          className="flex items-center gap-1.5 font-normal text-fg-muted"
+          title="Include images that already carry a tag mutually exclusive with this tag"
+        >
+          <input
+            type="checkbox"
+            checked={ignoreExclusivity}
+            onChange={(e) => onIgnoreExclusivityChange(e.target.checked)}
+          />
+          Ignore exclusivity
+        </label>
         {open && (
           <>
             <button

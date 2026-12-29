@@ -7,9 +7,12 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { db } from "refr/server/db";
 import { forFiles, tree } from "./tags";
+import { getRules } from "./tagRules";
 import * as config from "./config";
 import { paths } from "./dataDir";
 import { thumbPath, hasThumb, thumbStatus } from "./thumbs";
+import { isUnder } from "refr/lib/tag-names";
+import { conflictingExclusiveTags, exclusiveImplicationTriggers } from "refr/lib/tag-rules";
 import type { TagModelMode } from "refr/lib/ml-models";
 import type { SuggestionScope } from "refr/lib/suggestion-scopes";
 
@@ -1321,9 +1324,10 @@ export function enqueueTagVectors(): Promise<void> {
 }
 
 /** Query the sidecar suggestion engine ('local' or 'graph' mode).
- *  Hidden duplicates and hierarchical scope masks (withinParent / siblings /
- *  excludeParent / excludeRoot) are resolved directly from the sidecar's in-RAM
- *  MembershipSnapshot to avoid full-table SQLite scans and large JSON payloads. */
+ *  Hidden duplicates, hierarchical scope masks (withinParent / siblings /
+ *  excludeParent / excludeRoot), and mutual-exclusivity tag exclusions are
+ *  resolved directly from the sidecar's in-RAM MembershipSnapshot to avoid
+ *  full-table SQLite scans and large JSON payloads. */
 export async function suggestImagesViaEngine(
   tagName: string,
   opts: {
@@ -1333,12 +1337,16 @@ export async function suggestImagesViaEngine(
     excludeTag?: string;
     excludeIds?: string[];
     includeIds?: string[];
+    ignoreExclusivity?: boolean;
   } = {},
 ): Promise<{ fileId: string; score: number }[]> {
   const mode = suggestionMode();
   const excluded = await getExclusions(tagName);
   const denyIds = [...excluded];
   const mergedExclude = [...(opts.excludeIds ?? []), ...denyIds];
+  const exclusiveTags = opts.ignoreExclusivity
+    ? []
+    : conflictingExclusiveTags(getRules(), tagName, { includeImplications: true });
   return post("/suggest/images", {
     tag: tagName,
     mode,
@@ -1346,6 +1354,7 @@ export async function suggestImagesViaEngine(
     skip: opts.skip ?? 0,
     ...(opts.scope ? { scope: opts.scope } : {}),
     ...(opts.excludeTag ? { excludeTag: opts.excludeTag } : {}),
+    ...(exclusiveTags.length ? { excludeTags: exclusiveTags } : {}),
     ...(mergedExclude.length ? { excludeIds: mergedExclude } : {}),
     ...(denyIds.length ? { denyIds } : {}),
     ...(opts.includeIds ? { includeIds: opts.includeIds } : {}),
@@ -1353,61 +1362,65 @@ export async function suggestImagesViaEngine(
 }
 
 /** Suggested images for a tag, excluding files already tagged or denied via ✕. */
-export async function suggestImagesForTag(tagName: string) {
+export async function suggestImagesForTag(tagName: string, opts: { ignoreExclusivity?: boolean } = {}) {
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, scope: "global", excludeTag: tagName });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "global", excludeTag: tagName, ...opts });
 }
 
 /** Suggested images for a tag, limited to files carrying the bare parent tag
  *  but no descendant of the parent (not yet sub-categorized under T or any sibling). */
-export async function suggestImagesWithinParent(tagName: string) {
+export async function suggestImagesWithinParent(tagName: string, opts: { ignoreExclusivity?: boolean } = {}) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, scope: "withinParent" });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "withinParent", ...opts });
 }
 
 /** Suggested images for a tag, excluding files tagged with the root ancestor
  *  or any descendant — images completely outside the root category. */
-export async function suggestImagesOutsideRoot(tagName: string) {
+export async function suggestImagesOutsideRoot(tagName: string, opts: { ignoreExclusivity?: boolean } = {}) {
   const root = tagName.split("/")[0]!;
   if (root === tagName) return [];
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, scope: "excludeRoot", excludeTag: root });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "excludeRoot", excludeTag: root, ...opts });
 }
 
 /** Suggested images for a tag, excluding files tagged with the parent tag
  *  or any descendant of the parent. */
-export async function suggestImagesOutsideParent(tagName: string) {
+export async function suggestImagesOutsideParent(tagName: string, opts: { ignoreExclusivity?: boolean } = {}) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, scope: "excludeParent", excludeTag: parent });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "excludeParent", excludeTag: parent, ...opts });
 }
 
 /** Suggested images for a tag, limited to files carrying any sibling tag
  *  (a direct descendant of the parent tag, including its subtags), excluding
  *  files already carrying `tagName` or its descendants. */
-export async function suggestImagesInSiblings(tagName: string) {
+export async function suggestImagesInSiblings(tagName: string, opts: { ignoreExclusivity?: boolean } = {}) {
   const parent = parentOf(tagName);
   if (!parent) return [];
   if (!(await isReady())) return [];
-  return suggestImagesViaEngine(tagName, { k: 60, scope: "siblings", excludeTag: tagName });
+  return suggestImagesViaEngine(tagName, { k: 60, scope: "siblings", excludeTag: tagName, ...opts });
 }
 
 /** Dispatch image suggestions for a tag by scope. */
-export async function suggestImagesByScope(tagName: string, scope: SuggestionScope) {
+export async function suggestImagesByScope(
+  tagName: string,
+  scope: SuggestionScope,
+  opts: { ignoreExclusivity?: boolean } = {},
+) {
   switch (scope) {
     case "global":
-      return suggestImagesForTag(tagName);
+      return suggestImagesForTag(tagName, opts);
     case "withinParent":
-      return suggestImagesWithinParent(tagName);
+      return suggestImagesWithinParent(tagName, opts);
     case "siblings":
-      return suggestImagesInSiblings(tagName);
+      return suggestImagesInSiblings(tagName, opts);
     case "excludeParent":
-      return suggestImagesOutsideParent(tagName);
+      return suggestImagesOutsideParent(tagName, opts);
     case "excludeRoot":
-      return suggestImagesOutsideRoot(tagName);
+      return suggestImagesOutsideRoot(tagName, opts);
   }
 }
 
@@ -1518,17 +1531,34 @@ function scoreTagsByRoot(
   return groups;
 }
 
+async function buildExcludedTagNames(existingTags: readonly string[]): Promise<Set<string>> {
+  // exclude existing tags AND their ancestors — a specific tag implies its parents
+  const excludeNames = new Set<string>();
+  for (const name of existingTags) {
+    for (const a of ancestors(name)) excludeNames.add(a);
+  }
+  const rules = getRules();
+  const forbidden = conflictingExclusiveTags(rules, existingTags, { includeImplications: true });
+  if (forbidden.length > 0) {
+    const triggers = exclusiveImplicationTriggers(rules, forbidden);
+    const prefixes = [...new Set([...forbidden, ...triggers])];
+    for (const p of prefixes) excludeNames.add(p);
+    const active = await tree();
+    for (const node of active) {
+      if (prefixes.some((p) => isUnder(node.name, p))) {
+        excludeNames.add(node.name);
+      }
+    }
+  }
+  return excludeNames;
+}
+
 async function excludedTagsForFile(fileId: string): Promise<Set<string>> {
   const existing = await db.$queryRawUnsafe<{ name: string }[]>(
     `SELECT t.name AS name FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ft.fileId = ?`,
     fileId,
   );
-  // exclude existing tags AND their ancestors — a specific tag implies its parents
-  const excludeNames = new Set<string>();
-  for (const e of existing) {
-    for (const a of ancestors(e.name)) excludeNames.add(a);
-  }
-  return excludeNames;
+  return buildExcludedTagNames(existing.map((e) => e.name));
 }
 
 async function trySuggestTagsShared(
@@ -1632,10 +1662,7 @@ async function selectionEmbeddingsAndExclusions(
   for (let i = 0; i < dim; i++) sum[i]! /= vectors.length;
   // forFiles = intersection of tags across the selection — those are no-ops to add
   const existing = await forFiles(unique);
-  const excludeNames = new Set<string>();
-  for (const name of existing) {
-    for (const a of ancestors(name)) excludeNames.add(a);
-  }
+  const excludeNames = await buildExcludedTagNames(existing);
   return { vectors, centroid: normalize(sum), excludeNames };
 }
 

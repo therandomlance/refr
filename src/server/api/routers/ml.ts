@@ -17,8 +17,16 @@ export const mlRouter = createTRPCRouter({
     .query(({ input }) => ml.similar(input.fileId)),
 
   suggestImages: protectedProcedure
-    .input(z.object({ tag: z.string(), scope: z.enum(SUGGESTION_SCOPES) }))
-    .query(({ input }) => ml.suggestImagesByScope(input.tag, input.scope)),
+    .input(z.object({
+      tag: z.string(),
+      scope: z.enum(SUGGESTION_SCOPES),
+      ignoreExclusivity: z.boolean().optional(),
+    }))
+    .query(({ input }) =>
+      ml.suggestImagesByScope(input.tag, input.scope, {
+        ignoreExclusivity: input.ignoreExclusivity,
+      }),
+    ),
 
   suggestImagesForTag: protectedProcedure
     .input(z.object({ tag: z.string() }))

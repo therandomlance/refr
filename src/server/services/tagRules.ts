@@ -9,10 +9,17 @@ import * as config from "./config";
 /** Storage for tag aliases + implications (`data/tag-rules.json`). Applying
  *  them lives in tags.ts; the pure logic in src/lib/tag-rules.ts. */
 
+const exclusivityRuleSchema = z.object({
+  id: z.string().default(""),
+  mode: z.enum(["hard", "soft"]).default("soft"),
+  tags: z.array(z.string()).default([]),
+});
+
 const rulesSchema = z.object({
   aliases: z.record(z.string(), z.string()).default({}),
   implications: z.record(z.string(), z.array(z.string())).default({}),
   folderImplications: z.record(z.string(), z.array(z.string())).default({}),
+  exclusivities: z.array(exclusivityRuleSchema).default([]),
 });
 
 /** Tag rules once held `timelineHidden`; move those tags into config's

@@ -97,6 +97,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "Tag links",
       "Implications",
       "Aliases",
+      "Exclusivity",
       "Implied tag",
       "Rules",
       "Tagged files",
@@ -124,6 +125,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     searchableText: [
       "Implications",
       "Aliases",
+      "Exclusivity",
+      "Mutually exclusive sets",
+      "New set",
+      "Soft",
+      "Hard",
       "Implied tag",
       "Target tag",
       "Triggers",
@@ -133,6 +139,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "Apply to existing files",
       "When a file gets any trigger tag (or a tag beneath it), or is scanned inside a trigger folder (or a subfolder), it also gets the implied tag, transitively.",
       "Typing a shorthand while tagging or searching swaps it for the target tag. Also works as a prefix.",
+      "Each set is an unordered group of tags (and their subtags) that should not be suggested together. Hard rules also overwrite an existing conflicting tag when you manually add another from the set; soft rules suppress suggestions while still allowing manual co-tagging.",
     ],
   },
   {
@@ -292,6 +299,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "Re-reads photo orientation/dimensions and regenerates all thumbnails",
       "Clear redundant parent tags",
       "Removes parent tags on images that already have a more specific child tag",
+      "Clear hard exclusivity conflicts",
+      "Removes conflicting tags on images that violate a hard mutual-exclusivity rule",
     ],
   },
 ];

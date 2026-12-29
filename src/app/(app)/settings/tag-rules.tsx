@@ -12,20 +12,27 @@ import { Highlight } from "./highlight";
 import {
   addFolderImplication,
   addImplication,
+  addTagToExclusivityRule,
+  createExclusivityRuleId,
   EMPTY_RULES,
   groupAliasesByTarget,
   groupAllImplicationsByImplied,
   normalizeFolderPath,
   removeAliasTarget,
+  removeExclusivityRule,
   removeFolderImplication,
   removeImplication,
   removeImpliedTarget,
+  removeTagFromExclusivityRule,
   sanitizeRules,
+  setExclusivityMode,
   validateRules,
+  type ExclusivityMode,
+  type ExclusivityRule,
   type TagRules,
 } from "refr/lib/tag-rules";
 
-type Section = "implications" | "aliases";
+type Section = "implications" | "aliases" | "exclusivity";
 type TriggerKind = "tag" | "folder";
 
 type PendingRemoval =
@@ -33,7 +40,8 @@ type PendingRemoval =
   | { kind: "implication-folder"; folder: string; implied: string }
   | { kind: "implication-target"; implied: string; count: number }
   | { kind: "alias-shorthand"; from: string; target: string }
-  | { kind: "alias-target"; target: string; count: number };
+  | { kind: "alias-target"; target: string; count: number }
+  | { kind: "exclusivity-rule"; id: string; tags: string[] };
 
 function splitPath(value: string): { ns: string; leaf: string } {
   const i = value.lastIndexOf("/");
@@ -61,11 +69,17 @@ function FolderPath({ folder }: { folder: string }) {
 }
 
 /**
- * Settings → Tags: many → one split-pane editor for implications
- * (`[tag & folder triggers] ⇒ implied`) and aliases (`[shorthands] → target`).
- * Left column selects the implied/target tag; right column lists its triggers/shorthands.
+ * Settings → Tags: editor for implications (`[tag & folder triggers] ⇒ implied`),
+ * aliases (`[shorthands] → target`), and mutual exclusivity (discrete unordered
+ * sets of tags, hard or soft).
  */
-export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
+export function TagRulesEditor({
+  aliases = [],
+  onOpenMaintenance,
+}: {
+  aliases?: string[];
+  onOpenMaintenance?: () => void;
+}) {
   const utils = api.useUtils();
   const notify = useActionFeedback();
   const rulesQ = api.tagRules.get.useQuery();
@@ -73,9 +87,11 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
     meta: { customFeedback: true },
     onSuccess: (rules) => {
       utils.tagRules.get.setData(undefined, rules);
-      // aliases also apply to timeline-excluded tags
+      // aliases also apply to timeline-excluded tags; exclusivity affects suggestions & maintenance count
       void utils.files.invalidate();
       void utils.search.invalidate();
+      void utils.ml.invalidate();
+      void utils.tags.countHardExclusivityConflicts.invalidate();
     },
   });
   const apply = api.tagRules.applyToExisting.useMutation({
@@ -94,12 +110,16 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
   const [tab, setTab] = useState<Section>("implications");
   const [triggerKind, setTriggerKind] = useState<TriggerKind>("tag");
   const [query, setQuery] = useState("");
-  const [selectedByTab, setSelectedByTab] = useState<Record<Section, string | null>>({
+  const [selectedByTab, setSelectedByTab] = useState<Record<"implications" | "aliases", string | null>>({
     implications: null,
     aliases: null,
   });
   // unsaved target newly added via `+` before its first trigger/shorthand is committed
-  const [draftTarget, setDraftTarget] = useState<{ section: Section; tag: string } | null>(null);
+  const [draftTarget, setDraftTarget] = useState<{ section: "implications" | "aliases"; tag: string } | null>(null);
+  // unsaved exclusivity set newly created via `+ New set` before its first tag is committed
+  const [draftExcl, setDraftExcl] = useState<ExclusivityRule | null>(null);
+  const [exclDrafts, setExclDrafts] = useState<Record<string, string>>({});
+  const [exclGens, setExclGens] = useState<Record<string, number>>({});
   const [addingTarget, setAddingTarget] = useState(false);
   const [sourceDraft, setSourceDraft] = useState("");
   const [sourceGen, setSourceGen] = useState(0);
@@ -116,6 +136,11 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
 
   const rules = rulesQ.data ?? EMPTY_RULES;
   const isImp = tab === "implications";
+  const isExcl = tab === "exclusivity";
+  const hasHardExcl = rules.exclusivities.some((r) => r.mode === "hard" && r.tags.length >= 2);
+  const hardConflictsQ = api.tags.countHardExclusivityConflicts.useQuery(undefined, {
+    enabled: isExcl && hasHardExcl,
+  });
   const unresolvedFolder = (p: string) => !p.startsWith("/") && !aliases.includes(p.split("/")[0]!.toLowerCase());
 
   const impGroupsAll = useMemo(
@@ -124,7 +149,20 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
   );
   const aliasGroupsAll = useMemo(() => groupAliasesByTarget(rules.aliases), [rules.aliases]);
 
+  const exclRules = useMemo(() => {
+    const base = rules.exclusivities ?? [];
+    const merged = draftExcl && !base.some((r) => r.id === draftExcl.id) ? [draftExcl, ...base] : base;
+    const q = query.trim().toLowerCase();
+    if (!q) return merged;
+    return merged.filter(
+      (r) =>
+        r.mode.includes(q) ||
+        r.tags.some((t) => t.toLowerCase().includes(q)),
+    );
+  }, [rules.exclusivities, draftExcl, query]);
+
   const groups = useMemo(() => {
+    if (tab === "exclusivity") return [];
     const base = isImp
       ? impGroupsAll.map(({ implied, triggers, folders }) => ({
           target: implied,
@@ -162,7 +200,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
       .filter((g): g is { target: string; items: string[]; folders: string[]; totalCount: number } => g !== null);
   }, [isImp, impGroupsAll, aliasGroupsAll, draftTarget, tab, query]);
 
-  const preferred = selectedByTab[tab];
+  const preferred = tab === "exclusivity" ? null : selectedByTab[tab];
   const active = groups.find((g) => g.target === preferred) ?? groups[0] ?? null;
 
   /** Validate + save. Returns false (and shows errors under `section`) when invalid. */
@@ -183,6 +221,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
   };
 
   const selectTarget = (target: string) => {
+    if (tab === "exclusivity") return;
     setSelectedByTab((prev) => ({ ...prev, [tab]: target }));
     if (draftTarget && (draftTarget.section !== tab || draftTarget.tag !== target)) {
       setDraftTarget(null);
@@ -194,10 +233,48 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
     setTab(next);
     setAddingTarget(false);
     setDraftTarget(null);
+    setDraftExcl(null);
     setSourceDraft("");
     setSourceSeed(null);
     setSourceGen((g) => g + 1);
     setProblems(null);
+  };
+
+  const addNewExclSet = () => {
+    setProblems(null);
+    if (draftExcl) return;
+    const id = createExclusivityRuleId(rules);
+    setDraftExcl({ id, mode: "soft", tags: [] });
+  };
+
+  const changeExclMode = (rule: ExclusivityRule, mode: ExclusivityMode) => {
+    if (rule.mode === mode) return;
+    if (draftExcl?.id === rule.id && rule.tags.length === 0) {
+      setDraftExcl({ ...draftExcl, mode });
+      return;
+    }
+    commit(setExclusivityMode(rules, rule.id, mode), "exclusivity");
+  };
+
+  const addExclTag = (rule: ExclusivityRule, rawValue: string, suggestion?: string) => {
+    const tag = normalize(suggestion ?? rawValue);
+    if (!tag) return;
+    if (rule.tags.includes(tag)) {
+      setProblems(null);
+      setExclDrafts((prev) => ({ ...prev, [rule.id]: "" }));
+      setExclGens((prev) => ({ ...prev, [rule.id]: (prev[rule.id] ?? 0) + 1 }));
+      return;
+    }
+    const next = addTagToExclusivityRule(rules, rule.id, tag, rule.mode);
+    if (!commit(next, "exclusivity")) return;
+    if (draftExcl?.id === rule.id) setDraftExcl(null);
+    setExclDrafts((prev) => ({ ...prev, [rule.id]: "" }));
+    setExclGens((prev) => ({ ...prev, [rule.id]: (prev[rule.id] ?? 0) + 1 }));
+  };
+
+  const removeExclTag = (rule: ExclusivityRule, tag: string) => {
+    const next = removeTagFromExclusivityRule(rules, rule.id, tag);
+    removeSaved(next, "exclusivity", `Removed ${tag} from exclusivity set.`);
   };
 
   const switchTriggerKind = (next: TriggerKind) => {
@@ -214,6 +291,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
   };
 
   const addNewTarget = (raw: string, suggestion?: string) => {
+    if (tab === "exclusivity") return;
     const target = normalize(suggestion ?? raw);
     if (!target) return;
     setAddingTarget(false);
@@ -328,6 +406,18 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
       removeSaved({ ...rules, aliases: next }, "aliases", `Removed alias ${r.from}.`);
       return;
     }
+    if (r.kind === "exclusivity-rule") {
+      if (draftExcl?.id === r.id) {
+        setDraftExcl(null);
+        return;
+      }
+      removeSaved(
+        removeExclusivityRule(rules, r.id),
+        "exclusivity",
+        "Removed exclusivity set.",
+      );
+      return;
+    }
     if (draftTarget?.section === "aliases" && draftTarget.tag === r.target) {
       setDraftTarget(null);
     }
@@ -343,6 +433,7 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
   if (!rulesQ.data) return <p className="text-sm text-fg-subtle">Loading…</p>;
 
   const aliasTotal = Object.keys(rules.aliases).length;
+  const exclTotal = (rules.exclusivities ?? []).length;
   const hasAnyRules = aliasTotal > 0 || impGroupsAll.length > 0;
   const activeProblems = problems?.section === tab ? problems.list : [];
 
@@ -374,12 +465,22 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
           <button
             type="button"
             role="tab"
-            aria-selected={!isImp}
-            className={!isImp ? "on" : ""}
+            aria-selected={tab === "aliases"}
+            className={tab === "aliases" ? "on" : ""}
             onClick={() => switchTab("aliases")}
           >
             <Highlight text="Aliases" />
             <span className="ml-1.5 text-[11px] tabular-nums text-fg-subtle">{aliasTotal}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isExcl}
+            className={isExcl ? "on" : ""}
+            onClick={() => switchTab("exclusivity")}
+          >
+            <Highlight text="Exclusivity" />
+            <span className="ml-1.5 text-[11px] tabular-nums text-fg-subtle">{exclTotal}</span>
           </button>
         </div>
 
@@ -397,7 +498,13 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
             data-1p-ignore="true"
             data-lpignore="true"
             data-bwignore="true"
-            placeholder={isImp ? "Filter tags or folders…" : "Filter…"}
+            placeholder={
+              isImp
+                ? "Filter tags or folders…"
+                : isExcl
+                  ? "Filter sets by tag or mode…"
+                  : "Filter…"
+            }
             aria-label="Filter tag rules"
           />
           {query && (
@@ -413,6 +520,155 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
         </div>
       </div>
 
+      {isExcl ? (
+        <div className="tag-rules-excl-panel">
+          <div className="tag-rules-pane-head">
+            <span className="tag-rules-pane-title">
+              <Highlight text="Mutually exclusive sets" />
+              <Hint text="Each set is an unordered group of tags (and their subtags) that should not be suggested together. Hard rules also overwrite an existing conflicting tag when you manually add another from the set; soft rules suppress suggestions while still allowing manual co-tagging." />
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={draftExcl !== null}
+              onClick={addNewExclSet}
+            >
+              <Icon name="plus" size={14} />
+              <Highlight text="New set" />
+            </button>
+          </div>
+
+          {activeProblems.length > 0 && (
+            <div role="alert" className="border-b border-line px-3 py-2 text-xs text-danger">
+              {activeProblems.map((p) => <p key={p}>{p}</p>)}
+            </div>
+          )}
+
+          <div className="tag-rules-excl-list scroll-thin">
+            {exclRules.length > 0 ? (
+              exclRules.map((rule) => {
+                const isDraft = draftExcl?.id === rule.id;
+                const draftVal = exclDrafts[rule.id] ?? "";
+                const gen = exclGens[rule.id] ?? 0;
+                const tooSmall = rule.tags.length < 2;
+                return (
+                  <section key={rule.id} className={`tag-rules-excl-card ${rule.mode}`}>
+                    <div className="tag-rules-excl-card-head">
+                      <div className="tag-rules-excl-mode-wrap">
+                        <div className="seg seg-sm" role="group" aria-label="Exclusivity enforcement mode">
+                          <button
+                            type="button"
+                            className={rule.mode === "soft" ? "on" : ""}
+                            aria-pressed={rule.mode === "soft"}
+                            title="Suppresses suggestions; tags can still be added together manually"
+                            onClick={() => changeExclMode(rule, "soft")}
+                          >
+                            <Highlight text="Soft" />
+                          </button>
+                          <button
+                            type="button"
+                            className={rule.mode === "hard" ? "on" : ""}
+                            aria-pressed={rule.mode === "hard"}
+                            title="Suppresses suggestions and overwrites conflicting tags when added manually"
+                            onClick={() => changeExclMode(rule, "hard")}
+                          >
+                            <Highlight text="Hard" />
+                          </button>
+                        </div>
+                        <span className="tag-rules-excl-mode-desc">
+                          {rule.mode === "hard" ? "Overwrites on add" : "Suggestions only"}
+                        </span>
+                      </div>
+
+                      <div className="tag-rules-excl-card-meta">
+                        {tooSmall ? (
+                          <span className="tag-rules-excl-pill warn" title="Add at least 2 tags for this rule to take effect">
+                            {rule.tags.length === 0 ? "Empty" : "Add ≥ 2 tags"}
+                          </span>
+                        ) : (
+                          <span className="tag-rules-excl-pill">
+                            {rule.tags.length} tags
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="tag-rules-del"
+                          aria-label="Remove exclusivity set"
+                          title="Remove set"
+                          onClick={() => {
+                            if (isDraft || rule.tags.length === 0) {
+                              setDraftExcl(null);
+                            } else {
+                              setPendingRemoval({ kind: "exclusivity-rule", id: rule.id, tags: rule.tags });
+                            }
+                          }}
+                        >
+                          <Icon name="close" size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="tag-rules-excl-chips">
+                      {rule.tags.length > 0 ? (
+                        rule.tags.map((tag) => (
+                          <span key={tag} className="tag-rules-excl-chip">
+                            <TagPath tag={tag} />
+                            <button
+                              type="button"
+                              className="tag-rules-excl-chip-del"
+                              aria-label={`Remove ${tag} from set`}
+                              title={`Remove ${tag}`}
+                              onClick={() => removeExclTag(rule, tag)}
+                            >
+                              <Icon name="close" size={12} />
+                            </button>
+                          </span>
+                        ))
+                      ) : (
+                        <span className="tag-rules-excl-placeholder">
+                          Add tags below that shouldn&rsquo;t be suggested together.
+                        </span>
+                      )}
+                    </div>
+
+                    <form
+                      className="tag-rules-excl-add"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        addExclTag(rule, draftVal);
+                      }}
+                    >
+                      <div className="tag-rules-form-field">
+                        <TagInput
+                          key={`excl-${rule.id}-${gen}`}
+                          autoFocus={isDraft}
+                          keepOnCommit
+                          placeholder="Add tag to set…"
+                          onRawChange={(raw) => setExclDrafts((prev) => ({ ...prev, [rule.id]: raw }))}
+                          onCommit={(raw, suggestion) => addExclTag(rule, raw, suggestion)}
+                        />
+                      </div>
+                      <button type="submit" className="btn sm" disabled={!draftVal.trim()}>
+                        Add
+                      </button>
+                    </form>
+                  </section>
+                );
+              })
+            ) : (
+              <div className="tag-rules-empty">
+                <p>{query ? "No matching sets." : "No mutual exclusivity sets yet."}</p>
+                {!query && (
+                  <button type="button" className="btn sm mt-2.5" onClick={addNewExclSet}>
+                    <Icon name="plus" size={14} />
+                    New set
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
       <div className="tag-rules-split">
         {/* Left column: implied / target tag selector */}
         <div className="tag-rules-targets">
@@ -695,17 +951,50 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
           )}
         </div>
       </div>
+      )}
 
       <div className="tag-rules-footer">
-        <Hint text="Apply current aliases, tag implications, and folder implications to existing files." />
-        <button
-          type="button"
-          className={`btn ${unapplied ? "primary" : ""}`}
-          disabled={apply.isPending || !hasAnyRules}
-          onClick={() => setConfirmApply(true)}
-        >
-          {apply.isPending ? "Applying…" : <Highlight text="Apply to existing files" />}
-        </button>
+        {isExcl ? (
+          hardConflictsQ.data && hardConflictsQ.data.links > 0 ? (
+            <>
+              <span className="text-xs text-fg-muted">
+                <b>{hardConflictsQ.data.links.toLocaleString()}</b> conflicting{" "}
+                {hardConflictsQ.data.links === 1 ? "tag" : "tags"} across{" "}
+                <b>{hardConflictsQ.data.files.toLocaleString()}</b>{" "}
+                {hardConflictsQ.data.files === 1 ? "image" : "images"}
+              </span>
+              {onOpenMaintenance && (
+                <button type="button" className="btn sm" onClick={onOpenMaintenance}>
+                  Clean up in Maintenance →
+                </button>
+              )}
+            </>
+          ) : (
+            <span className="text-xs text-fg-subtle">
+              Existing conflicts on hard rules can be cleaned up in{" "}
+              {onOpenMaintenance ? (
+                <button type="button" className="text-fg-muted underline hover:text-fg" onClick={onOpenMaintenance}>
+                  Backup &amp; maintenance
+                </button>
+              ) : (
+                "Backup & maintenance"
+              )}
+              .
+            </span>
+          )
+        ) : (
+          <>
+            <Hint text="Apply current aliases, tag implications, and folder implications to existing files." />
+            <button
+              type="button"
+              className={`btn ${unapplied ? "primary" : ""}`}
+              disabled={apply.isPending || !hasAnyRules}
+              onClick={() => setConfirmApply(true)}
+            >
+              {apply.isPending ? "Applying…" : <Highlight text="Apply to existing files" />}
+            </button>
+          </>
+        )}
       </div>
 
       {pendingRemoval && (
@@ -719,7 +1008,9 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
                   ? "Remove implied tag?"
                   : pendingRemoval.kind === "alias-shorthand"
                     ? "Remove alias?"
-                    : "Remove aliases?"
+                    : pendingRemoval.kind === "exclusivity-rule"
+                      ? "Remove exclusivity set?"
+                      : "Remove aliases?"
           }
           body={
             pendingRemoval.kind === "implication-trigger" ? (
@@ -736,6 +1027,11 @@ export function TagRulesEditor({ aliases = [] }: { aliases?: string[] }) {
               )
             ) : pendingRemoval.kind === "alias-shorthand" ? (
               <>Remove alias <code>{pendingRemoval.from}</code> → <b>{pendingRemoval.target}</b>?</>
+            ) : pendingRemoval.kind === "exclusivity-rule" ? (
+              <>
+                Remove the exclusivity set containing{" "}
+                <b>{pendingRemoval.tags.join(", ")}</b>? Existing tags on images are not changed.
+              </>
             ) : pendingRemoval.count === 0 ? (
               <>Remove <b>{pendingRemoval.target}</b>?</>
             ) : (

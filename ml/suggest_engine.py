@@ -1439,6 +1439,7 @@ class SuggestionEngine:
         skip: int = 0,
         scope: str | None = None,
         exclude_tag: str | None = None,
+        exclude_tags: list[str] | None = None,
         exclude_ids: list[str] | None = None,
         deny_ids: list[str] | None = None,
         include_ids: list[str] | None = None,
@@ -1525,6 +1526,11 @@ class SuggestionEngine:
             excl_tag_rows = mem.of(eff_exclude_tag)
             if len(excl_tag_rows):
                 scores[excl_tag_rows] = -np.inf
+        if exclude_tags:
+            for ex_tag in exclude_tags:
+                excl_tag_rows = mem.of(ex_tag)
+                if len(excl_tag_rows):
+                    scores[excl_tag_rows] = -np.inf
         if exclude_ids:
             excl_rows = [index[fid] for fid in exclude_ids if fid in index]
             if excl_rows:

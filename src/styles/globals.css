@@ -735,7 +735,7 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 /* Tag rules & storage/workspace tiles */
 .stats-rule-summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
 }
 .stats-ws-strip {
@@ -2558,10 +2558,92 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 }
 .tag-rules-footer .hint { margin-left: 0; vertical-align: 0; }
 
+/* Exclusivity: discrete unordered sets of tags */
+.tag-rules-excl-panel {
+  flex: 1; min-height: 360px; display: flex; flex-direction: column;
+  border: 1px solid var(--line-subtle); border-radius: var(--r-md);
+  background: var(--surface-0); overflow: hidden;
+}
+.tag-rules-excl-list {
+  flex: 1; overflow-y: auto; padding: 12px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px; align-content: start;
+}
+.tag-rules-excl-list:has(> .tag-rules-empty) {
+  display: flex; flex-direction: column; justify-content: center; align-items: center;
+}
+.tag-rules-excl-card {
+  display: flex; flex-direction: column;
+  border: 1px solid var(--line-subtle); border-radius: var(--r-md);
+  background: var(--surface-1); overflow: visible;
+  transition: border-color var(--dur-fast);
+}
+.tag-rules-excl-card.hard {
+  border-color: color-mix(in oklab, var(--accent) 35%, var(--line-subtle));
+}
+.tag-rules-excl-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 8px 8px 10px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+.tag-rules-excl-mode-wrap {
+  display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap;
+}
+.tag-rules-excl-mode-desc {
+  font-size: 11px; color: var(--fg-subtle); white-space: nowrap;
+}
+.tag-rules-excl-card-meta {
+  display: flex; align-items: center; gap: 4px; flex: none;
+}
+.tag-rules-excl-pill {
+  font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap;
+  padding: 1px 7px; border-radius: 999px;
+  background: var(--fill); color: var(--fg-subtle);
+}
+.tag-rules-excl-pill.warn {
+  background: color-mix(in oklab, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+.tag-rules-excl-chips {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 10px; min-height: 48px;
+}
+.tag-rules-excl-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+  padding: 3px 5px 3px 9px; border-radius: 999px;
+  background: var(--surface-2); border: 1px solid var(--line-subtle);
+  font-size: 12.5px; line-height: 1.3;
+}
+.tag-rules-excl-chip .tag-rules-path { font-size: 12.5px; }
+.tag-rules-excl-chip-del {
+  flex: none; width: 18px; height: 18px; border: 0; border-radius: 50%; padding: 0;
+  background: transparent; color: var(--fg-subtle); display: grid; place-items: center; cursor: pointer;
+  transition: background var(--dur-fast), color var(--dur-fast);
+}
+@media (hover: hover) {
+  .tag-rules-excl-chip-del:hover {
+    background: color-mix(in oklab, var(--danger) 15%, transparent);
+    color: var(--danger);
+  }
+}
+.tag-rules-excl-placeholder {
+  font-size: 12px; color: var(--fg-subtle);
+}
+.tag-rules-excl-add {
+  display: flex; flex-wrap: nowrap !important; align-items: center; gap: 6px;
+  padding: 8px 10px; border-top: 1px solid var(--line-subtle);
+  background: var(--surface-0);
+  border-bottom-left-radius: var(--r-md); border-bottom-right-radius: var(--r-md);
+}
+.tag-rules-excl-add .input {
+  flex: 1 1 auto; flex-basis: auto !important; min-width: 0; width: 100%; padding: 6px 9px; font-size: 12.5px;
+}
+
 @media (max-width: 640px) {
   .tag-rules-split { grid-template-columns: 1fr; min-height: 0; }
   .tag-rules-targets { border-right: 0; border-bottom: 1px solid var(--line-subtle); max-height: 220px; }
   .tag-rules-sources { max-height: 320px; }
+  .tag-rules-excl-list { grid-template-columns: 1fr; }
   .tag-rules-form.has-kind-toggle { flex-wrap: wrap !important; }
   .tag-rules-form.has-kind-toggle .seg-sm { display: flex; width: 100%; }
   .tag-rules-form.has-kind-toggle .seg-sm button { flex: 1 1 0; justify-content: center; }
