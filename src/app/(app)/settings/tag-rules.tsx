@@ -87,6 +87,9 @@ export function TagRulesEditor({
     meta: { customFeedback: true },
     onSuccess: (rules) => {
       utils.tagRules.get.setData(undefined, rules);
+      setDraftExcl((prev) =>
+        prev && rules.exclusivities.some((r) => r.id === prev.id) ? null : prev,
+      );
       // aliases also apply to timeline-excluded tags; exclusivity affects suggestions & maintenance count
       void utils.files.invalidate();
       void utils.search.invalidate();
@@ -130,8 +133,12 @@ export function TagRulesEditor({
   const [unapplied, setUnapplied] = useState(false);
 
   const sourceInputWrapRef = useRef<HTMLDivElement>(null);
+  const exclInputWrapRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const focusSourceInput = () => {
     requestAnimationFrame(() => sourceInputWrapRef.current?.querySelector("input")?.focus());
+  };
+  const focusExclInput = (id: string) => {
+    requestAnimationFrame(() => exclInputWrapRefs.current[id]?.querySelector("input")?.focus());
   };
 
   const rules = rulesQ.data ?? EMPTY_RULES;
@@ -263,13 +270,20 @@ export function TagRulesEditor({
       setProblems(null);
       setExclDrafts((prev) => ({ ...prev, [rule.id]: "" }));
       setExclGens((prev) => ({ ...prev, [rule.id]: (prev[rule.id] ?? 0) + 1 }));
+      focusExclInput(rule.id);
       return;
     }
     const next = addTagToExclusivityRule(rules, rule.id, tag, rule.mode);
     if (!commit(next, "exclusivity")) return;
-    if (draftExcl?.id === rule.id) setDraftExcl(null);
+    if (draftExcl?.id === rule.id) {
+      setDraftExcl({
+        ...draftExcl,
+        tags: [...new Set([...draftExcl.tags, tag])].sort(),
+      });
+    }
     setExclDrafts((prev) => ({ ...prev, [rule.id]: "" }));
     setExclGens((prev) => ({ ...prev, [rule.id]: (prev[rule.id] ?? 0) + 1 }));
+    focusExclInput(rule.id);
   };
 
   const removeExclTag = (rule: ExclusivityRule, tag: string) => {
@@ -525,7 +539,7 @@ export function TagRulesEditor({
           <div className="tag-rules-pane-head">
             <span className="tag-rules-pane-title">
               <Highlight text="Mutually exclusive sets" />
-              <Hint text="Each set is an unordered group of tags (and their subtags) that should not be suggested together. Hard rules also overwrite an existing conflicting tag when you manually add another from the set; soft rules suppress suggestions while still allowing manual co-tagging." />
+              <Hint text="Tags in a set (and their subtags) won't be suggested together. Hard rules also overwrite conflicting tags on manual add; soft rules allow both." />
             </span>
             <button
               type="button"
@@ -581,13 +595,9 @@ export function TagRulesEditor({
                       </div>
 
                       <div className="tag-rules-excl-card-meta">
-                        {tooSmall ? (
+                        {tooSmall && (
                           <span className="tag-rules-excl-pill warn" title="Add at least 2 tags for this rule to take effect">
                             {rule.tags.length === 0 ? "Empty" : "Add ≥ 2 tags"}
-                          </span>
-                        ) : (
-                          <span className="tag-rules-excl-pill">
-                            {rule.tags.length} tags
                           </span>
                         )}
                         <button
@@ -638,7 +648,12 @@ export function TagRulesEditor({
                         addExclTag(rule, draftVal);
                       }}
                     >
-                      <div className="tag-rules-form-field">
+                      <div
+                        ref={(el) => {
+                          exclInputWrapRefs.current[rule.id] = el;
+                        }}
+                        className="tag-rules-form-field"
+                      >
                         <TagInput
                           key={`excl-${rule.id}-${gen}`}
                           autoFocus={isDraft}

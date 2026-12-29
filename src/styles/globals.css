@@ -2605,7 +2605,8 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
   color: var(--danger);
 }
 .tag-rules-excl-chips {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  flex: 1;
+  display: flex; flex-wrap: wrap; align-items: flex-start; align-content: flex-start; gap: 6px;
   padding: 10px; min-height: 48px;
 }
 .tag-rules-excl-chip {
