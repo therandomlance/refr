@@ -27,6 +27,7 @@ import {
 import { Icon } from "refr/app/_components/icon";
 import { Hint } from "refr/app/_components/hint";
 import { TagInput } from "refr/app/_components/tag-input";
+import { TagLabel } from "refr/app/_components/tag-label";
 import { normalize } from "refr/lib/tag-names";
 import { TagRulesEditor } from "./tag-rules";
 import { StatsPanel } from "./stats";
@@ -378,8 +379,8 @@ export default function SettingsPage() {
                           {s.thumbnailTagExclude.length > 0 && (
                             <div className="flex flex-wrap gap-1">
                               {s.thumbnailTagExclude.map((t) => (
-                                <span key={t} className="chip">
-                                  {t}
+                                <span key={t} className="chip" title={t}>
+                                  <TagLabel tag={t} />
                                   <button
                                     type="button"
                                     className="x"
@@ -946,8 +947,8 @@ function TimelineExclusions({
           {value.tags.length > 0 ? (
             <div className="flex flex-wrap gap-1">
               {value.tags.map((t) => (
-                <span key={t} className="chip">
-                  {t}
+                <span key={t} className="chip" title={t}>
+                  <TagLabel tag={t} />
                   <button
                     className="x"
                     aria-label={`Show ${t} in the timeline again`}

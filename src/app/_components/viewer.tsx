@@ -9,6 +9,7 @@ import { useViewerList } from "./viewer-store";
 import { TagInput } from "./tag-input";
 import { ConfirmDialog } from "./dialog";
 import { SuggestedTagGroups } from "./suggested-tag-groups";
+import { TagLabel } from "./tag-label";
 import { formatDuration } from "./media-grid";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
 import { useTagEdit } from "./tag-actions";
@@ -853,8 +854,8 @@ export function Viewer({
           />
           <div className="mt-3 flex flex-wrap gap-1.5">
             {(tagsQ.data ?? []).map((t) => (
-              <span key={t} className="chip">
-                {t}
+              <span key={t} className="chip" title={t}>
+                <TagLabel tag={t} />
                 <button className="x" aria-label={`Remove tag ${t}`} onClick={() => removeTag(t)}><Icon name="close" /></button>
               </span>
             ))}
@@ -862,9 +863,9 @@ export function Viewer({
               <span
                 key={`queued:${t}`}
                 className="chip border border-dashed border-accent bg-accent-soft"
-                title="Queued — applies on close or next/previous image"
+                title={`${t} — queued (applies on close or next/previous image)`}
               >
-                {t}
+                <TagLabel tag={t} />
                 <button
                   type="button"
                   className="x"

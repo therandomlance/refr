@@ -242,6 +242,7 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 .gallery-toolbar-secondary::-webkit-scrollbar { display: none; }
 .gallery-toolbar-secondary > * { flex: none; flex-wrap: nowrap; }
 .gallery-search { flex: 1 1 260px; min-width: 0; }
+.gallery-search .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border-radius: 14px; }
 .gallery-extra-controls, .gallery-toolbar-end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .gallery-toolbar-end { margin-left: auto; }
 .gallery-toolbar .btn, .gallery-toolbar .input, .gallery-toolbar .seg { min-height: 36px; }
@@ -1123,9 +1124,20 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
   background: var(--fill-strong); border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap;
   color: var(--fg);
 }
-.chip:has(> .x), .vside .chip, .dialog .chip, .gallery-search .chip {
-  white-space: normal; overflow-wrap: anywhere; border-radius: 14px;
+.chip-tag {
+  display: inline-flex; align-items: baseline; flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden;
 }
+.chip-tag-flat {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chip-tag-parent {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--fg-muted);
+}
+.chip-tag-leaf {
+  flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chip-tag-sep { color: var(--fg-muted); }
 .chip .mod { color: var(--accent); font-weight: 600; }
 /* search chips: invisible button over the label → click to edit; × stays on top */
 .chip:has(> .chip-edit) { position: relative; }

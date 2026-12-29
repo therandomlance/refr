@@ -5,6 +5,7 @@ import { api } from "refr/trpc/react";
 import { appendStagedTag, collectPendingTags, excludedSuggestionSet, sampleSuggestFileIds } from "refr/lib/tag-prompt";
 import { Icon } from "./icon";
 import { SuggestedTagGroups } from "./suggested-tag-groups";
+import { TagLabel } from "./tag-label";
 import { TagInput } from "./tag-input";
 
 export function Dialog({
@@ -271,8 +272,8 @@ export function TagPromptDialog({
           {staged.length > 0 && (
             <div className="mt-3 flex flex-wrap gap-1.5" aria-label="Queued tags">
               {staged.map((t) => (
-                <span key={t} className="chip">
-                  {t}
+                <span key={t} className="chip" title={t}>
+                  <TagLabel tag={t} />
                   <button
                     type="button"
                     className="x"
@@ -316,7 +317,7 @@ export function TagPromptDialog({
           </p>
           <div className="mb-4 flex flex-wrap gap-1.5">
             {pendingTags.map((t) => (
-              <span key={t} className="chip">{t}</span>
+              <span key={t} className="chip pr-2.5" title={t}><TagLabel tag={t} /></span>
             ))}
           </div>
           <div className="flex flex-wrap justify-end gap-2">
