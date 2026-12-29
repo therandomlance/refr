@@ -46,6 +46,7 @@ let lastSuggestImages: {
   excludeIds?: string[];
   denyIds?: string[];
   includeIds?: string[];
+  exclusivityTraining?: boolean;
 } | undefined;
 let lastSuggestTags: { vector?: number[]; vectors?: number[][]; excludeNames: string[]; limit?: number; perGroup?: number } | undefined;
 let sharedSuggestReady = false;
@@ -392,10 +393,23 @@ describe("ml (stub sidecar)", () => {
     }
   });
 
-  it("forwards debounceSeconds to /shared/warm when enqueueTagVectors is called in edit-debounced mode", async () => {
+  it("forwards debounceSeconds and exclusivityTraining to /shared/warm and /suggest/images", async () => {
     lastSharedWarmBody = undefined;
     await ml.enqueueTagVectors({ debounceSharedSeconds: 20 });
-    expect(lastSharedWarmBody).toEqual({ debounceSeconds: 20 });
+    expect(lastSharedWarmBody).toEqual({ debounceSeconds: 20, exclusivityTraining: true });
+
+    config.patch({ ml: { exclusivityTraining: false } });
+    try {
+      lastSharedWarmBody = undefined;
+      await ml.enqueueTagVectors();
+      expect(lastSharedWarmBody).toEqual({ exclusivityTraining: false });
+
+      lastSuggestImages = undefined;
+      await ml.suggestImagesForTag("mltag");
+      expect(lastSuggestImages!.exclusivityTraining).toBe(false);
+    } finally {
+      config.patch({ ml: { exclusivityTraining: true } });
+    }
   });
 
   it("tag vector uses image centroid when images are embedded (§13.4)", async () => {

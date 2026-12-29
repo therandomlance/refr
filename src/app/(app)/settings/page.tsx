@@ -1463,6 +1463,7 @@ type MlSettings = {
   model: string;
   pretrained: string;
   tagModel: TagModelMode;
+  exclusivityTraining: boolean;
   autoCluster: boolean;
   clusterStrictness: ClusterStrictness;
 };
@@ -1672,6 +1673,27 @@ function MlControls({ ml }: { ml: MlSettings }) {
                 Neighbor graph is exported automatically when you build or rebuild Visual groups in Maintenance below; until then, this falls back to the base model.
               </p>
             )}
+          </div>
+          <div className={`flex flex-col gap-1 ${disabledClass}`}>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                disabled={!ml.enabled}
+                checked={ml.exclusivityTraining}
+                onChange={(e) =>
+                  patch.mutate(
+                    { ml: { exclusivityTraining: e.target.checked } },
+                    { onSuccess: () => void utils.ml.status.invalidate() },
+                  )
+                }
+              />
+              <span>
+                <Highlight text="Train suggestions with hard exclusivity rules" />
+              </span>
+            </label>
+            <p className="text-xs text-fg-subtle">
+              <Highlight text="Uses hard tag exclusivity rules as negative training signals for the suggestion models. Disabling this still hides conflicting tags from suggestion results." />
+            </p>
           </div>
         </div>
       </SettingsCard>

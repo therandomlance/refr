@@ -27,6 +27,7 @@ parser.add_argument("--pretrained", default="webli")
 parser.add_argument("--shared-model", default=None)
 parser.add_argument("--knn-graph", default=None)
 parser.add_argument("--tag-rules", default=None)
+parser.add_argument("--no-exclusivity-training", action="store_true", default=False)
 args = parser.parse_args()
 DB_URI = f"{Path(args.db).resolve().as_uri()}?mode=ro"
 SHARED_MODEL_PATH = Path(args.shared_model) if args.shared_model else Path(args.db).resolve().parent / "ml-shared-model.pt"
@@ -270,12 +271,17 @@ class Membership:
     Excludes hidden duplicates (FileMeta.duplicateOf IS NOT NULL). Rebuilt when
     FileTag, Tag names, hidden duplicates, or the kNN matrix change."""
 
-    def __init__(self):
+    def __init__(self, use_exclusivity_training=True):
         self.lock = threading.Lock()
         self.stamp = None
         self.rows = {}         # name -> np.int64 array (sorted, unique, incl. descendants)
         self.direct_rows = {}  # exact tag name -> np.int64 array (sorted, unique)
         self.hidden_rows = np.zeros(0, dtype=np.int64)
+        self.use_exclusivity_training = bool(use_exclusivity_training)
+
+    def set_exclusivity_training(self, enabled):
+        with self.lock:
+            self.use_exclusivity_training = bool(enabled)
 
     def _hidden_duplicate_ids(self, conn):
         try:
@@ -286,8 +292,8 @@ class Membership:
             return ()
 
     def snapshot(self, index, matrix_stamp):
-        hard_sets = tag_rules_reader.hard_exclusivities()
         with self.lock:
+            hard_sets = tag_rules_reader.hard_exclusivities() if self.use_exclusivity_training else ()
             conn = ro_conn()
             try:
                 ft = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM FileTag").fetchone()
@@ -318,7 +324,7 @@ class Membership:
                 conn.close()
 
 
-membership = Membership()
+membership = Membership(use_exclusivity_training=not args.no_exclusivity_training)
 engine = suggest_engine.SuggestionEngine(MODEL_ID, device, SHARED_MODEL_PATH, KNN_GRAPH_PATH)
 
 
@@ -472,6 +478,7 @@ class SuggestImagesReq(BaseModel):
     excludeIds: list[str] | None = None
     denyIds: list[str] | None = None
     includeIds: list[str] | None = None
+    exclusivityTraining: bool | None = None
 
 
 class SuggestTagsReq(BaseModel):
@@ -480,10 +487,13 @@ class SuggestTagsReq(BaseModel):
     excludeNames: list[str] = []
     limit: int = 5
     perGroup: int | None = None
+    exclusivityTraining: bool | None = None
 
 
 @app.post("/suggest/images")
 def suggest_images(req: SuggestImagesReq):
+    if req.exclusivityTraining is not None:
+        membership.set_exclusivity_training(req.exclusivityTraining)
     mat, ids, index, mat_stamp, mem, mem_stamp = current_full_snapshot()
     return engine.suggest_images(
         tag=req.tag,
@@ -509,6 +519,8 @@ def suggest_images(req: SuggestImagesReq):
 
 @app.post("/suggest/tags")
 def suggest_tags(req: SuggestTagsReq):
+    if req.exclusivityTraining is not None:
+        membership.set_exclusivity_training(req.exclusivityTraining)
     mat, _ids, _index, mat_stamp, mem, _mem_stamp = current_full_snapshot()
     return engine.suggest_tags(
         vector=np.asarray(req.vector, dtype=np.float32) if req.vector is not None else None,
@@ -525,10 +537,13 @@ def suggest_tags(req: SuggestTagsReq):
 
 class SharedWarmReq(BaseModel):
     debounceSeconds: float = 0.0
+    exclusivityTraining: bool | None = None
 
 
 @app.post("/shared/warm")
 def shared_warm(req: SharedWarmReq | None = None):
+    if req is not None and req.exclusivityTraining is not None:
+        membership.set_exclusivity_training(req.exclusivityTraining)
     debounce_s = max(0.0, float(req.debounceSeconds)) if req is not None else 0.0
     started = engine.mtl.ensure_warm_async(_shared_snapshot, engine.geom_cache, debounce_s=debounce_s)
     return {"started": started, **engine.status()}

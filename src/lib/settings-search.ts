@@ -248,6 +248,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "Suggestion mode",
       "Balanced (local similarity)",
       "Deep discovery (neighbor graph)",
+      "Train suggestions with hard exclusivity rules",
+      "Uses hard tag exclusivity rules as negative training signals for the suggestion models. Disabling this still hides conflicting tags from suggestion results.",
       "Visual Grouping",
       "Visual groups",
       "Strictness",

@@ -293,6 +293,7 @@ function spawnSidecar() {
     "--shared-model", paths.mlSharedModel,
     "--knn-graph", paths.mlKnnGraph,
     "--tag-rules", paths.tagRules,
+    ...(cfg.exclusivityTraining ? [] : ["--no-exclusivity-training"]),
   ];
   return new Promise<ChildProcess>((resolve, reject) => {
     void pythonBin().then((py) => {
@@ -1250,7 +1251,11 @@ async function fetchSharedStatus(refresh = true): Promise<NonNullable<MlStatus["
 
 async function warmSharedModel(debounceSeconds = 0): Promise<void> {
   try {
-    await post("/shared/warm", debounceSeconds > 0 ? { debounceSeconds } : {});
+    const exclusivityTraining = config.get().ml.exclusivityTraining;
+    await post("/shared/warm", {
+      ...(debounceSeconds > 0 ? { debounceSeconds } : {}),
+      exclusivityTraining,
+    });
   } catch {
     // non-fatal: stub sidecars or booting sidecar can warm on next request
   }
@@ -1416,6 +1421,7 @@ export async function suggestImagesViaEngine(
     mode,
     k: opts.k ?? 60,
     skip: opts.skip ?? 0,
+    exclusivityTraining: config.get().ml.exclusivityTraining,
     ...(opts.scope ? { scope: opts.scope } : {}),
     ...(opts.excludeTag ? { excludeTag: opts.excludeTag } : {}),
     ...(exclusiveTags.length ? { excludeTags: exclusiveTags } : {}),
@@ -1639,6 +1645,7 @@ async function trySuggestTagsShared(
       ...vecPayload,
       excludeNames: [...excludeNames],
       limit,
+      exclusivityTraining: config.get().ml.exclusivityTraining,
     });
     return r.ready && r.tags ? r.tags : null;
   } catch {
@@ -1660,6 +1667,7 @@ async function trySuggestTagGroupsShared(
       ...vecPayload,
       excludeNames: [...excludeNames],
       perGroup,
+      exclusivityTraining: config.get().ml.exclusivityTraining,
     });
     return r.ready && r.groups ? r.groups : null;
   } catch {

@@ -96,6 +96,8 @@ const configObject = z.object({
       /** "local": Balanced (shared model + local similarity);
        *  "graph": Deep discovery (shared model + EVoC neighbor graph). */
       tagModel: z.enum(TAG_MODEL_MODES).default("local"),
+      /** Use hard exclusivity tag rules as negative/contrastive signals when training suggestion models. */
+      exclusivityTraining: z.boolean().default(true),
       /** Refresh canonical visual groups automatically after nightly scans. */
       autoCluster: z.boolean().default(true),
       /** Visual grouping strictness preset (broad / balanced / tight). */
