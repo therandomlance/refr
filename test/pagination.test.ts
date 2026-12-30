@@ -12,14 +12,14 @@ describe("keyset pagination", () => {
   it("setup", async () => {
     for (let i = 1; i <= 5; i++) {
       await db.file.upsert({
-        where: { id: `pg${i}` },
-        create: { id: `pg${i}`, size: 1, mtime: new Date(t(i)), mediaType: "image" },
+        where: { hash: `pg${i}` },
+        create: { hash: `pg${i}`, size: 1, mtime: new Date(t(i)), mediaType: "image" },
         update: { mtime: new Date(t(i)) },
       });
     }
   });
 
-  const where = { text: `f.id IN (?,?,?,?,?)`, params: ids };
+  const where = { text: `f.hash IN (?,?,?,?,?)`, params: ids };
 
   it("pages forward newest→oldest", async () => {
     const first = await executeList({ where, sort: "date", limit: 2 });
@@ -52,8 +52,8 @@ describe("keyset pagination with tied timestamps", () => {
   it("keeps every file exactly once across pages and seeks in both directions", async () => {
     const ids = ["tie1", "tie2", "tie3", "tie4", "tie5"];
     const mtime = new Date(2023, 0, 1).getTime();
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(mtime), mediaType: "image" })) });
-    const where = { text: "f.id IN (?,?,?,?,?)", params: ids };
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(mtime), mediaType: "image" })) });
+    const where = { text: "f.hash IN (?,?,?,?,?)", params: ids };
     const seen: string[] = [];
     let cursor: string | null = null;
     do {

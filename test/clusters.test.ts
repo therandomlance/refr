@@ -30,6 +30,7 @@ import {
   UNCLUSTERED_ID,
   visualGroupTitle,
 } from "refr/lib/clusters";
+import { encodeFloat16 } from "refr/lib/float16";
 
 const PREFIX = "vgtest_";
 const MODEL = "ViT-B-16-SigLIP2__webli";
@@ -37,7 +38,7 @@ const MODEL = "ViT-B-16-SigLIP2__webli";
 function fakeVec(seed: number): Uint8Array<ArrayBuffer> {
   const f = new Float32Array(8);
   f[seed % 8] = 1;
-  return new Uint8Array(f.buffer);
+  return encodeFloat16(f);
 }
 
 describe("integrated visual groups", () => {
@@ -46,40 +47,43 @@ describe("integrated visual groups", () => {
 
   beforeAll(async () => {
     initDataDir();
+    const idMap = new Map<string, number>();
     for (let i = 0; i < ids.length; i++) {
-      const id = ids[i]!;
-      await db.file.upsert({
-        where: { id },
+      const hash = ids[i]!;
+      const file = await db.file.upsert({
+        where: { hash },
         create: {
-          id,
+          hash,
           size: BigInt((i + 1) * 1000),
           mtime: new Date(1_700_000_000_000 + i * 86_400_000),
           width: 800,
           height: 600,
           mediaType: "image",
+          ext: "jpg",
         },
         update: {},
       });
+      idMap.set(hash, file.id);
       await db.filePath.upsert({
-        where: { path: `/tmp/vgroups-test/${id}.jpg` },
+        where: { path: `/tmp/vgroups-test/${hash}.jpg` },
         create: {
-          path: `/tmp/vgroups-test/${id}.jpg`,
-          fileId: id,
+          path: `/tmp/vgroups-test/${hash}.jpg`,
+          fileId: file.id,
           size: BigInt((i + 1) * 1000),
           mtime: new Date(1_700_000_000_000 + i * 86_400_000),
         },
         update: {},
       });
       await db.fileEmbedding.upsert({
-        where: { fileId: id },
-        create: { fileId: id, vector: fakeVec(i), model: MODEL },
+        where: { fileId: file.id },
+        create: { fileId: file.id, vector: fakeVec(i), model: MODEL },
         update: { vector: fakeVec(i), model: MODEL },
       });
     }
-    await db.file.upsert({
-      where: { id: hiddenDupId },
+    const dupFile = await db.file.upsert({
+      where: { hash: hiddenDupId },
       create: {
-        id: hiddenDupId,
+        hash: hiddenDupId,
         size: 500n,
         mtime: new Date(1_700_000_000_000),
         width: 800,
@@ -89,14 +93,14 @@ describe("integrated visual groups", () => {
       update: {},
     });
     await db.fileEmbedding.upsert({
-      where: { fileId: hiddenDupId },
-      create: { fileId: hiddenDupId, vector: fakeVec(0), model: MODEL },
+      where: { fileId: dupFile.id },
+      create: { fileId: dupFile.id, vector: fakeVec(0), model: MODEL },
       update: { vector: fakeVec(0), model: MODEL },
     });
     await db.fileMeta.upsert({
-      where: { fileId: hiddenDupId },
-      create: { fileId: hiddenDupId, duplicateOf: ids[0]! },
-      update: { duplicateOf: ids[0]! },
+      where: { fileId: dupFile.id },
+      create: { fileId: dupFile.id, duplicateOf: idMap.get(ids[0]!)! },
+      update: { duplicateOf: idMap.get(ids[0]!)! },
     });
 
     // Tag first 2 files with vg_landscape; leave ids[2..5] untagged
@@ -142,14 +146,14 @@ describe("integrated visual groups", () => {
     });
     await db.visualClusterMember.createMany({
       data: [
-        { clusterId: 100, fileId: ids[3]!, rank: 0 },
-        { clusterId: 100, fileId: ids[2]!, rank: 1 },
-        { clusterId: 100, fileId: ids[1]!, rank: 2 },
-        { clusterId: 100, fileId: ids[0]!, rank: 3 },
-        { clusterId: 101, fileId: ids[0]!, rank: 0 },
-        { clusterId: 101, fileId: ids[1]!, rank: 1 },
-        { clusterId: 102, fileId: ids[2]!, rank: 0 },
-        { clusterId: 102, fileId: ids[3]!, rank: 1 },
+        { clusterId: 100, fileId: idMap.get(ids[3]!)!, rank: 0 },
+        { clusterId: 100, fileId: idMap.get(ids[2]!)!, rank: 1 },
+        { clusterId: 100, fileId: idMap.get(ids[1]!)!, rank: 2 },
+        { clusterId: 100, fileId: idMap.get(ids[0]!)!, rank: 3 },
+        { clusterId: 101, fileId: idMap.get(ids[0]!)!, rank: 0 },
+        { clusterId: 101, fileId: idMap.get(ids[1]!)!, rank: 1 },
+        { clusterId: 102, fileId: idMap.get(ids[2]!)!, rank: 0 },
+        { clusterId: 102, fileId: idMap.get(ids[3]!)!, rank: 1 },
       ],
     });
     await db.meta.upsert({
@@ -194,7 +198,7 @@ describe("integrated visual groups", () => {
     await db.meta.deleteMany({
       where: { key: { in: ["visualClusters:meta", "visualClusters:customLabels", "visualClusters:propagatedLabels"] } },
     });
-    await db.file.deleteMany({ where: { id: { startsWith: PREFIX } } });
+    await db.file.deleteMany({ where: { hash: { startsWith: PREFIX } } });
   });
 
   it("formats helper utilities cleanly", () => {
@@ -271,15 +275,16 @@ describe("integrated visual groups", () => {
     // Unclustered sentinel (-1) finds ids[4], ids[5] (scoped to our path)
     // and excludes files embedded only under a different model.
     const otherModelId = `${PREFIX}othermodel`;
-    await db.file.upsert({
-      where: { id: otherModelId },
+    const otherModelFile = await db.file.upsert({
+      where: { hash: otherModelId },
       create: {
-        id: otherModelId,
+        hash: otherModelId,
         size: 500n,
         mtime: new Date(1_700_000_000_000),
         width: 800,
         height: 600,
         mediaType: "image",
+        ext: "jpg",
       },
       update: {},
     });
@@ -287,15 +292,15 @@ describe("integrated visual groups", () => {
       where: { path: `/tmp/vgroups-test/${otherModelId}.jpg` },
       create: {
         path: `/tmp/vgroups-test/${otherModelId}.jpg`,
-        fileId: otherModelId,
+        fileId: otherModelFile.id,
         size: 500n,
         mtime: new Date(1_700_000_000_000),
       },
       update: {},
     });
     await db.fileEmbedding.upsert({
-      where: { fileId: otherModelId },
-      create: { fileId: otherModelId, vector: fakeVec(7), model: "OldModel__old" },
+      where: { fileId: otherModelFile.id },
+      create: { fileId: otherModelFile.id, vector: fakeVec(7), model: "OldModel__old" },
       update: { vector: fakeVec(7), model: "OldModel__old" },
     });
 
@@ -309,9 +314,9 @@ describe("integrated visual groups", () => {
     const unclustered = await executeList({ where: unclusteredWhere, sort: "date", limit: 10 });
     expect(unclustered.items.map((f) => f.id).sort()).toEqual([ids[4], ids[5]].sort());
 
-    await db.fileEmbedding.deleteMany({ where: { fileId: otherModelId } });
-    await db.filePath.deleteMany({ where: { fileId: otherModelId } });
-    await db.file.deleteMany({ where: { id: otherModelId } });
+    await db.fileEmbedding.deleteMany({ where: { fileId: otherModelFile.id } });
+    await db.filePath.deleteMany({ where: { fileId: otherModelFile.id } });
+    await db.file.deleteMany({ where: { id: otherModelFile.id } });
   });
 
   it("computes visual group facets for folder/search scopes and drills into child facets", async () => {
@@ -368,10 +373,10 @@ describe("integrated visual groups", () => {
     expect(taggedAll.fileIds.sort()).toEqual([ids[2], ids[3]].sort());
     await clusters.undoGroupTags(taggedAll.changes);
     const landscapeLinks = await db.fileTag.findMany({
-      where: { fileId: { in: ids.slice(0, 4) }, tag: { name: "vg_landscape" } },
-      select: { fileId: true },
+      where: { file: { hash: { in: ids.slice(0, 4) } }, tag: { name: "vg_landscape" } },
+      select: { file: { select: { hash: true } } },
     });
-    expect(landscapeLinks.map((l) => l.fileId).sort()).toEqual([ids[0], ids[1]].sort());
+    expect(landscapeLinks.map((l) => l.file.hash).sort()).toEqual([ids[0], ids[1]].sort());
 
     // Create board from child group 102
     const boardRes = await clusters.createBoardFromGroup({
@@ -465,32 +470,32 @@ describe("integrated visual groups", () => {
       for (const x of a) s += x * x;
       const n = Math.sqrt(s) || 1;
       for (let i = 0; i < a.length; i++) a[i]! /= n;
-      return new Uint8Array(a.buffer);
+      return encodeFloat16(a);
     };
     const extraFiles: [string, Uint8Array<ArrayBuffer>, number][] = [
       [`${PREFIX}sim_a`, mkVec([[6, 1.0], [7, 0.05]]), 200],
       [`${PREFIX}sim_b`, mkVec([[6, 0.99], [7, 0.12]]), 201],
       [`${PREFIX}sim_c`, mkVec([[5, 1.0]]), 202],
     ];
-    for (const [fid, vec, cid] of extraFiles) {
-      await db.file.upsert({
-        where: { id: fid },
-        create: { id: fid, size: 100n, mtime: new Date(1_700_000_000_000), width: 100, height: 100, mediaType: "image" },
+    for (const [hash, vec, cid] of extraFiles) {
+      const f = await db.file.upsert({
+        where: { hash },
+        create: { hash, size: 100n, mtime: new Date(1_700_000_000_000), width: 100, height: 100, mediaType: "image" },
         update: {},
       });
       await db.fileEmbedding.upsert({
-        where: { fileId: fid },
-        create: { fileId: fid, vector: vec, model: MODEL },
+        where: { fileId: f.id },
+        create: { fileId: f.id, vector: vec, model: MODEL },
         update: { vector: vec, model: MODEL },
       });
       await db.visualCluster.upsert({
         where: { id: cid },
-        create: { id: cid, level: 0, parentId: null, size: 1, label: "", topTagsJson: "[]", previewJson: JSON.stringify([fid]) },
+        create: { id: cid, level: 0, parentId: null, size: 1, label: "", topTagsJson: "[]", previewJson: JSON.stringify([hash]) },
         update: { label: "" },
       });
       await db.visualClusterMember.upsert({
-        where: { clusterId_fileId: { clusterId: cid, fileId: fid } },
-        create: { clusterId: cid, fileId: fid, rank: 0 },
+        where: { clusterId_fileId: { clusterId: cid, fileId: f.id } },
+        create: { clusterId: cid, fileId: f.id, rank: 0 },
         update: {},
       });
     }
@@ -537,7 +542,7 @@ describe("integrated visual groups", () => {
     } finally {
       await db.visualClusterMember.deleteMany({ where: { clusterId: { in: [200, 201, 202] } } });
       await db.visualCluster.deleteMany({ where: { id: { in: [200, 201, 202] } } });
-      await db.file.deleteMany({ where: { id: { in: extraFiles.map((f) => f[0]) } } });
+      await db.file.deleteMany({ where: { hash: { in: extraFiles.map((f) => f[0]) } } });
       await db.meta.deleteMany({ where: { key: { in: ["visualClusters:customLabels", "visualClusters:propagatedLabels"] } } });
     }
   });
@@ -603,11 +608,11 @@ describe("integrated visual groups", () => {
       expect(await clusters.rebuildIfStale()).toBe(false);
 
       // Adding just 1 new visible embedded file makes staleCount === 1 (previously blocked by 5%/25 threshold).
-      await db.file.create({
-        data: { id: singleId, size: 100n, mtime: new Date(), width: 100, height: 100, mediaType: "image" },
+      const singleFile = await db.file.create({
+        data: { hash: singleId, size: 100n, mtime: new Date(), width: 100, height: 100, mediaType: "image" },
       });
       await db.fileEmbedding.create({
-        data: { fileId: singleId, vector: fakeVec(3), model: MODEL },
+        data: { fileId: singleFile.id, vector: fakeVec(3), model: MODEL },
       });
       const staleSummary = await clusters.summary();
       expect(staleSummary.staleCount).toBe(1);
@@ -661,8 +666,8 @@ describe("integrated visual groups", () => {
       existsSpy.mockRestore();
       readdirSpy.mockRestore();
       config.patch({ ml: prevMl });
-      await db.fileEmbedding.deleteMany({ where: { fileId: singleId } });
-      await db.file.deleteMany({ where: { id: singleId } });
+      await db.fileEmbedding.deleteMany({ where: { file: { hash: singleId } } });
+      await db.file.deleteMany({ where: { hash: singleId } });
       if (metaRow) {
         await db.meta.upsert({
           where: { key: "visualClusters:meta" },

@@ -17,7 +17,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   }
 
   const file = await db.file.findUnique({
-    where: { id },
+    where: { hash: id },
     select: { mediaType: true, duration: true, width: true, height: true, paths: { select: { path: true } } },
   });
   const isGif = file?.paths.some((p) => p.path.toLowerCase().endsWith(".gif")) ?? false;

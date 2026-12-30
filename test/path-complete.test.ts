@@ -22,9 +22,9 @@ beforeAll(async () => {
   for (const d of dirs) fs.mkdirSync(path.join(root, d), { recursive: true });
   fs.mkdirSync(path.join(other, "scans"), { recursive: true });
   const all: [string, string][] = [...files.map(([id, p]): [string, string] => [id, path.join(root, p)]), ["pc6", path.join(other, "scans/f.png")]];
-  for (const [id, p] of all) {
-    await db.file.upsert({ where: { id }, create: { id, size: 1, mtime: new Date(), mediaType: "image" }, update: {} });
-    await db.filePath.upsert({ where: { path: p }, create: { path: p, fileId: id, size: 1, mtime: new Date() }, update: {} });
+  for (const [hash, p] of all) {
+    const f = await db.file.upsert({ where: { hash }, create: { hash, size: 1, mtime: new Date(), mediaType: "image" }, update: {} });
+    await db.filePath.upsert({ where: { path: p }, create: { path: p, fileId: f.id, size: 1, mtime: new Date() }, update: {} });
   }
 });
 beforeEach(() => resetFolderIndex());

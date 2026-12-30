@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { paths } from "./dataDir";
 import { db } from "refr/server/db";
 import type { DominantSwatch } from "./colors";
+import { resolveFileId } from "./fileIds";
 
 const execFileP = promisify(execFile);
 
@@ -169,22 +170,22 @@ export function catchUpMissingThumbs(opts?: { rerun?: boolean }): Promise<void> 
   worker.catchup = (async () => {
     do {
       worker.catchupRerun = false;
-      let cursor: string | undefined;
+      let cursor: number | undefined;
       for (;;) {
         const files = await db.file.findMany({
-          ...(cursor ? { where: { id: { gt: cursor } } } : {}),
+          ...(cursor !== undefined ? { where: { id: { gt: cursor } } } : {}),
           orderBy: { id: "asc" },
           take: PAGE_SIZE,
-          select: { id: true, mediaType: true, duration: true, paths: { select: { path: true } } },
+          select: { id: true, hash: true, mediaType: true, duration: true, paths: { select: { path: true } } },
         });
         if (files.length === 0) break;
         cursor = files[files.length - 1]!.id;
         const missing = await Promise.all(files.map(async (f) => {
-          if (f.paths.length === 0 || failedThumbs.has(f.id)) return null;
-          if (await fsp.access(thumbPath(f.id)).then(() => true, () => false)) return null;
+          if (f.paths.length === 0 || failedThumbs.has(f.hash)) return null;
+          if (await fsp.access(thumbPath(f.hash)).then(() => true, () => false)) return null;
           const readable = await firstAccessiblePath(f.paths);
           if (!readable) return null;
-          return { fileId: f.id, mediaType: f.mediaType, path: readable, duration: f.duration };
+          return { fileId: f.hash, mediaType: f.mediaType, path: readable, duration: f.duration };
         }));
         for (const job of missing) {
           if (!job) continue;
@@ -215,11 +216,11 @@ function scheduleDerivedFlush() {
         for (const item of batch) byId.set(item.fileId, item);
         const ids = [...byId.keys()];
         const existing = await db.file.findMany({
-          where: { id: { in: ids } },
-          select: { id: true },
+          where: { hash: { in: ids } },
+          select: { hash: true },
         });
         if (existing.length === 0) continue;
-        const existingSet = new Set(existing.map((e) => e.id));
+        const existingSet = new Set(existing.map((e) => e.hash));
         const dhashEntries: { fileId: string; hash: bigint }[] = [];
         const colorEntries: { fileId: string; swatches: DominantSwatch[] }[] = [];
         for (const [fileId, item] of byId) {
@@ -338,7 +339,7 @@ export function repairRotatedThumbs(): Promise<void> {
       const stillUnavailable = new Set<string>(priorPending);
 
       const processBatch = async (
-        files: { id: string; width: number | null; height: number | null; paths: { path: string }[] }[],
+        files: { id: number; hash: string; width: number | null; height: number | null; paths: { path: string }[] }[],
       ): Promise<{ repairedInBatch: number; unavailableIds: string[] }> => {
         const unavailableIds: string[] = [];
         const pageJobs: Promise<void>[] = [];
@@ -350,7 +351,7 @@ export function repairRotatedThumbs(): Promise<void> {
             if (f.paths.length === 0) return null; // orphan — don't block completion
             const readable = await firstAccessiblePath(f.paths);
             if (!readable) {
-              unavailableIds.push(f.id);
+              unavailableIds.push(f.hash);
               return null;
             }
             try {
@@ -374,7 +375,7 @@ export function repairRotatedThumbs(): Promise<void> {
               await waitForCapacity();
               pageJobs.push(new Promise<void>((resolve) => {
                 enqueueThumbs([{
-                  fileId: f.id,
+                  fileId: f.hash,
                   mediaType: "image",
                   path: readable,
                   force: true,
@@ -387,7 +388,7 @@ export function repairRotatedThumbs(): Promise<void> {
                         // File disappeared mid-flight (e.g. unmounted share) → defer only this file;
                         // file still readable on disk → corrupt/unsupported image, skip without blocking.
                         const stillReadable = await fsp.access(readable).then(() => true, () => false);
-                        if (!stillReadable) unavailableIds.push(f.id);
+                        if (!stillReadable) unavailableIds.push(f.hash);
                         else failed++;
                       }
                     })().finally(resolve);
@@ -407,8 +408,8 @@ export function repairRotatedThumbs(): Promise<void> {
         for (let i = 0; i < priorPending.length; i += PAGE_SIZE) {
           const chunkIds = priorPending.slice(i, i + PAGE_SIZE);
           const files = await db.file.findMany({
-            where: { id: { in: chunkIds }, mediaType: "image" },
-            select: { id: true, width: true, height: true, paths: { select: { path: true } } },
+            where: { hash: { in: chunkIds }, mediaType: "image" },
+            select: { id: true, hash: true, width: true, height: true, paths: { select: { path: true } } },
           });
           const { unavailableIds } = await processBatch(files);
           for (const id of chunkIds) stillUnavailable.delete(id);
@@ -425,15 +426,15 @@ export function repairRotatedThumbs(): Promise<void> {
         let pagesSinceCheckpoint = 0;
         for (;;) {
           const files = await db.file.findMany({
-            where: { mediaType: "image", ...(cursor ? { id: { gt: cursor } } : {}) },
-            orderBy: { id: "asc" },
+            where: { mediaType: "image", ...(cursor ? { hash: { gt: cursor } } : {}) },
+            orderBy: { hash: "asc" },
             take: PAGE_SIZE,
-            select: { id: true, width: true, height: true, paths: { select: { path: true } } },
+            select: { id: true, hash: true, width: true, height: true, paths: { select: { path: true } } },
           });
           if (files.length === 0) break;
           const { repairedInBatch, unavailableIds } = await processBatch(files);
           for (const id of unavailableIds) stillUnavailable.add(id);
-          cursor = files[files.length - 1]!.id;
+          cursor = files[files.length - 1]!.hash;
           pagesSinceCheckpoint++;
           if (
             pagesSinceCheckpoint >= ORIENTATION_FIX_CHECKPOINT_PAGES ||
@@ -493,13 +494,13 @@ export function rebuildAllThumbs(): Promise<void> {
   worker.producers++;
   worker.rebuild = (async () => {
     const sharp = await getSharp();
-    let cursor: string | undefined;
+    let cursor: number | undefined;
     for (;;) {
       const files = await db.file.findMany({
-        ...(cursor ? { where: { id: { gt: cursor } } } : {}),
+        ...(cursor !== undefined ? { where: { id: { gt: cursor } } } : {}),
         orderBy: { id: "asc" },
         take: PAGE_SIZE,
-        select: { id: true, mediaType: true, width: true, height: true, duration: true, paths: { select: { path: true } } },
+        select: { id: true, hash: true, mediaType: true, width: true, height: true, duration: true, paths: { select: { path: true } } },
       });
       if (files.length === 0) break;
       cursor = files[files.length - 1]!.id;
@@ -519,7 +520,7 @@ export function rebuildAllThumbs(): Promise<void> {
           }
         }
         await waitForCapacity();
-        enqueueThumbs([{ fileId: f.id, mediaType: f.mediaType, path: readable, duration: f.duration, force: true }]);
+        enqueueThumbs([{ fileId: f.hash, mediaType: f.mediaType, path: readable, duration: f.duration, force: true }]);
       }
       if (files.length < PAGE_SIZE) break;
     }
@@ -661,7 +662,7 @@ async function listThumbs(): Promise<{ id: string; file: string }[]> {
 export async function purgeOrphanThumbs(): Promise<number> {
   const thumbs = await listThumbs();
   if (thumbs.length === 0) return 0;
-  const keep = new Set((await db.file.findMany({ select: { id: true } })).map((f) => f.id));
+  const keep = new Set((await db.file.findMany({ select: { hash: true } })).map((f) => f.hash));
   let n = 0;
   for (const t of thumbs) {
     if (!keep.has(t.id)) {
@@ -716,9 +717,12 @@ async function makeThumb(job: ThumbJob): Promise<boolean> {
       await fsp.rename(tmpOut, finalOut);
       // Derived dHash and embeddings were built from the old thumbnail; clear them
       // so the drain hooks recompute them from the regenerated file.
-      await db.fileMeta.updateMany({ where: { fileId: job.fileId }, data: { dhash: null } }).catch(() => undefined);
-      await db.fileEmbedding.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
-      await db.fileColor.deleteMany({ where: { fileId: job.fileId } }).catch(() => undefined);
+      const intId = await resolveFileId(job.fileId);
+      if (intId !== null) {
+        await db.fileMeta.updateMany({ where: { fileId: intId }, data: { dhash: null } }).catch(() => undefined);
+        await db.fileEmbedding.deleteMany({ where: { fileId: intId } }).catch(() => undefined);
+        await db.fileColor.deleteMany({ where: { fileId: intId } }).catch(() => undefined);
+      }
       const { removeColorsFromIndex } = await import("./colors");
       removeColorsFromIndex([job.fileId]);
       return true;

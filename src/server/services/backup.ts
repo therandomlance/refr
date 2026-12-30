@@ -27,7 +27,7 @@ export type ExportLine = {
 /** One JSON object per line, keyset-paged so the whole catalog is never in memory.
  *  Files with no tags and no metadata are skipped. */
 export async function* exportLines(): AsyncGenerator<string, void, undefined> {
-  let after = "";
+  let after = 0;
   for (;;) {
     const files = await db.file.findMany({
       where: { id: { gt: after } },
@@ -35,6 +35,7 @@ export async function* exportLines(): AsyncGenerator<string, void, undefined> {
       take: 500,
       select: {
         id: true,
+        hash: true,
         paths: { select: { path: true }, orderBy: { path: "asc" } },
         tags: { select: { tag: { select: { name: true } } } },
         meta: { select: { favorite: true, source: true, note: true } },
@@ -43,7 +44,7 @@ export async function* exportLines(): AsyncGenerator<string, void, undefined> {
     if (files.length === 0) return;
     after = files[files.length - 1]!.id;
     for (const f of files) {
-      const line: ExportLine = { id: f.id, paths: f.paths.map((p) => p.path), tags: f.tags.map((t) => t.tag.name).sort() };
+      const line: ExportLine = { id: f.hash, paths: f.paths.map((p) => p.path), tags: f.tags.map((t) => t.tag.name).sort() };
       if (f.meta?.favorite) line.favorite = true;
       if (f.meta?.source) line.source = f.meta.source;
       if (f.meta?.note) line.note = f.meta.note;
@@ -72,35 +73,40 @@ export async function importLines(lines: AsyncIterable<string>): Promise<ImportR
     if (batch.length === 0) return;
     const items = batch;
     batch = [];
-    const known = new Set(
-      (await db.file.findMany({ where: { id: { in: items.map((l) => l.id) } }, select: { id: true } })).map((f) => f.id),
-    );
-    const byPath = new Map(
-      (await db.filePath.findMany({
-        where: { path: { in: items.filter((l) => !known.has(l.id)).flatMap((l) => l.paths) } },
-        select: { path: true, fileId: true },
-      })).map((p) => [p.path, p.fileId]),
-    );
+    const knownRows = await db.file.findMany({
+      where: { hash: { in: items.map((l) => l.id) } },
+      select: { id: true, hash: true },
+    });
+    const hashToInt = new Map(knownRows.map((f) => [f.hash, f.id]));
+    const byPathRows = await db.filePath.findMany({
+      where: { path: { in: items.filter((l) => !hashToInt.has(l.id)).flatMap((l) => l.paths) } },
+      select: { path: true, file: { select: { id: true, hash: true } } },
+    });
+    const byPath = new Map(byPathRows.map((p) => [p.path, p.file]));
+    for (const p of byPathRows) hashToInt.set(p.file.hash, p.file.id);
     const byTag = new Map<string, string[]>();
     const favorites: string[] = [];
     for (const line of items) {
-      const fileId = known.has(line.id) ? line.id : line.paths.map((p) => byPath.get(p)).find(Boolean);
-      if (!fileId) {
+      const matchedHash = hashToInt.has(line.id)
+        ? line.id
+        : line.paths.map((p) => byPath.get(p)?.hash).find(Boolean);
+      if (!matchedHash) {
         report.unmatched++;
         continue;
       }
+      const intId = hashToInt.get(matchedHash)!;
       report.matched++;
-      for (const tag of line.tags) byTag.set(tag, [...(byTag.get(tag) ?? []), fileId]);
-      if (line.favorite) favorites.push(fileId);
+      for (const tag of line.tags) byTag.set(tag, [...(byTag.get(tag) ?? []), matchedHash]);
+      if (line.favorite) favorites.push(matchedHash);
       if (line.source || line.note) {
-        const cur = await db.fileMeta.findUnique({ where: { fileId }, select: { source: true, note: true } });
+        const cur = await db.fileMeta.findUnique({ where: { fileId: intId }, select: { source: true, note: true } });
         const data = {
           ...(line.source && !cur?.source ? { source: line.source } : {}),
           ...(line.note && !cur?.note ? { note: line.note } : {}),
         };
         if (Object.keys(data).length) {
-          await db.fileMeta.upsert({ where: { fileId }, create: { fileId, ...data }, update: data });
-          changed.add(fileId);
+          await db.fileMeta.upsert({ where: { fileId: intId }, create: { fileId: intId, ...data }, update: data });
+          changed.add(matchedHash);
         }
       }
     }
@@ -109,11 +115,12 @@ export async function importLines(lines: AsyncIterable<string>): Promise<ImportR
       for (const c of changes) changed.add(c.fileId);
     }
     if (favorites.length) {
+      const favIntIds = favorites.map((h) => hashToInt.get(h)!);
       const before = new Set(
-        (await db.fileMeta.findMany({ where: { fileId: { in: favorites }, favorite: true }, select: { fileId: true } })).map((m) => m.fileId),
+        (await db.fileMeta.findMany({ where: { fileId: { in: favIntIds }, favorite: true }, select: { fileId: true } })).map((m) => m.fileId),
       );
       await setFavorite(favorites, true);
-      for (const id of favorites) if (!before.has(id)) changed.add(id);
+      for (const h of favorites) if (!before.has(hashToInt.get(h)!)) changed.add(h);
     }
   };
 

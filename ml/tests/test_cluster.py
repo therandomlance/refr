@@ -114,20 +114,23 @@ class ClusterTest(unittest.TestCase):
             conn = sqlite3.connect(db_path)
             conn.executescript(
                 """
-                CREATE TABLE FileEmbedding (fileId TEXT PRIMARY KEY, vector BLOB, model TEXT);
-                CREATE TABLE FileMeta (fileId TEXT PRIMARY KEY, duplicateOf TEXT);
+                CREATE TABLE File (id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL);
+                CREATE TABLE FileEmbedding (fileId INTEGER PRIMARY KEY, vector BLOB, fmt INTEGER NOT NULL DEFAULT 1, model TEXT);
+                CREATE TABLE FileMeta (fileId INTEGER PRIMARY KEY, duplicateOf INTEGER);
                 CREATE TABLE Tag (id INTEGER PRIMARY KEY, name TEXT);
-                CREATE TABLE FileTag (fileId TEXT, tagId INTEGER);
+                CREATE TABLE FileTag (fileId INTEGER, tagId INTEGER);
                 """
             )
-            vec = np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4").tobytes()
+            conn.executemany("INSERT INTO File (id, hash) VALUES (?, ?)", [(1, "a"), (2, "b"), (3, "c"), (4, "dup")])
+            vec_f16 = np.array([1.0, 0.0, 0.0, 0.0], dtype="<f2").tobytes()
+            vec_f32 = np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4").tobytes()
             conn.executemany(
-                "INSERT INTO FileEmbedding (fileId, vector, model) VALUES (?, ?, ?)",
-                [("a", vec, "m1"), ("b", vec, "m1"), ("c", vec, "m1"), ("dup", vec, "m1")],
+                "INSERT INTO FileEmbedding (fileId, vector, fmt, model) VALUES (?, ?, ?, ?)",
+                [(1, vec_f16, 1, "m1"), (2, vec_f32, 0, "m1"), (3, vec_f16, 1, "m1"), (4, vec_f16, 1, "m1")],
             )
-            conn.execute("INSERT INTO FileMeta (fileId, duplicateOf) VALUES ('dup', 'a')")
+            conn.execute("INSERT INTO FileMeta (fileId, duplicateOf) VALUES (4, 1)")
             conn.execute("INSERT INTO Tag (id, name) VALUES (1, 'sky')")
-            conn.executemany("INSERT INTO FileTag (fileId, tagId) VALUES (?, ?)", [("a", 1), ("c", 1)])
+            conn.executemany("INSERT INTO FileTag (fileId, tagId) VALUES (?, ?)", [(1, 1), (3, 1)])
             conn.commit()
             conn.close()
 
@@ -149,7 +152,7 @@ class ClusterTest(unittest.TestCase):
             conn = sqlite3.connect(db_path)
             conn.executescript(
                 """
-                CREATE TABLE File (id TEXT PRIMARY KEY);
+                CREATE TABLE File (id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL);
                 CREATE TABLE Meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE VisualCluster (
                     id INTEGER NOT NULL PRIMARY KEY,
@@ -162,7 +165,7 @@ class ClusterTest(unittest.TestCase):
                 );
                 CREATE TABLE VisualClusterMember (
                     clusterId INTEGER NOT NULL,
-                    fileId TEXT NOT NULL,
+                    fileId INTEGER NOT NULL,
                     rank INTEGER NOT NULL,
                     PRIMARY KEY (clusterId, fileId),
                     FOREIGN KEY (clusterId) REFERENCES VisualCluster(id) ON DELETE CASCADE,
@@ -170,8 +173,8 @@ class ClusterTest(unittest.TestCase):
                 );
                 """
             )
-            # Only f0 and f1 still exist; f2 was deleted mid-run
-            conn.executemany("INSERT INTO File (id) VALUES (?)", [("f0",), ("f1",)])
+            # Only f0 (id=10) and f1 (id=20) still exist; f2 was deleted mid-run
+            conn.executemany("INSERT INTO File (id, hash) VALUES (?, ?)", [(10, "f0"), (20, "f1")])
             # Seed custom labels for cluster 1 (survives) and cluster 2 (dropped)
             conn.execute(
                 "INSERT INTO Meta (key, value) VALUES ('visualClusters:customLabels', '{\"1\":\"My Custom Name\",\"2\":\"Will Prune\"}')"
@@ -199,7 +202,7 @@ class ClusterTest(unittest.TestCase):
             conn.close()
             # Cluster 2 became empty and was dropped; cluster 1 shrank to 2 members and kept its custom label.
             self.assertEqual(saved_clusters, [(1, "My Custom Name", 2, '["f0","f1"]')])
-            self.assertEqual(saved_members, [(1, "f0", 0), (1, "f1", 1)])
+            self.assertEqual(saved_members, [(1, 10, 0), (1, 20, 1)])
             self.assertEqual(saved_custom[0], '{"1":"My Custom Name"}')
 
 

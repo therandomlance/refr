@@ -70,9 +70,13 @@ describe("resolve, hide, favorites", () => {
   const keeper = "dupkeep";
   const copy = "dupcopy";
   const other = "dupother";
+  let keeperInt = 0;
+  let copyInt = 0;
   beforeAll(async () => {
-    for (const id of [keeper, copy, other]) {
-      await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image", width: 10, height: 10 } });
+    for (const hash of [keeper, copy, other]) {
+      const f = await db.file.create({ data: { hash, size: 1, mtime: new Date(), mediaType: "image", width: 10, height: 10 } });
+      if (hash === keeper) keeperInt = f.id;
+      if (hash === copy) copyInt = f.id;
     }
     await setTags([keeper, copy, other], ["dupset"], []);
     await setTags([copy], ["dupset/extra"], []);
@@ -80,7 +84,7 @@ describe("resolve, hide, favorites", () => {
     await storeHash(keeper, h);
     await storeHash(copy, h ^ 0b10n);
     await storeHash(other, ~h);
-    await db.fileMeta.update({ where: { fileId: copy }, data: { source: "https://example.test/a", favorite: true } });
+    await db.fileMeta.update({ where: { fileId: copyInt }, data: { source: "https://example.test/a", favorite: true } });
   });
 
   it("lists the pair for a file", async () => {
@@ -91,7 +95,7 @@ describe("resolve, hide, favorites", () => {
   it("dismissal removes the pair", async () => {
     await dismissPair(keeper, copy);
     expect((await listPairs({ fileId: keeper, offset: 0, limit: 10 })).pairs).toEqual([]);
-    await db.duplicateDismissal.deleteMany({ where: { a: { in: [keeper, copy] } } });
+    await db.duplicateDismissal.deleteMany({ where: { a: { in: [keeperInt, copyInt] } } });
   });
 
   it("resolve merges tags/favorite/source onto the keeper and hides the copy", async () => {
@@ -99,11 +103,11 @@ describe("resolve, hide, favorites", () => {
     await resolvePair(keeper, copy);
     // the warm cache is patched in place, not left stale
     expect((await listPairs({ fileId: keeper, offset: 0, limit: 10 })).total).toBe(0);
-    const tags = (await db.fileTag.findMany({ where: { fileId: keeper }, include: { tag: true } })).map((t) => t.tag.name);
+    const tags = (await db.fileTag.findMany({ where: { fileId: keeperInt }, include: { tag: true } })).map((t) => t.tag.name);
     expect(tags).toContain("dupset/extra");
-    const meta = await db.fileMeta.findUnique({ where: { fileId: keeper } });
+    const meta = await db.fileMeta.findUnique({ where: { fileId: keeperInt } });
     expect(meta).toMatchObject({ favorite: true, source: "https://example.test/a", duplicateOf: null });
-    expect((await db.fileMeta.findUnique({ where: { fileId: copy } }))?.duplicateOf).toBe(keeper);
+    expect((await db.fileMeta.findUnique({ where: { fileId: copyInt } }))?.duplicateOf).toBe(keeperInt);
   });
 
   it("hidden copies are left out of search and sessions unless asked for", async () => {

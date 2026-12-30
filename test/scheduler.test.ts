@@ -130,26 +130,26 @@ describe("nightly visual groups scheduler refresh", () => {
   afterAll(async () => {
     config.patch({ ml: prevMl, backup: prevBackup });
     for (const p of createdThumbPaths) fs.rmSync(p, { force: true });
-    await db.file.deleteMany({ where: { id: { startsWith: PREFIX } } });
+    await db.file.deleteMany({ where: { hash: { startsWith: PREFIX } } });
     stub.close();
   });
 
-  async function seedUnembeddedFile(id: string) {
-    await db.file.upsert({
-      where: { id },
-      create: { id, size: 100n, mtime: new Date(), mediaType: "image" },
+  async function seedUnembeddedFile(hash: string): Promise<number> {
+    const f = await db.file.upsert({
+      where: { hash },
+      create: { hash, size: 100n, mtime: new Date(), mediaType: "image" },
       update: {},
     });
-    await db.fileEmbedding.deleteMany({ where: { fileId: id } });
-    const tp = thumbPath(id);
+    await db.fileEmbedding.deleteMany({ where: { fileId: f.id } });
+    const tp = thumbPath(hash);
     fs.mkdirSync(path.dirname(tp), { recursive: true });
     fs.writeFileSync(tp, "stub thumb");
     createdThumbPaths.push(tp);
+    return f.id;
   }
 
   it("waits for the boot 'embeddings' drain hook pass to finish before rebuilding visual groups", async () => {
-    const fileId = `${PREFIX}drain_race`;
-    await seedUnembeddedFile(fileId);
+    const fileId = await seedUnembeddedFile(`${PREFIX}drain_race`);
 
     // Boot & scanner register the 'embeddings' hook BEFORE the scheduler registers 'scheduler:autoCluster'.
     state.drainHooks.set("embeddings", () => {
@@ -196,8 +196,7 @@ describe("nightly visual groups scheduler refresh", () => {
   });
 
   it("waits for an already-running embedding pass even when thumbs are no longer running", async () => {
-    const fileId = `${PREFIX}already_drained`;
-    await seedUnembeddedFile(fileId);
+    const fileId = await seedUnembeddedFile(`${PREFIX}already_drained`);
 
     holdImages = true;
     const embedPromise = ml.enqueueEmbeddings();
@@ -219,8 +218,7 @@ describe("nightly visual groups scheduler refresh", () => {
   });
 
   it("re-defers to thumb drain if thumbnails restart while embeddings are running", async () => {
-    const fileId = `${PREFIX}restart_thumbs`;
-    await seedUnembeddedFile(fileId);
+    const fileId = await seedUnembeddedFile(`${PREFIX}restart_thumbs`);
 
     holdImages = true;
     const embedPromise = ml.enqueueEmbeddings();
@@ -249,8 +247,7 @@ describe("nightly visual groups scheduler refresh", () => {
   });
 
   it("sequences runNightlyTasks strictly so DB backup waits until thumbs, embeddings, and visual groups finish", async () => {
-    const fileId = `${PREFIX}nightly_order`;
-    await seedUnembeddedFile(fileId);
+    const fileId = await seedUnembeddedFile(`${PREFIX}nightly_order`);
 
     state.scanStartsThumbs = true;
     state.drainHooks.set("embeddings", () => {
@@ -280,8 +277,7 @@ describe("nightly visual groups scheduler refresh", () => {
   });
 
   it("retries a transient embedding batch failure once instead of silently skipping visual groups", async () => {
-    const fileId = `${PREFIX}retry_once`;
-    await seedUnembeddedFile(fileId);
+    const fileId = await seedUnembeddedFile(`${PREFIX}retry_once`);
     failImagesOnce = true;
 
     await refreshVisualGroupsAfterScan();

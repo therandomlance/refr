@@ -30,8 +30,8 @@ export const filesRouter = createTRPCRouter({
     .query(async ({ input }) => {
       const where = withVisible(sourceWhere(input) ?? mainTimelineWhere());
       const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM File f WHERE (${where?.text ?? "1=1"}) AND f.id > ?
-         ORDER BY f.id ASC LIMIT ?`,
+        `SELECT f.hash AS id FROM File f WHERE (${where?.text ?? "1=1"}) AND f.hash > ?
+         ORDER BY f.hash ASC LIMIT ?`,
         ...(where?.params ?? []), input.cursor ?? "", input.limit + 1,
       );
       const ids = rows.slice(0, input.limit).map((r) => r.id);
@@ -94,25 +94,32 @@ export const filesRouter = createTRPCRouter({
 
   byId: protectedProcedure.input(z.object({ id: z.string() })).query(async ({ input }) => {
     const file = await db.file.findUnique({
-      where: { id: input.id },
+      where: { hash: input.id },
       include: {
         paths: { orderBy: { path: "asc" } },
         meta: { select: { favorite: true, duplicateOf: true, source: true, note: true, takenAt: true, camera: true } },
       },
     });
     if (!file) throw new TRPCError({ code: "NOT_FOUND" });
+    let duplicateOfHash: string | null = null;
+    if (file.meta?.duplicateOf != null) {
+      const keeper = await db.file.findUnique({ where: { id: file.meta.duplicateOf }, select: { hash: true } });
+      duplicateOfHash = keeper?.hash ?? null;
+    }
     return {
       ...file,
+      id: file.hash,
       size: Number(file.size),
       mtime: file.mtime.getTime(),
       addedAt: file.addedAt.getTime(),
       paths: file.paths.map((p) => ({
         ...p,
+        fileId: file.hash,
         size: Number(p.size),
         mtime: p.mtime.getTime(),
       })),
       meta: file.meta
-        ? { ...file.meta, takenAt: file.meta.takenAt?.getTime() ?? null }
+        ? { ...file.meta, duplicateOf: duplicateOfHash, takenAt: file.meta.takenAt?.getTime() ?? null }
         : null,
     };
   }),
@@ -138,7 +145,7 @@ export const filesRouter = createTRPCRouter({
       const failed: { id: string; name: string; message: string }[] = [];
       for (const id of new Set(input.fileIds)) {
         const file = await db.file.findUnique({
-          where: { id },
+          where: { hash: id },
           select: { paths: { select: { path: true }, orderBy: { path: "asc" } } },
         });
         const src = file?.paths.map((p) => p.path).find((p) => fs.existsSync(p));

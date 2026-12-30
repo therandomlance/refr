@@ -15,8 +15,10 @@ import {
   TagUndoConflict,
 } from "refr/server/services/tags";
 
-async function tagNamesOf(fileId: string): Promise<string[]> {
-  const rows = await db.fileTag.findMany({ where: { fileId }, include: { tag: true } });
+async function tagNamesOf(fileHash: string): Promise<string[]> {
+  const f = await db.file.findUnique({ where: { hash: fileHash }, select: { id: true } });
+  if (!f) return [];
+  const rows = await db.fileTag.findMany({ where: { fileId: f.id }, include: { tag: true } });
   return rows.map((r) => r.tag.name).sort();
 }
 
@@ -26,8 +28,8 @@ describe("tags", () => {
   });
 
   it("setup", async () => {
-    await db.file.create({ data: { id: "t1", size: 1, mtime: new Date(), mediaType: "image" } });
-    await db.file.create({ data: { id: "t2", size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: "t1", size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: "t2", size: 1, mtime: new Date(), mediaType: "image" } });
     await setTags(["t1"], ["a/b/c", "a/b/d"], []);
     await setTags(["t2"], ["a/b/c", "x"], []);
   });
@@ -72,7 +74,7 @@ describe("tags", () => {
   });
 
   it("adding a specific tag removes redundant parent tags", async () => {
-    await db.file.create({ data: { id: "red1", size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: "red1", size: 1, mtime: new Date(), mediaType: "image" } });
     await setTags(["red1"], ["artwork/fanart"], []);
     expect(await tagNamesOf("red1")).toEqual(["artwork/fanart"]);
     // adding the more specific child makes the parent redundant
@@ -82,7 +84,7 @@ describe("tags", () => {
 
   it("bulk-adding a parent tag skips images that already have a descendant tag", async () => {
     const ids = ["bulk-par-1", "bulk-par-2", "bulk-par-3"];
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" as const })) });
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" as const })) });
     try {
       await setTags(["bulk-par-1"], ["fanart/brand new animal/michiru"], []);
       await setTags(["bulk-par-2"], ["artwork/furry/canine"], []);
@@ -98,7 +100,7 @@ describe("tags", () => {
       await setTags(["bulk-par-1"], ["fanart/brand new animal"], ["fanart/brand new animal/michiru"]);
       expect(await tagNamesOf("bulk-par-1")).toEqual(["fanart/brand new animal"]);
     } finally {
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
       await db.tag.deleteMany({ where: { name: { startsWith: "fanart/brand new animal" } } });
       await db.tag.deleteMany({ where: { name: "artwork/furry/canine" } });
       invalidateTreeCache();
@@ -107,7 +109,9 @@ describe("tags", () => {
 
   it("counts and clears pre-existing redundant parent tags without touching sibling prefixes", async () => {
     const ids = ["maint-red-1", "maint-red-2", "maint-red-3"];
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" as const })) });
+    const r1 = await db.file.create({ data: { hash: "maint-red-1", size: 1, mtime: new Date(), mediaType: "image" } });
+    const r2 = await db.file.create({ data: { hash: "maint-red-2", size: 1, mtime: new Date(), mediaType: "image" } });
+    const r3 = await db.file.create({ data: { hash: "maint-red-3", size: 1, mtime: new Date(), mediaType: "image" } });
     try {
       const tRoot = await getOrCreateTag("maint/bna");
       const tMid = await getOrCreateTag("maint/bna/season1");
@@ -120,14 +124,14 @@ describe("tags", () => {
       // maint-red-3 has only root (0 redundant)
       await db.fileTag.createMany({
         data: [
-          { fileId: "maint-red-1", tagId: tRoot },
-          { fileId: "maint-red-1", tagId: tMid },
-          { fileId: "maint-red-1", tagId: tLeaf },
-          { fileId: "maint-red-2", tagId: tRoot },
-          { fileId: "maint-red-2", tagId: tMid },
-          { fileId: "maint-red-2", tagId: tArt },
-          { fileId: "maint-red-2", tagId: tArtwork },
-          { fileId: "maint-red-3", tagId: tRoot },
+          { fileId: r1.id, tagId: tRoot },
+          { fileId: r1.id, tagId: tMid },
+          { fileId: r1.id, tagId: tLeaf },
+          { fileId: r2.id, tagId: tRoot },
+          { fileId: r2.id, tagId: tMid },
+          { fileId: r2.id, tagId: tArt },
+          { fileId: r2.id, tagId: tArtwork },
+          { fileId: r3.id, tagId: tRoot },
         ],
       });
 
@@ -144,14 +148,14 @@ describe("tags", () => {
       expect(await tagNamesOf("maint-red-3")).toEqual(["maint/bna"]);
       expect(await countRedundantParentTags()).toEqual({ links: 0, files: 0 });
     } finally {
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
       await db.tag.deleteMany({ where: { name: { in: ["maint/bna", "maint/bna/season1", "maint/bna/season1/michiru", "maintart", "maintartwork"] } } });
       invalidateTreeCache();
     }
   });
 
   it("snapshots and restores mixed per-file tag changes, including removed ancestors", async () => {
-    await db.file.createMany({ data: ["undo1", "undo2"].map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" as const })) });
+    await db.file.createMany({ data: ["undo1", "undo2"].map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" as const })) });
     await setTags(["undo1"], ["undo/root", "keep"], []);
     await setTags(["undo2"], ["other"], []);
     const { changes } = await setTags(["undo1", "undo2"], ["undo/root/child", "new"], ["other"]);
@@ -166,7 +170,7 @@ describe("tags", () => {
 
   it("returns no changes for empty and no-op updates", async () => {
     expect(await setTags([], ["ignored"], [])).toEqual({ changes: [] });
-    await db.file.create({ data: { id: "undo-noop", size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: "undo-noop", size: 1, mtime: new Date(), mediaType: "image" } });
     await setTags(["undo-noop"], ["same"], []);
     expect((await setTags(["undo-noop"], ["same"], [])).changes).toEqual([]);
   });
@@ -182,7 +186,7 @@ describe("tags", () => {
 
   it("prunes unused Tag rows on remove and undo, while keeping parent rows with active descendants", async () => {
     const id = "prune-tag-file";
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: id, size: 1, mtime: new Date(), mediaType: "image" } });
     try {
       // removing the last file link deletes the Tag row
       await setTags([id], ["typo/mistake"], []);
@@ -204,7 +208,7 @@ describe("tags", () => {
       expect(await db.tag.findUnique({ where: { name: "keepparent/child" } })).toBeNull();
       expect(await db.tag.findUnique({ where: { name: "keepparent" } })).toBeNull();
     } finally {
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { hash: id } });
       await db.tag.deleteMany({ where: { name: { in: ["typo/mistake", "typo/undone", "keepparent", "keepparent/child"] } } });
     }
   });
@@ -258,7 +262,7 @@ describe("tag tree concurrent loads", () => {
 
   it("incrementally updates a fresh tag tree cache on setTags and undoTags without a full SQL reload", async () => {
     const id = "inc-tree-file";
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: id, size: 1, mtime: new Date(), mediaType: "image" } });
     invalidateTreeCache();
     await tree(); // warm fresh cache
     const query = vi.spyOn(db, "$queryRaw");
@@ -297,7 +301,7 @@ describe("tag tree concurrent loads", () => {
       expect(await tree()).toEqual(afterRemove);
     } finally {
       query.mockRestore();
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { hash: id } });
       await db.tag.deleteMany({ where: { name: { startsWith: "incroot" } } });
       invalidateTreeCache();
     }
@@ -307,7 +311,7 @@ describe("tag tree concurrent loads", () => {
 describe("batched tag edits", () => {
   it("preserves mixed snapshots and undo across chunk boundaries and duplicate ids", async () => {
     const ids = Array.from({ length: 405 }, (_, i) => `bulk-tag-${i}`);
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })) });
     try {
       await setTags(ids.slice(0, 10), ["bulk/root/child"], []);
       await setTags(ids.slice(10), ["bulk/root"], []);
@@ -318,16 +322,17 @@ describe("batched tag edits", () => {
       await undoTags(changes);
       expect(await tagNamesOf(ids[0]!)).toEqual(["bulk/root/child"]);
       expect(await tagNamesOf(ids[400]!)).toEqual(["bulk/root"]);
-    } finally { await db.file.deleteMany({ where: { id: { in: ids } } }); invalidateTreeCache(); }
+    } finally { await db.file.deleteMany({ where: { hash: { in: ids } } }); invalidateTreeCache(); }
   });
 
   it("rolls back earlier chunks when a file does not exist", async () => {
     const ids = Array.from({ length: 400 }, (_, i) => `bulk-rollback-${i}`);
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })) });
+    const intIds = (await db.file.findMany({ where: { hash: { in: ids } }, select: { id: true } })).map((f) => f.id);
     try {
       await expect(setTags([...ids, "bulk-missing-file"], ["bulk/rollback"], [])).rejects.toThrow();
-      expect(await db.fileTag.count({ where: { fileId: { in: ids } } })).toBe(0);
+      expect(await db.fileTag.count({ where: { fileId: { in: intIds } } })).toBe(0);
       expect(await db.tag.findUnique({ where: { name: "bulk/rollback" } })).toBeNull();
-    } finally { await db.file.deleteMany({ where: { id: { in: ids } } }); invalidateTreeCache(); }
+    } finally { await db.file.deleteMany({ where: { hash: { in: ids } } }); invalidateTreeCache(); }
   });
 });

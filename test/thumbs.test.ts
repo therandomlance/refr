@@ -77,8 +77,8 @@ describe("thumbnail storage layout", () => {
     const unreadableImg = path.join(dir, "broken.jpg");
     fs.writeFileSync(unreadableImg, "not-a-valid-image");
     const files = Array.from({ length: 310 }, (_, i) => ({
-      id: i.toString(16).padStart(64, "0"), size: 1n, mtime: new Date(0), addedAt: new Date(0),
-      mediaType: "image", width: null, height: null, duration: null, paths: [{ path: unreadableImg }],
+      id: i + 1, hash: i.toString(16).padStart(64, "0"), size: 1n, mtime: new Date(0), addedAt: new Date(0),
+      mediaType: "image", ext: "jpg", width: null, height: null, duration: null, paths: [{ path: unreadableImg }],
     }));
     const read = vi.spyOn(db.file, "findMany");
     for (let i = 0; i < files.length; i += 100) read.mockResolvedValueOnce(files.slice(i, i + 100));
@@ -101,7 +101,7 @@ describe("thumbnail storage layout", () => {
       // as well as files whose source paths are unavailable on disk.
       read.mockResolvedValueOnce([
         files[0]!,
-        { ...files[1]!, id: "ff" + "9".repeat(62), paths: [{ path: path.join(dir, "does-not-exist.jpg") }] },
+        { ...files[1]!, id: 999, hash: "ff" + "9".repeat(62), paths: [{ path: path.join(dir, "does-not-exist.jpg") }] },
       ]);
       await catchUpMissingThumbs();
       await vi.waitFor(() => expect(thumbStatus().running).toBe(false));
@@ -139,17 +139,17 @@ describe("thumbnail orientation repair and rebuild", () => {
       expect((await sharp(thumbPath(rotId)).metadata())).toMatchObject({ width: 160, height: 80 });
 
       const now = new Date();
-      await db.file.create({
+      const rotRow = await db.file.create({
         data: {
-          id: rotId, size: 100n, mtime: now, mediaType: "image", width: 160, height: 80,
+          hash: rotId, size: 100n, mtime: now, mediaType: "image", width: 160, height: 80,
           paths: { create: { path: rotFile, size: 100n, mtime: now } },
           meta: { create: { dhash: 12345n } },
           embedding: { create: { vector: Buffer.alloc(16), model: "test-model" } },
         },
       });
-      await db.file.create({
+      const plainRow = await db.file.create({
         data: {
-          id: plainId, size: 100n, mtime: now, mediaType: "image", width: 160, height: 80,
+          hash: plainId, size: 100n, mtime: now, mediaType: "image", width: 160, height: 80,
           paths: { create: { path: plainFile, size: 100n, mtime: now } },
           meta: { create: { dhash: 67890n } },
         },
@@ -160,7 +160,7 @@ describe("thumbnail orientation repair and rebuild", () => {
       await vi.waitFor(() => expect(thumbStatus().running).toBe(false));
 
       // Rotated file: DB dims swapped to upright (80x160), thumbnail rotated upright, derived caches cleared.
-      expect(await db.file.findUnique({ where: { id: rotId } })).toMatchObject({ width: 80, height: 160 });
+      expect(await db.file.findUnique({ where: { id: rotRow.id } })).toMatchObject({ width: 80, height: 160 });
       const { data, info } = await sharp(fs.readFileSync(thumbPath(rotId))).raw().toBuffer({ resolveWithObject: true });
       expect(info).toMatchObject({ width: 80, height: 160 });
       // Orientation 6 = 90° CW: red moves top-right, blue top-left, white bottom-left, green bottom-right.
@@ -169,19 +169,19 @@ describe("thumbnail orientation repair and rebuild", () => {
         return [...data.subarray(o, o + 3)].map((v) => Math.round(v / 255)).join("");
       });
       expect(corners).toEqual(["001", "100", "111", "010"]);
-      expect((await db.fileMeta.findUnique({ where: { fileId: rotId } }))?.dhash).toBeNull();
-      expect(await db.fileEmbedding.findUnique({ where: { fileId: rotId } })).toBeNull();
+      expect((await db.fileMeta.findUnique({ where: { fileId: rotRow.id } }))?.dhash).toBeNull();
+      expect(await db.fileEmbedding.findUnique({ where: { fileId: rotRow.id } })).toBeNull();
 
       // Plain upright file was NOT unnecessarily re-encoded or invalidated.
       expect(fs.statSync(thumbPath(plainId)).ino).toBe(plainBefore);
-      expect((await db.fileMeta.findUnique({ where: { fileId: plainId } }))?.dhash).toBe(67890n);
+      expect((await db.fileMeta.findUnique({ where: { fileId: plainRow.id } }))?.dhash).toBe(67890n);
 
       // Manual rebuild DOES regenerate even unrotated thumbnails.
       await rebuildAllThumbs();
       await vi.waitFor(() => expect(thumbStatus().running).toBe(false));
       expect(fs.statSync(thumbPath(plainId)).ino).not.toBe(plainBefore);
     } finally {
-      await db.file.deleteMany({ where: { id: { in: [rotId, plainId] } } });
+      await db.file.deleteMany({ where: { hash: { in: [rotId, plainId] } } });
       fs.rmSync(thumbPath(rotId), { force: true });
       fs.rmSync(thumbPath(plainId), { force: true });
       fs.rmSync(dir, { recursive: true, force: true });
@@ -204,13 +204,13 @@ describe("thumbnail orientation repair and rebuild", () => {
       const now = new Date();
       await db.file.create({
         data: {
-          id: availId, size: 100n, mtime: now, mediaType: "image", width: 120, height: 60,
+          hash: availId, size: 100n, mtime: now, mediaType: "image", width: 120, height: 60,
           paths: { create: { path: availFile, size: 100n, mtime: now } },
         },
       });
       await db.file.create({
         data: {
-          id: unavailId, size: 100n, mtime: now, mediaType: "image", width: 120, height: 60,
+          hash: unavailId, size: 100n, mtime: now, mediaType: "image", width: 120, height: 60,
           paths: { create: { path: unavailFile, size: 100n, mtime: now } },
         },
       });
@@ -225,7 +225,7 @@ describe("thumbnail orientation repair and rebuild", () => {
       const pending1 = JSON.parse((await db.meta.findUnique({ where: { key: ORIENTATION_FIX_PENDING_KEY } }))?.value ?? "[]") as string[];
       expect(pending1).toContain(unavailId);
       expect(pending1).not.toContain(availId);
-      expect(await db.file.findUnique({ where: { id: availId } })).toMatchObject({ width: 60, height: 120 });
+      expect(await db.file.findUnique({ where: { hash: availId } })).toMatchObject({ width: 60, height: 120 });
       expect(await sharp(thumbPath(availId)).metadata()).toMatchObject({ width: 60, height: 120 });
       const availInoAfterFirst = fs.statSync(thumbPath(availId)).ino;
 
@@ -241,12 +241,12 @@ describe("thumbnail orientation repair and rebuild", () => {
       await vi.waitFor(() => expect(thumbStatus().running).toBe(false));
       expect(fs.statSync(thumbPath(availId)).ino).toBe(availInoAfterFirst);
       expect(thumbStatus().total).toBe(1);
-      expect(await db.file.findUnique({ where: { id: unavailId } })).toMatchObject({ width: 60, height: 120 });
+      expect(await db.file.findUnique({ where: { hash: unavailId } })).toMatchObject({ width: 60, height: 120 });
       expect(await sharp(thumbPath(unavailId)).metadata()).toMatchObject({ width: 60, height: 120 });
       const pendingAfter = JSON.parse((await db.meta.findUnique({ where: { key: ORIENTATION_FIX_PENDING_KEY } }))?.value ?? "[]") as string[];
       expect(pendingAfter).not.toContain(unavailId);
     } finally {
-      await db.file.deleteMany({ where: { id: { in: [availId, unavailId] } } });
+      await db.file.deleteMany({ where: { hash: { in: [availId, unavailId] } } });
       fs.rmSync(thumbPath(availId), { force: true });
       fs.rmSync(thumbPath(unavailId), { force: true });
       fs.rmSync(dir, { recursive: true, force: true });
@@ -273,15 +273,15 @@ describe("thumbnail orientation repair and rebuild", () => {
       expect((await sharp(corruptFile).metadata()).orientation).toBe(6);
 
       const now = new Date();
-      await db.file.create({
+      const goodRow = await db.file.create({
         data: {
-          id: goodId, size: BigInt(fullJpeg.length), mtime: now, mediaType: "image", width: 120, height: 60,
+          hash: goodId, size: BigInt(fullJpeg.length), mtime: now, mediaType: "image", width: 120, height: 60,
           paths: { create: { path: goodFile, size: BigInt(fullJpeg.length), mtime: now } },
         },
       });
-      await db.file.create({
+      const corruptRow = await db.file.create({
         data: {
-          id: corruptId, size: 100n, mtime: now, mediaType: "image", width: 120, height: 60,
+          hash: corruptId, size: 100n, mtime: now, mediaType: "image", width: 120, height: 60,
           paths: { create: { path: corruptFile, size: 100n, mtime: now } },
         },
       });
@@ -291,8 +291,8 @@ describe("thumbnail orientation repair and rebuild", () => {
 
       // Scope the sweep to only our two fixtures so unrelated test rows in the shared DB don't interfere.
       findMany.mockResolvedValueOnce([
-        { id: goodId, width: 120, height: 60, paths: [{ path: goodFile }] },
-        { id: corruptId, width: 120, height: 60, paths: [{ path: corruptFile }] },
+        { id: goodRow.id, hash: goodId, width: 120, height: 60, paths: [{ path: goodFile }] },
+        { id: corruptRow.id, hash: corruptId, width: 120, height: 60, paths: [{ path: corruptFile }] },
       ] as unknown as Awaited<ReturnType<typeof db.file.findMany>>);
 
       await repairRotatedThumbs();
@@ -308,7 +308,7 @@ describe("thumbnail orientation repair and rebuild", () => {
       expect(fs.statSync(thumbPath(goodId)).ino).toBe(goodIno);
     } finally {
       findMany.mockRestore();
-      await db.file.deleteMany({ where: { id: { in: [goodId, corruptId] } } });
+      await db.file.deleteMany({ where: { hash: { in: [goodId, corruptId] } } });
       fs.rmSync(thumbPath(goodId), { force: true });
       fs.rmSync(thumbPath(corruptId), { force: true });
       fs.rmSync(dir, { recursive: true, force: true });

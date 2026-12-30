@@ -10,7 +10,7 @@ const TPL = "test-session";
 async function seedFiles() {
   for (let i = 0; i < 30; i++) {
     const id = `s${i}`;
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: id, size: 1, mtime: new Date(), mediaType: "image" } });
     await setTags([id], [i < 20 ? "figures" : "hands"], []);
   }
 }

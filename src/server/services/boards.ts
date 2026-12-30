@@ -114,7 +114,7 @@ export async function addFiles(name: string, fileIds: string[]): Promise<{ added
   const onBoard = new Set(board.items.flatMap((i) => (i.kind === "image" ? [i.fileId] : [])));
   const fresh = [...new Set(fileIds)].filter((id) => !onBoard.has(id));
   const known = new Set(
-    (await db.file.findMany({ where: { id: { in: fresh } }, select: { id: true } })).map((f) => f.id),
+    (await db.file.findMany({ where: { hash: { in: fresh } }, select: { hash: true } })).map((f) => f.hash),
   );
   const toAdd = fresh.filter((id) => known.has(id));
   let x = board.items.length ? Math.max(...board.items.map((i) => i.x + i.w)) + BOARD_GAP : 0;

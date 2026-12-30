@@ -170,22 +170,28 @@ export async function getCatalogStats(): Promise<CatalogStats> {
        FROM FileMeta`,
     ),
     db.$queryRawUnsafe<{ format: string; count: bigint | number }[]>(
-      `WITH one_path AS (
-         SELECT fileId, MIN(path) AS p FROM FilePath GROUP BY fileId
-       )
-       SELECT
+      `SELECT
          CASE
            WHEN f.mediaType = 'video' THEN 'Video'
-           WHEN LOWER(op.p) LIKE '%.jpg' OR LOWER(op.p) LIKE '%.jpeg' THEN 'JPG'
-           WHEN LOWER(op.p) LIKE '%.png' THEN 'PNG'
-           WHEN LOWER(op.p) LIKE '%.webp' THEN 'WebP'
-           WHEN LOWER(op.p) LIKE '%.gif' THEN 'GIF'
-           WHEN LOWER(op.p) LIKE '%.avif' OR LOWER(op.p) LIKE '%.heic' OR LOWER(op.p) LIKE '%.heif' THEN 'AVIF/HEIC'
+           WHEN f.ext = 'jpg' THEN 'JPG'
+           WHEN f.ext = 'png' THEN 'PNG'
+           WHEN f.ext = 'webp' THEN 'WebP'
+           WHEN f.ext = 'gif' THEN 'GIF'
+           WHEN f.ext = 'avif' THEN 'AVIF/HEIC'
+           WHEN f.ext IS NULL THEN (
+             SELECT CASE
+               WHEN LOWER(MIN(fp.path)) LIKE '%.jpg' OR LOWER(MIN(fp.path)) LIKE '%.jpeg' THEN 'JPG'
+               WHEN LOWER(MIN(fp.path)) LIKE '%.png' THEN 'PNG'
+               WHEN LOWER(MIN(fp.path)) LIKE '%.webp' THEN 'WebP'
+               WHEN LOWER(MIN(fp.path)) LIKE '%.gif' THEN 'GIF'
+               WHEN LOWER(MIN(fp.path)) LIKE '%.avif' OR LOWER(MIN(fp.path)) LIKE '%.heic' OR LOWER(MIN(fp.path)) LIKE '%.heif' THEN 'AVIF/HEIC'
+               ELSE 'Other'
+             END FROM FilePath fp WHERE fp.fileId = f.id
+           )
            ELSE 'Other'
          END AS format,
          COUNT(*) AS count
        FROM File f
-       LEFT JOIN one_path op ON op.fileId = f.id
        GROUP BY format
        ORDER BY count DESC`,
     ),

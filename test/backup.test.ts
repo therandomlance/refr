@@ -13,8 +13,8 @@ async function* from(lines: string[]) { yield* lines; }
 
 describe("tag export / import", () => {
   it("round-trips tags, favorites, sources and notes; matches by hash then path", async () => {
-    await db.file.create({ data: { id: "bk1", size: 1, mtime: new Date(), mediaType: "image", paths: { create: { path: "/lib/bk/one.png", size: 1n, mtime: new Date() } } } });
-    await db.file.create({ data: { id: "bk2", size: 1, mtime: new Date(), mediaType: "image", paths: { create: { path: "/lib/bk/two.png", size: 1n, mtime: new Date() } } } });
+    await db.file.create({ data: { hash: "bk1", size: 1, mtime: new Date(), mediaType: "image", paths: { create: { path: "/lib/bk/one.png", size: 1n, mtime: new Date() } } } });
+    const bk2 = await db.file.create({ data: { hash: "bk2", size: 1, mtime: new Date(), mediaType: "image", paths: { create: { path: "/lib/bk/two.png", size: 1n, mtime: new Date() } } } });
     await setTags(["bk1"], ["bkexport/a", "bkexport/b"], []);
     await setFavorite(["bk1"], true);
     await setMeta("bk1", { source: "https://example.test/bk1", note: "# hi" });
@@ -30,9 +30,9 @@ describe("tag export / import", () => {
     const moved = { ...mine, id: "f".repeat(64), paths: ["/lib/bk/two.png"] };
     const report = await importLines(from([JSON.stringify(moved), JSON.stringify({ ...mine, id: "e".repeat(64), paths: ["/nowhere.png"] }), "{broken"]));
     expect(report).toEqual({ lines: 3, matched: 1, unmatched: 1, invalid: 1, changedFiles: 1 });
-    const tags = (await db.fileTag.findMany({ where: { fileId: "bk2" }, include: { tag: true } })).map((t) => t.tag.name).sort();
+    const tags = (await db.fileTag.findMany({ where: { fileId: bk2.id }, include: { tag: true } })).map((t) => t.tag.name).sort();
     expect(tags).toEqual(["bkexport/a", "bkexport/b"]);
-    expect(await db.fileMeta.findUnique({ where: { fileId: "bk2" } })).toMatchObject({ favorite: true, source: "https://example.test/bk1", note: "# hi" });
+    expect(await db.fileMeta.findUnique({ where: { fileId: bk2.id } })).toMatchObject({ favorite: true, source: "https://example.test/bk1", note: "# hi" });
 
     const search = searchRouter.createCaller({ db, authed: true, headers: new Headers() });
     const ids = async (tag: string) => (await search.query({ tokens: [makeToken({ tag: "bkexport" }), makeToken({ tag })], sort: "date" })).items.map((i) => i.id).sort();

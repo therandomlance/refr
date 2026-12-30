@@ -23,6 +23,7 @@ import {
 } from "./thumbs";
 import { enqueueEmbeddings } from "./ml";
 import { applyFolderImplicationsForPaths } from "./tags";
+import { canonicalExtFromPath } from "./fileIds";
 
 const execFileP = promisify(execFile);
 const FFPROBE_TIMEOUT_MS = 30_000;
@@ -240,7 +241,7 @@ type PendingItem = {
   path: string;
   size?: number;
   mtime?: Date;
-  existingPath: { id: number; fileId: string } | null;
+  existingPath: { id: number; fileId: number; fileHash: string } | null;
 };
 
 type PreparedItem = {
@@ -250,12 +251,12 @@ type PreparedItem = {
   mediaType: "image" | "video";
   hash: string;
   probed?: ProbeResult;
-  existingPath: { id: number; fileId: string } | null;
+  existingPath: { id: number; fileId: number; fileHash: string } | null;
 };
 
 type IngestContext = {
   knownFileIds: Set<string>;
-  touchedFiles: Set<string>;
+  touchedFiles: Set<number>;
   addedPaths: { fileId: string; path: string }[];
   enqueueThumbJobs: (jobs: ThumbJob[]) => void;
 };
@@ -313,10 +314,10 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
 
   const uniqueHashes = [...new Set(prepared.map((p) => p.hash))];
   const existingRows = await db.file.findMany({
-    where: { id: { in: uniqueHashes } },
-    select: { id: true, duration: true },
+    where: { hash: { in: uniqueHashes } },
+    select: { id: true, hash: true, duration: true },
   });
-  const existingMap = new Map(existingRows.map((r) => [r.id, r]));
+  const existingMap = new Map(existingRows.map((r) => [r.hash, r]));
 
   // Defensive fallback: if a hash was in knownFileIds (so probing was skipped)
   // yet vanished from File concurrently, probe it now before writing.
@@ -338,10 +339,11 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
   const newFiles = new Map<
     string,
     {
-      id: string;
+      hash: string;
       size: bigint;
       mtime: Date;
       mediaType: "image" | "video";
+      ext: string | null;
       width?: number;
       height?: number;
       duration?: number;
@@ -351,13 +353,15 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
   >();
   for (const p of prepared) {
     if (existingMap.has(p.hash)) continue;
+    const pExt = canonicalExtFromPath(p.path);
     const prev = newFiles.get(p.hash);
     if (!prev) {
       newFiles.set(p.hash, {
-        id: p.hash,
+        hash: p.hash,
         size: BigInt(p.size),
         mtime: p.mtime,
         mediaType: p.mediaType,
+        ext: pExt,
         width: p.probed?.width,
         height: p.probed?.height,
         duration: p.probed?.duration,
@@ -366,6 +370,7 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
       });
     } else {
       if (p.mtime > prev.mtime) prev.mtime = p.mtime;
+      if (pExt === "gif" || (prev.ext === null && pExt !== null)) prev.ext = pExt;
       if (prev.width === undefined && p.probed?.width !== undefined) {
         prev.width = p.probed.width;
         prev.height = p.probed.height;
@@ -380,11 +385,11 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
   }
 
   // Deduplicate FilePath upserts by path (last entry wins).
-  const pathUpserts = new Map<string, { path: string; fileId: string; size: bigint; mtimeMs: number }>();
+  const pathUpserts = new Map<string, { path: string; fileHash: string; size: bigint; mtimeMs: number }>();
   for (const p of prepared) {
     pathUpserts.set(p.path, {
       path: p.path,
-      fileId: p.hash,
+      fileHash: p.hash,
       size: BigInt(p.size),
       mtimeMs: p.mtime.getTime(),
     });
@@ -394,20 +399,30 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
   const exifRows = newFileRows.filter((f) => f.exif !== undefined);
   const pathRows = [...pathUpserts.values()];
 
+  const hashToInt = new Map<string, number>();
+  for (const [h, r] of existingMap) hashToInt.set(h, r.id);
+
   await db.$transaction(
     async (tx) => {
       if (newFileRows.length > 0) {
         await tx.file.createMany({
           data: newFileRows.map((f) => ({
-            id: f.id,
+            hash: f.hash,
             size: f.size,
             mtime: f.mtime,
             mediaType: f.mediaType,
+            ext: f.ext,
             width: f.width,
             height: f.height,
             duration: f.duration,
           })),
         });
+        const newHashes = newFileRows.map((f) => f.hash);
+        const created = await tx.file.findMany({
+          where: { hash: { in: newHashes } },
+          select: { id: true, hash: true },
+        });
+        for (const r of created) hashToInt.set(r.hash, r.id);
       }
       if (exifRows.length > 0) {
         const placeholders = exifRows.map(() => "(?, ?, ?, 1)").join(",");
@@ -415,7 +430,7 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
           `INSERT INTO FileMeta (fileId, takenAt, camera, exifChecked) VALUES ${placeholders}
            ON CONFLICT (fileId) DO UPDATE SET takenAt = excluded.takenAt, camera = excluded.camera, exifChecked = 1`,
           ...exifRows.flatMap((f) => [
-            f.id,
+            hashToInt.get(f.hash)!,
             f.exif?.takenAt ? f.exif.takenAt.getTime() : null,
             f.exif?.camera ?? null,
           ]),
@@ -426,7 +441,7 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
         await tx.$executeRawUnsafe(
           `INSERT INTO FilePath (path, fileId, size, mtime) VALUES ${placeholders}
            ON CONFLICT (path) DO UPDATE SET fileId = excluded.fileId, size = excluded.size, mtime = excluded.mtime`,
-          ...pathRows.flatMap((r) => [r.path, r.fileId, r.size, r.mtimeMs]),
+          ...pathRows.flatMap((r) => [r.path, hashToInt.get(r.fileHash)!, r.size, r.mtimeMs]),
         );
       }
     },
@@ -436,9 +451,9 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
   // Bookkeeping + pipelined thumbnail enqueueing.
   const thumbJobs: ThumbJob[] = [];
   for (const f of newFileRows) {
-    ctx.knownFileIds.add(f.id);
+    ctx.knownFileIds.add(f.hash);
     thumbJobs.push({
-      fileId: f.id,
+      fileId: f.hash,
       mediaType: f.mediaType,
       path: f.samplePath,
       duration: f.duration,
@@ -447,19 +462,20 @@ async function ingestBatch(items: PendingItem[], ctx: IngestContext, signal: Abo
 
   const reattachedCandidates = new Map<string, { fileId: string; mediaType: "image" | "video"; path: string; duration: number | null }>();
   for (const p of prepared) {
-    if (existingMap.has(p.hash)) {
-      ctx.touchedFiles.add(p.hash);
+    const existing = existingMap.get(p.hash);
+    if (existing) {
+      ctx.touchedFiles.add(existing.id);
       if (!reattachedCandidates.has(p.hash)) {
         reattachedCandidates.set(p.hash, {
           fileId: p.hash,
           mediaType: p.mediaType,
           path: p.path,
-          duration: existingMap.get(p.hash)?.duration ?? null,
+          duration: existing.duration ?? null,
         });
       }
     }
     if (p.existingPath !== null) {
-      if (p.existingPath.fileId !== p.hash) {
+      if (p.existingPath.fileHash !== p.hash) {
         ctx.touchedFiles.add(p.existingPath.fileId);
         ctx.addedPaths.push({ fileId: p.hash, path: p.path });
       }
@@ -495,7 +511,7 @@ async function runScan() {
   progress.processed = 0;
   progress.total = 0;
   progress.phase = "scanning";
-  const touchedFiles = new Set<string>();
+  const touchedFiles = new Set<number>();
   const addedPaths: { fileId: string; path: string }[] = [];
   let thumbLeaseHeld = false;
 
@@ -539,16 +555,25 @@ async function runScan() {
 
     // Pass 1: reconcile known paths concurrently in path-sorted order for dentry/inode locality
     const known = await db.filePath.findMany({
-      select: { id: true, fileId: true, path: true, size: true, mtime: true },
+      select: { id: true, fileId: true, path: true, size: true, mtime: true, file: { select: { hash: true } } },
     });
     if (signal.aborted) return;
     const knownPaths = new Set<string>();
     const knownFileIds = new Set<string>();
-    const availableKnown: typeof known = [];
+    const availableKnown: { id: number; fileId: number; fileHash: string; path: string; size: bigint; mtimeMs: number }[] = [];
     for (const k of known) {
       knownPaths.add(k.path);
-      knownFileIds.add(k.fileId);
-      if (!inUnavailable(k.path)) availableKnown.push(k);
+      knownFileIds.add(k.file.hash);
+      if (!inUnavailable(k.path)) {
+        availableKnown.push({
+          id: k.id,
+          fileId: k.fileId,
+          fileHash: k.file.hash,
+          path: k.path,
+          size: k.size,
+          mtimeMs: k.mtime.getTime(),
+        });
+      }
     }
     availableKnown.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
@@ -570,12 +595,12 @@ async function runScan() {
           }
           return;
         }
-        if (BigInt(st.size) !== k.size || st.mtime.getTime() !== k.mtime.getTime()) {
+        if (BigInt(st.size) !== k.size || st.mtime.getTime() !== k.mtimeMs) {
           drifted.push({
             path: k.path,
             size: st.size,
             mtime: st.mtime,
-            existingPath: { id: k.id, fileId: k.fileId },
+            existingPath: { id: k.id, fileId: k.fileId, fileHash: k.fileHash },
           });
         }
       },
@@ -630,11 +655,11 @@ async function runScan() {
       });
       const dimlessAvailable = dimless
         .map((f) => ({ id: f.id, mediaType: f.mediaType as "image" | "video", path: f.paths[0]?.path }))
-        .filter((f): f is { id: string; mediaType: "image" | "video"; path: string } =>
+        .filter((f): f is { id: number; mediaType: "image" | "video"; path: string } =>
           Boolean(f.path && !inUnavailable(f.path)),
         );
       if (dimlessAvailable.length > 0 && !signal.aborted) {
-        const reprobed: { id: string; probed: ProbeResult }[] = [];
+        const reprobed: { id: number; probed: ProbeResult }[] = [];
         await forEachConcurrent(
           dimlessAvailable,
           PROBE_CONCURRENCY,
@@ -668,8 +693,8 @@ async function runScan() {
     // recorded. Once per file (FileMeta.exifChecked), keyset-paged, resumable.
     if (!signal.aborted) {
       progress.phase = "reading photo metadata";
-      for (let after = ""; !signal.aborted;) {
-        const rows = await db.$queryRawUnsafe<{ id: string; width: number | null; height: number | null; path: string | null }[]>(
+      for (let after = 0; !signal.aborted;) {
+        const rows = await db.$queryRawUnsafe<{ id: number | bigint; width: number | null; height: number | null; path: string | null }[]>(
           `SELECT f.id, f.width, f.height, (SELECT MIN(p.path) FROM FilePath p WHERE p.fileId = f.id) AS path
            FROM File f LEFT JOIN FileMeta m ON m.fileId = f.id
            WHERE f.mediaType = 'image' AND COALESCE(m.exifChecked, 0) = 0 AND f.id > ?
@@ -677,10 +702,12 @@ async function runScan() {
           after,
         );
         if (rows.length === 0 || signal.aborted) break;
-        after = rows[rows.length - 1]!.id;
-        const eligible = rows.filter((r): r is { id: string; width: number | null; height: number | null; path: string } =>
-          Boolean(r.path && !inUnavailable(r.path)),
-        );
+        after = Number(rows[rows.length - 1]!.id);
+        const eligible = rows
+          .filter((r): r is { id: number | bigint; width: number | null; height: number | null; path: string } =>
+            Boolean(r.path && !inUnavailable(r.path)),
+          )
+          .map((r) => ({ ...r, id: Number(r.id) }));
         if (eligible.length === 0) continue;
         const probedPage: { r: (typeof eligible)[number]; probed: ProbeResult }[] = [];
         await forEachConcurrent(
@@ -693,8 +720,8 @@ async function runScan() {
           signal,
         );
         if (signal.aborted) break;
-        const dimUpdates: { id: string; width: number; height: number }[] = [];
-        const exifUpdates: { id: string; exif: ExifInfo }[] = [];
+        const dimUpdates: { id: number; width: number; height: number }[] = [];
+        const exifUpdates: { id: number; exif: ExifInfo }[] = [];
         for (const { r, probed } of probedPage) {
           if (probed.width != null && probed.height != null && (r.width !== probed.width || r.height !== probed.height)) {
             dimUpdates.push({ id: r.id, width: probed.width, height: probed.height });
@@ -741,7 +768,26 @@ async function runScan() {
         const placeholders = chunk.map(() => "?").join(",");
         await db.$executeRawUnsafe(
           `UPDATE File
-           SET mtime = (SELECT MAX(fp.mtime) FROM FilePath fp WHERE fp.fileId = File.id)
+           SET mtime = (SELECT MAX(fp.mtime) FROM FilePath fp WHERE fp.fileId = File.id),
+               ext = COALESCE(
+                 (SELECT CASE
+                    WHEN MAX(CASE WHEN lower(fp.path) LIKE '%.gif' THEN 1 ELSE 0 END) = 1 THEN 'gif'
+                    WHEN lower(MIN(fp.path)) LIKE '%.jpg' OR lower(MIN(fp.path)) LIKE '%.jpeg' THEN 'jpg'
+                    WHEN lower(MIN(fp.path)) LIKE '%.png' THEN 'png'
+                    WHEN lower(MIN(fp.path)) LIKE '%.webp' THEN 'webp'
+                    WHEN lower(MIN(fp.path)) LIKE '%.avif' THEN 'avif'
+                    WHEN lower(MIN(fp.path)) LIKE '%.bmp' THEN 'bmp'
+                    WHEN lower(MIN(fp.path)) LIKE '%.tiff' OR lower(MIN(fp.path)) LIKE '%.tif' THEN 'tiff'
+                    WHEN lower(MIN(fp.path)) LIKE '%.svg' THEN 'svg'
+                    WHEN lower(MIN(fp.path)) LIKE '%.mp4' THEN 'mp4'
+                    WHEN lower(MIN(fp.path)) LIKE '%.webm' THEN 'webm'
+                    WHEN lower(MIN(fp.path)) LIKE '%.mkv' THEN 'mkv'
+                    WHEN lower(MIN(fp.path)) LIKE '%.mov' THEN 'mov'
+                    WHEN lower(MIN(fp.path)) LIKE '%.avi' THEN 'avi'
+                    ELSE NULL
+                  END FROM FilePath fp WHERE fp.fileId = File.id),
+                 ext
+               )
            WHERE id IN (${placeholders})
              AND EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = File.id)`,
           ...chunk,
@@ -774,25 +820,26 @@ async function runScan() {
   }
 }
 
-async function deleteFilesAndThumbs(ids: string[]): Promise<number> {
+async function deleteFilesAndThumbs(items: { id: number; hash: string }[]): Promise<number> {
   // Delete DB rows in SQLite-safe chunks BEFORE removing thumbnails on disk,
   // so a DB failure never leaves rows without thumbnails.
-  for (let i = 0; i < ids.length; i += DELETE_CHUNK) {
-    const chunk = ids.slice(i, i + DELETE_CHUNK);
-    await db.file.deleteMany({ where: { id: { in: chunk } } });
+  for (let i = 0; i < items.length; i += DELETE_CHUNK) {
+    const chunk = items.slice(i, i + DELETE_CHUNK);
+    await db.file.deleteMany({ where: { id: { in: chunk.map((c) => c.id) } } });
+    const hashes = chunk.map((c) => c.hash);
     const { removeColorsFromIndex } = await import("./colors");
-    removeColorsFromIndex(chunk);
-    for (const id of chunk) deleteThumb(id);
+    removeColorsFromIndex(hashes);
+    for (const hash of hashes) deleteThumb(hash);
   }
-  return ids.length;
+  return items.length;
 }
 
 /** Purge: delete File rows with zero paths (+ their thumbnails). Returns count deleted. */
 export async function purgeOrphans(): Promise<number> {
-  const orphans = await db.$queryRawUnsafe<{ id: string }[]>(
-    `SELECT f.id FROM File f WHERE NOT EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id)`,
+  const orphans = await db.$queryRawUnsafe<{ id: number | bigint; hash: string }[]>(
+    `SELECT f.id, f.hash FROM File f WHERE NOT EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id)`,
   );
-  return deleteFilesAndThumbs(orphans.map((o) => o.id));
+  return deleteFilesAndThumbs(orphans.map((o) => ({ id: Number(o.id), hash: o.hash })));
 }
 
 export async function countOrphans(): Promise<number> {
@@ -820,17 +867,18 @@ function externalWhereSql(): { text: string; params: string[] } {
 }
 
 /** Files with no path under any configured library (e.g. after removing a library). */
-async function externalFiles(): Promise<{ id: string }[]> {
+async function externalFiles(): Promise<{ id: number; hash: string }[]> {
   const where = externalWhereSql();
-  return db.$queryRawUnsafe<{ id: string }[]>(
-    `SELECT f.id FROM File f WHERE ${where.text}`,
+  const rows = await db.$queryRawUnsafe<{ id: number | bigint; hash: string }[]>(
+    `SELECT f.id, f.hash FROM File f WHERE ${where.text}`,
     ...where.params,
   );
+  return rows.map((r) => ({ id: Number(r.id), hash: r.hash }));
 }
 
 export async function purgeExternal(): Promise<number> {
   const doomed = await externalFiles();
-  return deleteFilesAndThumbs(doomed.map((d) => d.id));
+  return deleteFilesAndThumbs(doomed);
 }
 
 export async function countExternal(): Promise<number> {

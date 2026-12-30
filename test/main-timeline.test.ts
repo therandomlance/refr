@@ -35,7 +35,7 @@ it("indexes excluded libraries without showing them in the main timeline", async
       ids.push(crypto.createHash("sha256").update(content).digest("hex"));
     }
     await scanNow();
-    expect(await db.file.count({ where: { id: { in: ids } } })).toBe(3);
+    expect(await db.file.count({ where: { hash: { in: ids } } })).toBe(3);
 
     const first = await search.query({ tokens: [], limit: 1 });
     expect(first.items.map((f) => f.id)).toEqual([ids[1]]);
@@ -82,7 +82,7 @@ it("indexes excluded libraries without showing them in the main timeline", async
     expect(await mainIds()).toEqual([ids[2]]);
   } finally {
     config.patch({ libraries: previous, timelineExclude: previousExclude });
-    await db.file.deleteMany({ where: { id: { in: ids } } });
+    await db.file.deleteMany({ where: { hash: { in: ids } } });
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

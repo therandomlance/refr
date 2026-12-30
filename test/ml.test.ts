@@ -11,6 +11,11 @@ import { paths } from "refr/server/services/dataDir";
 import { saveRules } from "refr/server/services/tagRules";
 import { makeToken } from "refr/server/services/search";
 import { thumbPath } from "refr/server/services/thumbs";
+import { decodeEmbeddingVector, encodeFloat16 } from "refr/lib/float16";
+
+async function fid(hash: string): Promise<number> {
+  return (await db.file.findUniqueOrThrow({ where: { hash }, select: { id: true } })).id;
+}
 
 // deterministic test vectors
 let vecDim = 768;
@@ -149,7 +154,7 @@ describe("ml (stub sidecar)", () => {
     config.patch({ ml: { enabled: true, port: portOf(stub), tagModel: "local" } });
     ml._setStateForTest("ready");
 
-    await db.file.create({ data: { id: "ml1", size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: "ml1", size: 1, mtime: new Date(), mediaType: "image" } });
     await setTags(["ml1"], ["mltag"], []);
   });
   afterAll(async () => {
@@ -160,8 +165,8 @@ describe("ml (stub sidecar)", () => {
 
   it("reports actual embedding activity, not incomplete coverage", async () => {
     const ids = ["ml-progress-ready", "ml-progress-no-thumb", "ml-progress-old-model"];
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
-    await db.fileEmbedding.create({ data: { fileId: ids[2]!, vector: Buffer.from(new Float32Array(vec(1)).buffer), model: "old-model" } });
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.fileEmbedding.create({ data: { fileId: await fid(ids[2]!), vector: encodeFloat16(new Float32Array(vec(1))), model: "old-model" } });
     const before = await ml.status();
     expect(before.embeddingRunning).toBe(false);
     expect(before.embedded).toBe(await db.fileEmbedding.count({ where: { model: mlModel() } }));
@@ -188,16 +193,16 @@ describe("ml (stub sidecar)", () => {
     const after = await ml.status();
     expect(after.embedded).toBe(before.embedded + 1);
     expect(after.embedded).toBeLessThan(after.total);
-    expect(await db.fileEmbedding.findUnique({ where: { fileId: ids[1]! } })).toBeNull();
+    expect(await db.fileEmbedding.findUnique({ where: { fileId: await fid(ids[1]!) } })).toBeNull();
   });
 
   it("suggestForFiles queries the normalised mean embedding, excluding the files", async () => {
     const model = mlModel();
-    await db.file.createMany({ data: ["mlb1", "mlb2", "mlb3"].map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.file.createMany({ data: ["mlb1", "mlb2", "mlb3"].map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })) });
     await db.fileEmbedding.createMany({ data: [
-      { fileId: "mlb1", vector: Buffer.from(new Float32Array(vec(3)).buffer), model },
-      { fileId: "mlb2", vector: Buffer.from(new Float32Array(vec(5)).buffer), model },
-      { fileId: "mlb3", vector: Buffer.from(new Float32Array(vec(7)).buffer), model: "old-model" },
+      { fileId: await fid("mlb1"), vector: Buffer.from(new Float32Array(vec(3)).buffer), fmt: 0, model },
+      { fileId: await fid("mlb2"), vector: Buffer.from(new Float32Array(vec(5)).buffer), fmt: 0, model },
+      { fileId: await fid("mlb3"), vector: Buffer.from(new Float32Array(vec(7)).buffer), fmt: 0, model: "old-model" },
     ] });
     lastKnn = undefined;
     await ml.suggestForFiles(["mlb1", "mlb2", "mlb3"]);
@@ -229,7 +234,7 @@ describe("ml (stub sidecar)", () => {
 
   it("setTags invalidates only changed tags and their ancestors, keeping unrelated tags cached", async () => {
     const id = "ml-selective-inv";
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: id, size: 1, mtime: new Date(), mediaType: "image" } });
     await setTags([id], ["selkeep/one", "selparent/a"], []);
     const keepTag = await db.tag.findUnique({ where: { name: "selkeep/one" } });
     const parentTag = await db.tag.findUnique({ where: { name: "selparent/a" } });
@@ -249,7 +254,7 @@ describe("ml (stub sidecar)", () => {
       expect(await db.tagVector.findUnique({ where: { tagId: parentTag!.id } })).toBeNull();
       expect(await db.tagVector.findUnique({ where: { tagId: keepTag!.id } })).not.toBeNull();
     } finally {
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { hash: id } });
       await db.tag.deleteMany({ where: { name: { in: ["selkeep/one", "selparent/a", "seladded/leaf"] } } });
     }
   });
@@ -263,6 +268,7 @@ describe("ml (stub sidecar)", () => {
   it("suggestTagGroupsForFile groups suggestions by top-level tag with per-group limits and skips unused tags", async () => {
     const id = "grp-img";
     const otherId = "grp-img-other";
+    const rootId = "grp-img-root";
     const names = [
       "grp-art",
       "grp-art/a",
@@ -275,16 +281,18 @@ describe("ml (stub sidecar)", () => {
     const orphanName = "grp-typo/deleted";
     await db.file.createMany({
       data: [
-        { id, size: 1, mtime: new Date(), mediaType: "image" },
-        { id: otherId, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: id, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: otherId, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: rootId, size: 1, mtime: new Date(), mediaType: "image" },
       ],
     });
     await db.fileEmbedding.create({
-      data: { fileId: id, vector: Buffer.from(new Float32Array(vec(11)).buffer), model: mlModel() },
+      data: { fileId: await fid(id), vector: encodeFloat16(new Float32Array(vec(11))), model: mlModel() },
     });
     try {
       await setTags([id], ["grp-ref/pose"], []);
-      await setTags([otherId], names, []);
+      await setTags([rootId], ["grp-art"], []);
+      await setTags([otherId], names.filter((n) => n !== "grp-art"), []);
       // simulate a leftover orphaned Tag + TagVector with 0 files
       const orphan = await db.tag.upsert({ where: { name: orphanName }, create: { name: orphanName }, update: {} });
       await ml.tagVector(orphan.id);
@@ -309,7 +317,7 @@ describe("ml (stub sidecar)", () => {
       expect(roots.indexOf("grp-art")).toBeLessThan(roots.indexOf("grp-ref"));
       expect(roots[roots.length - 1]).toBeNull();
     } finally {
-      await db.file.deleteMany({ where: { id: { in: [id, otherId] } } });
+      await db.file.deleteMany({ where: { hash: { in: [id, otherId, rootId] } } });
       await db.tag.deleteMany({ where: { name: { in: [...names, orphanName] } } });
     }
   });
@@ -320,7 +328,7 @@ describe("ml (stub sidecar)", () => {
     );
     await db.file.createMany({
       data: Array.from({ length: 600 }, (_, i) => ({
-        id: `mlf${i}`,
+        hash: `mlf${i}`,
         size: 1,
         mtime: new Date(i),
         mediaType: "image" as const,
@@ -375,8 +383,8 @@ describe("ml (stub sidecar)", () => {
   it("batches suggestion rejections and restorations in one pass without duplicating existing denials", async () => {
     await db.file.createMany({
       data: [
-        { id: "deny-b1", size: 1, mtime: new Date(), mediaType: "image" },
-        { id: "deny-b2", size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: "deny-b1", size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: "deny-b2", size: 1, mtime: new Date(), mediaType: "image" },
       ],
     });
     try {
@@ -389,7 +397,7 @@ describe("ml (stub sidecar)", () => {
       await ml.restoreSuggestions("denial-batch", ["deny-b1", "deny-b2"]);
       expect((await ml.getExclusions("denial-batch")).size).toBe(0);
     } finally {
-      await db.file.deleteMany({ where: { id: { in: ["deny-b1", "deny-b2"] } } });
+      await db.file.deleteMany({ where: { hash: { in: ["deny-b1", "deny-b2"] } } });
     }
   });
 
@@ -414,10 +422,10 @@ describe("ml (stub sidecar)", () => {
 
   it("tag vector uses image centroid when images are embedded (§13.4)", async () => {
     // embed one file tagged with "weighted"
-    await db.file.create({ data: { id: "img1", size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: "img1", size: 1, mtime: new Date(), mediaType: "image" } });
     await setTags(["img1"], ["weighted"], []);
     await db.fileEmbedding.create({
-      data: { fileId: "img1", vector: Buffer.from(new Float32Array(vec(42)).buffer), model: mlModel() },
+      data: { fileId: await fid("img1"), vector: Buffer.from(new Float32Array(vec(42)).buffer), fmt: 0, model: mlModel() },
     });
     const tag = await db.tag.findUnique({ where: { name: "weighted" } });
     const v = await ml.tagVector(tag!.id);
@@ -448,7 +456,7 @@ describe("ml (stub sidecar)", () => {
 
   it("vectorSearch excludes the similar seed id and paginates", async () => {
     for (let i = 0; i < 10; i++) {
-      await db.file.create({ data: { id: `vs${i}`, size: 1, mtime: new Date(i), mediaType: "image" } });
+      await db.file.create({ data: { hash: `vs${i}`, size: 1, mtime: new Date(i), mediaType: "image" } });
     }
     const hits = Array.from({ length: 10 }, (_, i) => ({ fileId: `vs${i}`, score: 1 - i / 10 }));
     const stubKnn = async (_q: unknown, k: number, skip: number) => hits.slice(skip, skip + k);
@@ -461,9 +469,9 @@ describe("ml (stub sidecar)", () => {
   });
 
   it("suggestTagsForFiles scores the selection centroid, excludes selection-wide tags", async () => {
-    await db.file.create({ data: { id: "img2", size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: "img2", size: 1, mtime: new Date(), mediaType: "image" } });
     await db.fileEmbedding.create({
-      data: { fileId: "img2", vector: Buffer.from(new Float32Array(vec(7)).buffer), model: mlModel() },
+      data: { fileId: await fid("img2"), vector: encodeFloat16(new Float32Array(vec(7))), model: mlModel() },
     });
     // "commontag" sits on the whole selection → excluded; "weighted" only on img1
     await setTags(["img1", "img2"], ["commontag"], []);
@@ -481,13 +489,13 @@ describe("ml (stub sidecar)", () => {
     const ids = ["grpsel-1", "grpsel-2", "grpsel-other"];
     const names = ["gs-art/a", "gs-art/b", "gs-art/c", "gs-pose/sit", "gs-pose/stand", "gs-flat"];
     await db.file.createMany({
-      data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })),
+      data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })),
     });
     await db.fileEmbedding.createMany({
       data: [
-        { fileId: "grpsel-1", vector: Buffer.from(new Float32Array(vec(21)).buffer), model: mlModel() },
-        { fileId: "grpsel-2", vector: Buffer.from(new Float32Array(vec(22)).buffer), model: mlModel() },
-        { fileId: "grpsel-other", vector: Buffer.from(new Float32Array(vec(21)).buffer), model: mlModel() },
+        { fileId: await fid("grpsel-1"), vector: encodeFloat16(new Float32Array(vec(21))), model: mlModel() },
+        { fileId: await fid("grpsel-2"), vector: encodeFloat16(new Float32Array(vec(22))), model: mlModel() },
+        { fileId: await fid("grpsel-other"), vector: encodeFloat16(new Float32Array(vec(21))), model: mlModel() },
       ],
     });
     try {
@@ -514,7 +522,7 @@ describe("ml (stub sidecar)", () => {
       expect(roots[roots.length - 1]).toBeNull();
       expect(await ml.suggestTagGroupsForFiles(["vs0"])).toEqual([]);
     } finally {
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
       await db.tag.deleteMany({ where: { name: { in: names } } });
     }
   });
@@ -597,11 +605,11 @@ describe("ml (stub sidecar)", () => {
     const otherId = "ml-dim-512-other";
     await db.file.createMany({
       data: [
-        { id, size: 1, mtime: new Date(), mediaType: "image" },
-        { id: otherId, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: id, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: otherId, size: 1, mtime: new Date(), mediaType: "image" },
       ],
     });
-    await db.fileEmbedding.create({ data: { fileId: id, vector: Buffer.from(new Float32Array(vec(13, 512)).buffer), model } });
+    await db.fileEmbedding.create({ data: { fileId: await fid(id), vector: encodeFloat16(new Float32Array(vec(13, 512))), model } });
     await setTags([id], ["dim512a"], []);
     await setTags([otherId], ["dim512b"], []);
     try {
@@ -616,14 +624,14 @@ describe("ml (stub sidecar)", () => {
     } finally {
       vecDim = 768;
       config.patch({ ml: { model: prevModel } });
-      await db.file.deleteMany({ where: { id: { in: [id, otherId] } } });
+      await db.file.deleteMany({ where: { hash: { in: [id, otherId] } } });
       await db.tag.deleteMany({ where: { name: { in: ["dim512a", "dim512b"] } } });
     }
   });
 
   it("reembedAll returns immediately while embeddings run in the background", async () => {
     const id = "ml-reembed-bg";
-    await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    await db.file.create({ data: { hash: id, size: 1, mtime: new Date(), mediaType: "image" } });
     const thumb = thumbPath(id);
     fs.mkdirSync(path.dirname(thumb), { recursive: true });
     fs.writeFileSync(thumb, "stub thumb");
@@ -638,14 +646,14 @@ describe("ml (stub sidecar)", () => {
       releaseImages?.();
       releaseImages = undefined;
       await expect.poll(async () => (await ml.status()).embeddingRunning).toBe(false);
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { hash: id } });
       fs.rmSync(thumb, { force: true });
     }
   });
 
   it("decodes f32b64 responses and pipelines multi-batch embeddings", async () => {
     const ids = Array.from({ length: 20 }, (_, i) => `ml-pipe-${String(i).padStart(2, "0")}`);
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })) });
     for (const id of ids) {
       const tp = thumbPath(id);
       fs.mkdirSync(path.dirname(tp), { recursive: true });
@@ -656,31 +664,32 @@ describe("ml (stub sidecar)", () => {
     try {
       await ml.enqueueEmbeddings();
       const rows = await db.fileEmbedding.findMany({
-        where: { fileId: { in: ids }, model: mlModel() },
-        select: { fileId: true, vector: true },
+        where: { file: { hash: { in: ids } }, model: mlModel() },
+        select: { file: { select: { hash: true } }, vector: true, fmt: true },
       });
       expect(rows).toHaveLength(20);
       // 20 files with CPU batch size 16 exercises multiple pipelined batches (> old batch size 8).
       expect(imageBatchSizes.length).toBeGreaterThanOrEqual(2);
       expect(Math.max(...imageBatchSizes)).toBeGreaterThan(8);
       expect(Math.max(...imageBatchSizes)).toBeLessThanOrEqual(16);
-      // Verify binary float32 decoding matches the stub's exact vector values.
-      const sample = rows.find((r) => r.fileId === ids[0]!)!;
-      const decoded = new Float32Array(sample.vector.buffer, sample.vector.byteOffset, sample.vector.byteLength / 4);
+      // Verify float16-stored binary decoding matches the stub's vector values.
+      const sample = rows.find((r) => r.file.hash === ids[0]!)!;
+      expect(sample.fmt).toBe(1);
+      const decoded = decodeEmbeddingVector(sample.vector, sample.fmt);
       const expected = vec(thumbPath(ids[0]!).length % 97);
       expect(decoded.length).toBe(vecDim);
-      expect(decoded[0]).toBeCloseTo(expected[0]!, 5);
-      expect(decoded[123]).toBeCloseTo(expected[123]!, 5);
+      expect(decoded[0]).toBeCloseTo(expected[0]!, 3);
+      expect(decoded[123]).toBeCloseTo(expected[123]!, 3);
     } finally {
       binaryImages = false;
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
       for (const id of ids) fs.rmSync(thumbPath(id), { force: true });
     }
   });
 
   it("pipelines 2 in-flight /embed/image batches, honors sidecar embedBatchSize, skips /shared/status refresh while embedding, and retries transient failures", async () => {
     const ids = Array.from({ length: 10 }, (_, i) => `ml-p2-${String(i).padStart(2, "0")}`);
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })) });
     for (const id of ids) {
       const tp = thumbPath(id);
       fs.mkdirSync(path.dirname(tp), { recursive: true });
@@ -720,7 +729,7 @@ describe("ml (stub sidecar)", () => {
       run = undefined;
 
       const rows = await db.fileEmbedding.findMany({
-        where: { fileId: { in: ids }, model: mlModel() },
+        where: { file: { hash: { in: ids } }, model: mlModel() },
         select: { fileId: true, vector: true, updatedAt: true },
       });
       expect(rows).toHaveLength(10);
@@ -734,7 +743,7 @@ describe("ml (stub sidecar)", () => {
       healthEmbedBatchSize = undefined;
       binaryImages = false;
       config.patch({ ml: { model: prevModel } });
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
       for (const id of ids) fs.rmSync(thumbPath(id), { force: true });
     }
   });
@@ -744,12 +753,12 @@ describe("ml (stub sidecar)", () => {
     const otherId = "ml-cache-hot-2";
     await db.file.createMany({
       data: [
-        { id, size: 1, mtime: new Date(), mediaType: "image" },
-        { id: otherId, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: id, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: otherId, size: 1, mtime: new Date(), mediaType: "image" },
       ],
     });
     await db.fileEmbedding.create({
-      data: { fileId: id, vector: Buffer.from(new Float32Array(vec(31)).buffer), model: mlModel() },
+      data: { fileId: await fid(id), vector: encodeFloat16(new Float32Array(vec(31))), model: mlModel() },
     });
     try {
       await setTags([otherId], ["hotcache/keep", "hotcache/drop"], []);
@@ -779,7 +788,7 @@ describe("ml (stub sidecar)", () => {
         rawSpy.mockRestore();
       }
     } finally {
-      await db.file.deleteMany({ where: { id: { in: [id, otherId] } } });
+      await db.file.deleteMany({ where: { hash: { in: [id, otherId] } } });
       await db.tag.deleteMany({ where: { name: { startsWith: "hotcache" } } });
     }
   });
@@ -789,14 +798,14 @@ describe("ml (stub sidecar)", () => {
     const id2 = "ml-shared-mode-file-2";
     await db.file.createMany({
       data: [
-        { id, size: 1, mtime: new Date(), mediaType: "image" },
-        { id: id2, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: id, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: id2, size: 1, mtime: new Date(), mediaType: "image" },
       ],
     });
     await db.fileEmbedding.createMany({
       data: [
-        { fileId: id, vector: Buffer.from(new Float32Array(vec(19)).buffer), model: mlModel() },
-        { fileId: id2, vector: Buffer.from(new Float32Array(vec(23)).buffer), model: mlModel() },
+        { fileId: await fid(id), vector: encodeFloat16(new Float32Array(vec(19))), model: mlModel() },
+        { fileId: await fid(id2), vector: encodeFloat16(new Float32Array(vec(23))), model: mlModel() },
       ],
     });
     await setTags([id], ["mlshared/a"], []);
@@ -853,7 +862,7 @@ describe("ml (stub sidecar)", () => {
       sharedSuggestReady = false;
       config.patch({ ml: { tagModel: "local" } });
       await ml.restoreSuggestion("mlshared/a", "ml1");
-      await db.file.deleteMany({ where: { id: { in: [id, id2] } } });
+      await db.file.deleteMany({ where: { hash: { in: [id, id2] } } });
       await db.tag.deleteMany({ where: { name: "mlshared/a" } });
     }
   });
@@ -864,16 +873,16 @@ describe("ml (stub sidecar)", () => {
     const fNeutral = "mlexcl-neutral";
     await db.file.createMany({
       data: [
-        { id: fDay, size: 1, mtime: new Date(), mediaType: "image" },
-        { id: fNight, size: 1, mtime: new Date(), mediaType: "image" },
-        { id: fNeutral, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: fDay, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: fNight, size: 1, mtime: new Date(), mediaType: "image" },
+        { hash: fNeutral, size: 1, mtime: new Date(), mediaType: "image" },
       ],
     });
     await db.fileEmbedding.createMany({
       data: [
-        { fileId: fDay, vector: Buffer.from(new Float32Array(vec(31)).buffer), model: mlModel() },
-        { fileId: fNight, vector: Buffer.from(new Float32Array(vec(32)).buffer), model: mlModel() },
-        { fileId: fNeutral, vector: Buffer.from(new Float32Array(vec(33)).buffer), model: mlModel() },
+        { fileId: await fid(fDay), vector: encodeFloat16(new Float32Array(vec(31))), model: mlModel() },
+        { fileId: await fid(fNight), vector: encodeFloat16(new Float32Array(vec(32))), model: mlModel() },
+        { fileId: await fid(fNeutral), vector: encodeFloat16(new Float32Array(vec(33))), model: mlModel() },
       ],
     });
     await setTags([fDay], ["mlex/day/noon"], []);
@@ -928,7 +937,7 @@ describe("ml (stub sidecar)", () => {
     } finally {
       sharedSuggestReady = false;
       fs.rmSync(paths.tagRules, { force: true });
-      await db.file.deleteMany({ where: { id: { in: [fDay, fNight, fNeutral] } } });
+      await db.file.deleteMany({ where: { hash: { in: [fDay, fNight, fNeutral] } } });
       await db.tag.deleteMany({ where: { name: { startsWith: "mlex/" } } });
     }
   });
@@ -936,7 +945,7 @@ describe("ml (stub sidecar)", () => {
   it("suggestSearch pre-filters selective tag chips via includeIds in a single sidecar call", async () => {
     const ids = Array.from({ length: 6 }, (_, i) => `spf-${i}`);
     await db.file.createMany({
-      data: ids.map((id, i) => ({ id, size: 1, mtime: new Date(1000 + i), mediaType: "image" })),
+      data: ids.map((hash, i) => ({ hash, size: 1, mtime: new Date(1000 + i), mediaType: "image" })),
     });
     try {
       await setTags(["spf-0", "spf-2", "spf-4"], ["spftag"], []);
@@ -965,7 +974,7 @@ describe("ml (stub sidecar)", () => {
       expect(empty.nextCursor).toBeNull();
       expect(lastSuggestImages).toBeUndefined();
     } finally {
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
       await db.tag.deleteMany({ where: { name: "spftag" } });
     }
   });
@@ -973,7 +982,7 @@ describe("ml (stub sidecar)", () => {
   it("vectorSearch falls back to adaptive streaming when candidate count exceeds prefilterLimit, and ml.knn forwards includeIds", async () => {
     const ids = Array.from({ length: 12 }, (_, i) => `vsb-${i}`);
     await db.file.createMany({
-      data: ids.map((id, i) => ({ id, size: 1, mtime: new Date(2000 + i), mediaType: "image" })),
+      data: ids.map((hash, i) => ({ hash, size: 1, mtime: new Date(2000 + i), mediaType: "image" })),
     });
     try {
       await setTags(ids.slice(0, 6), ["vsbtag"], []);
@@ -1035,7 +1044,7 @@ describe("ml (stub sidecar)", () => {
       await ml.knn(new Float32Array([1, 0, 0, 0]), 10, 0, undefined, undefined, ["vsb-1", "vsb-2"]);
       expect(lastKnn!.includeIds).toEqual(["vsb-1", "vsb-2"]);
     } finally {
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
       await db.tag.deleteMany({ where: { name: "vsbtag" } });
     }
   });

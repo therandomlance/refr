@@ -157,15 +157,15 @@ describe("chunked tag edit + undo integration with tags service", () => {
 
   beforeAll(async () => {
     const now = new Date();
-    for (const id of fileIds) {
+    for (const hash of fileIds) {
       await db.file.create({
-        data: { id, mediaType: "image", size: 100, mtime: now },
+        data: { hash, mediaType: "image", size: 100, mtime: now },
       });
     }
   });
 
   afterAll(async () => {
-    await db.file.deleteMany({ where: { id: { in: fileIds } } });
+    await db.file.deleteMany({ where: { hash: { in: fileIds } } });
     await db.tag.deleteMany({ where: { name: uniqueTag } });
   });
 

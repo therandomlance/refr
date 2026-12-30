@@ -25,8 +25,8 @@ import {
 
 describe("boards service", () => {
   it("setup files", async () => {
-    for (const id of ["bd1", "bd2", "bd3"]) {
-      await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image", width: 800, height: 600 } });
+    for (const hash of ["bd1", "bd2", "bd3"]) {
+      await db.file.create({ data: { hash, size: 1, mtime: new Date(), mediaType: "image", width: 800, height: 600 } });
     }
   });
 

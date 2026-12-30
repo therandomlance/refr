@@ -53,7 +53,7 @@ describe("scanner keeps paths of unavailable libraries", () => {
       expect(await db.filePath.findUnique({ where: { path: gone } })).toBeNull();
     } finally {
       config.patch({ libraries: previous });
-      await db.file.deleteMany({ where: { id: { in: [sha("unavail-keep"), sha("unavail-gone")] } } });
+      await db.file.deleteMany({ where: { hash: { in: [sha("unavail-keep"), sha("unavail-gone")] } } });
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
@@ -61,19 +61,23 @@ describe("scanner keeps paths of unavailable libraries", () => {
 
 describe("tag operations carry suggestion denials", () => {
   const denials = async (prefix: string) =>
-    (await db.suggestionDenial.findMany({ where: { tagName: { startsWith: prefix } }, orderBy: [{ tagName: "asc" }, { fileId: "asc" }] }))
-      .map((d) => `${d.tagName}:${d.fileId}`).sort();
+    (await db.suggestionDenial.findMany({
+      where: { tagName: { startsWith: prefix } },
+      include: { file: { select: { hash: true } } },
+      orderBy: [{ tagName: "asc" }, { fileId: "asc" }],
+    })).map((d) => `${d.tagName}:${d.file.hash}`).sort();
 
   it("rename / merge / delete", async () => {
     const ids = ["den-f1", "den-f2"];
-    await db.file.createMany({ data: ids.map((id) => ({ id, size: 1, mtime: new Date(), mediaType: "image" })) });
+    const f1 = await db.file.create({ data: { hash: "den-f1", size: 1, mtime: new Date(), mediaType: "image" } });
+    const f2 = await db.file.create({ data: { hash: "den-f2", size: 1, mtime: new Date(), mediaType: "image" } });
     try {
       await db.tag.createMany({ data: [{ name: "dena" }, { name: "dena/b" }, { name: "denm" }, { name: "denz" }] });
       await db.suggestionDenial.createMany({ data: [
-        { tagName: "dena", fileId: "den-f1" },
-        { tagName: "dena/b", fileId: "den-f2" },
-        { tagName: "denm", fileId: "den-f1" },
-        { tagName: "denz", fileId: "den-f1" },
+        { tagName: "dena", fileId: f1.id },
+        { tagName: "dena/b", fileId: f2.id },
+        { tagName: "denm", fileId: f1.id },
+        { tagName: "denz", fileId: f1.id },
       ] });
 
       // rename into its own subtree exercises "new names overlap old ones"
@@ -89,7 +93,7 @@ describe("tag operations carry suggestion denials", () => {
       expect(await denials("dena")).toEqual([]);
     } finally {
       await db.tag.deleteMany({ where: { name: { startsWith: "den" } } });
-      await db.file.deleteMany({ where: { id: { in: ids } } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
     }
   });
 });
@@ -146,15 +150,15 @@ describe("file route security headers", () => {
     const body = `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`;
     fs.writeFileSync(svgPath, body);
     const id = sha(body);
-    await db.file.upsert({
-      where: { id },
-      create: { id, size: BigInt(body.length), mtime: new Date(), mediaType: "image" },
+    const f = await db.file.upsert({
+      where: { hash: id },
+      create: { hash: id, size: BigInt(body.length), mtime: new Date(), mediaType: "image" },
       update: {},
     });
     await db.filePath.upsert({
       where: { path: svgPath },
-      create: { path: svgPath, fileId: id, size: BigInt(body.length), mtime: new Date() },
-      update: { fileId: id },
+      create: { path: svgPath, fileId: f.id, size: BigInt(body.length), mtime: new Date() },
+      update: { fileId: f.id },
     });
     try {
       const res = await getFile(new Request(`http://localhost/api/file/${id}`), { params: Promise.resolve({ id }) });
@@ -173,7 +177,7 @@ describe("file route security headers", () => {
       expect(partial.headers.get("content-security-policy")).toContain("sandbox");
       expect(partial.headers.get("cache-control")).toContain("immutable");
     } finally {
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { hash: id } });
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -215,26 +219,26 @@ describe("scanner regression fixes", () => {
       await scanNow();
       await vi.waitFor(() => expect(thumbStatus().running).toBe(false));
       expect(drainSpy).toHaveBeenCalled();
-      expect((await db.file.findUnique({ where: { id } }))?.mtime.getTime()).toBe(newTime.getTime());
+      expect((await db.file.findUnique({ where: { hash: id } }))?.mtime.getTime()).toBe(newTime.getTime());
 
       // Repoint newerPath to new content → old file's mtime must drop back to olderPath's mtime
       fs.writeFileSync(newerPath, "brand-new-content-repoint");
       fs.utimesSync(newerPath, new Date("2025-01-01T00:00:00.000Z"), new Date("2025-01-01T00:00:00.000Z"));
       await scanNow();
-      expect((await db.file.findUnique({ where: { id } }))?.mtime.getTime()).toBe(oldTime.getTime());
+      expect((await db.file.findUnique({ where: { hash: id } }))?.mtime.getTime()).toBe(oldTime.getTime());
 
       // Add another newer path then delete it → mtime must again drop back to oldTime
       const thirdPath = path.join(dir, "third.jpg");
       fs.writeFileSync(thirdPath, content);
       fs.utimesSync(thirdPath, newTime, newTime);
       await scanNow();
-      expect((await db.file.findUnique({ where: { id } }))?.mtime.getTime()).toBe(newTime.getTime());
+      expect((await db.file.findUnique({ where: { hash: id } }))?.mtime.getTime()).toBe(newTime.getTime());
       fs.rmSync(thirdPath);
       await scanNow();
-      expect((await db.file.findUnique({ where: { id } }))?.mtime.getTime()).toBe(oldTime.getTime());
+      expect((await db.file.findUnique({ where: { hash: id } }))?.mtime.getTime()).toBe(oldTime.getTime());
     } finally {
       config.patch({ libraries: previous });
-      await db.file.deleteMany({ where: { id: { in: [id, sha("brand-new-content-repoint")] } } });
+      await db.file.deleteMany({ where: { hash: { in: [id, sha("brand-new-content-repoint")] } } });
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -249,11 +253,11 @@ describe("scanner regression fixes", () => {
     try {
       config.patch({ libraries: [dir] });
       await scanNow();
-      const meta = await db.fileMeta.findUnique({ where: { fileId: id } });
-      expect(meta?.exifChecked ?? false).toBe(false);
+      const row = await db.file.findUnique({ where: { hash: id }, include: { meta: true } });
+      expect(row?.meta?.exifChecked ?? false).toBe(false);
     } finally {
       config.patch({ libraries: previous });
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { hash: id } });
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

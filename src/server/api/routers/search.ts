@@ -6,7 +6,6 @@ import {
   extractColorFilter,
   isVectorToken,
   tokenSchema,
-  tokensToWhere,
   resolvePathAliases,
   resolveTagAliases,
   VISIBLE_SQL,
@@ -14,7 +13,7 @@ import {
   type Token,
 } from "refr/server/services/search";
 import { getRules } from "refr/server/services/tagRules";
-import { executeList, mainTimelineWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
+import { executeList, mainTimelineWhere, resolveTokensWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
 import { searchTags } from "refr/server/services/tags";
 import { semanticSearch, similarSearch, suggestSearch } from "refr/server/services/semantic";
 import { currentModelId } from "refr/server/services/ml";
@@ -77,13 +76,13 @@ export const searchRouter = createTRPCRouter({
       const colorExtracted = extractColorFilter(tokens);
       const model = currentModelId();
       const nonColorWhere = colorExtracted
-        ? (colorExtracted.rest.length === 0 ? null : tokensToWhere(colorExtracted.rest, { model }))
+        ? (colorExtracted.rest.length === 0 ? null : await resolveTokensWhere(colorExtracted.rest, { model }))
         : undefined;
       const where = tokens.length === 0
         ? withVisible(mainTimelineWhere())
         : colorExtracted
           ? undefined
-          : tokensToWhere(tokens, { model });
+          : await resolveTokensWhere(tokens, { model });
       if (input.month) {
         return timelineMonth(
           where,
@@ -106,7 +105,7 @@ export const searchRouter = createTRPCRouter({
   /** Month buckets for the timeline scrubber, scoped to the same tokens as `query`. */
   timeline: protectedProcedure
     .input(z.object({ tokens: z.array(tokenSchema) }))
-    .query(({ input }) => {
+    .query(async ({ input }) => {
       if (input.tokens.length === 0) {
         return timelineBuckets(withVisible(mainTimelineWhere()));
       }
@@ -114,14 +113,14 @@ export const searchRouter = createTRPCRouter({
       const model = currentModelId();
       const colorExtracted = extractColorFilter(resolved);
       if (colorExtracted) {
-        const nonColorWhere = colorExtracted.rest.length === 0 ? null : tokensToWhere(colorExtracted.rest, { model });
+        const nonColorWhere = colorExtracted.rest.length === 0 ? null : await resolveTokensWhere(colorExtracted.rest, { model });
         return timelineBuckets(
           nonColorWhere ?? VISIBLE_SQL,
           undefined,
           { colorFilter: colorExtracted.filter, nonColorWhere },
         );
       }
-      return timelineBuckets(tokensToWhere(resolved, { model }));
+      return timelineBuckets(await resolveTokensWhere(resolved, { model }));
     }),
 
   autocomplete: protectedProcedure

@@ -185,8 +185,8 @@ describe("thumbnail tag config options", () => {
 describe("batched file summary tags", () => {
   it("embeds sorted tags directly in executeList, timelineMonth, and listByOrderedIds", async () => {
     const mtime = new Date(2025, 4, 15, 12, 0, 0);
-    await db.file.upsert({ where: { id: "tt-1" }, create: { id: "tt-1", size: 1, mtime, mediaType: "image" }, update: {} });
-    await db.file.upsert({ where: { id: "tt-2" }, create: { id: "tt-2", size: 1, mtime, mediaType: "image" }, update: {} });
+    await db.file.upsert({ where: { hash: "tt-1" }, create: { hash: "tt-1", size: 1, mtime, mediaType: "image" }, update: {} });
+    await db.file.upsert({ where: { hash: "tt-2" }, create: { hash: "tt-2", size: 1, mtime, mediaType: "image" }, update: {} });
     await setTags(["tt-1"], ["tt/zeta", "tt/alpha"], []);
 
     const listRes = await executeList({ where: idsWhere(["tt-1", "tt-2"]), sort: "date" });

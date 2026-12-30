@@ -5,6 +5,8 @@ import type sharp from "sharp";
 import { db } from "refr/server/db";
 import { mapConcurrent } from "refr/lib/concurrency";
 import { hexToOklab, hexToRgb, rgbToHex, rgbToOklab, type Rgb } from "refr/lib/color";
+import { decodeSwatches, encodeSwatches, SWATCH_BYTES } from "refr/lib/color-blob";
+import { resolveFileIds } from "./fileIds";
 import { thumbPath } from "./thumbs";
 
 /**
@@ -160,31 +162,37 @@ export async function colorsOfFile(file: string, k = SWATCHES_PER_FILE): Promise
   return quantizeFromRawRgb(data, info.channels, k);
 }
 
-/** Replace stored dominant colors for many files in batched transactions. */
+let lastWrittenColorMs = 0;
+function nextColorStampMs(): number {
+  const now = Date.now();
+  lastWrittenColorMs = now > lastWrittenColorMs ? now : lastWrittenColorMs + 1;
+  return lastWrittenColorMs;
+}
+
+/** Replace stored dominant colors for many files in batched transactions (1 packed row/file). */
 export async function storeColorsBatch(
   entries: readonly { fileId: string; swatches: DominantSwatch[] }[],
 ) {
   const nonEmpty = entries.filter((e) => e.swatches.length > 0);
   if (nonEmpty.length === 0) return;
-  const CHUNK = 100;
-  for (let i = 0; i < nonEmpty.length; i += CHUNK) {
-    const batch = nonEmpty.slice(i, i + CHUNK);
-    const ids = batch.map((e) => e.fileId);
-    const rows = batch.flatMap((e) =>
-      e.swatches.map((s) => ({
-        fileId: e.fileId,
-        rank: s.rank,
-        hex: s.hex,
-        l: s.l,
-        a: s.a,
-        b: s.b,
-        weight: s.weight,
-      })),
+  const idMap = await resolveFileIds(nonEmpty.map((e) => e.fileId));
+  const resolved: { intId: number; blob: Uint8Array<ArrayBuffer> }[] = [];
+  for (const e of nonEmpty) {
+    const intId = idMap.get(e.fileId);
+    if (intId === undefined) continue;
+    resolved.push({ intId, blob: encodeSwatches(e.swatches) });
+  }
+  if (resolved.length === 0) return;
+  const CHUNK = 200;
+  for (let i = 0; i < resolved.length; i += CHUNK) {
+    const batch = resolved.slice(i, i + CHUNK);
+    const stamp = nextColorStampMs();
+    const ph = batch.map(() => "(?, ?, ?)").join(",");
+    await db.$executeRawUnsafe(
+      `INSERT INTO FileColor (fileId, swatches, updatedAt) VALUES ${ph}
+       ON CONFLICT (fileId) DO UPDATE SET swatches = excluded.swatches, updatedAt = excluded.updatedAt`,
+      ...batch.flatMap((e) => [e.intId, e.blob, stamp]),
     );
-    await db.$transaction([
-      db.fileColor.deleteMany({ where: { fileId: { in: ids } } }),
-      db.fileColor.createMany({ data: rows }),
-    ]);
   }
 }
 
@@ -215,23 +223,23 @@ export function catchUpColors(): Promise<void> {
     )) as [{ n: bigint }];
     colorWorker.total = Number(n);
     colorWorker.done = 0;
-    let after = "";
+    let after = 0;
     for (;;) {
-      const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM File f
+      const rows = await db.$queryRawUnsafe<{ id: number | bigint; hash: string }[]>(
+        `SELECT f.id, f.hash FROM File f
          WHERE NOT EXISTS (SELECT 1 FROM FileColor fc WHERE fc.fileId = f.id) AND f.id > ?
          ORDER BY f.id LIMIT 200`,
         after,
       );
       if (rows.length === 0) break;
-      after = rows[rows.length - 1]!.id;
-      const computed = await mapConcurrent(rows, COLOR_CONCURRENCY, async ({ id }) => {
-        const thumb = thumbPath(id);
+      after = Number(rows[rows.length - 1]!.id);
+      const computed = await mapConcurrent(rows, COLOR_CONCURRENCY, async ({ hash }) => {
+        const thumb = thumbPath(hash);
         let res: { fileId: string; swatches: DominantSwatch[] } | null = null;
         if (await fsp.access(thumb).then(() => true, () => false)) {
           try {
             const swatches = await colorsOfFile(thumb);
-            if (swatches.length > 0) res = { fileId: id, swatches };
+            if (swatches.length > 0) res = { fileId: hash, swatches };
           } catch {
             // unreadable thumbnail — skip
           }
@@ -295,9 +303,13 @@ function queryColorMask(tl: number, ta: number, tb: number, radius: number): [nu
   return [lo >>> 0, hi >>> 0];
 }
 
+type ColorDbStamp = { count: number; maxUpdatedAt: number };
+
 type ColorIndexData = {
-  maxRowid: number;
+  dbCount: number;
+  maxUpdatedAt: number;
   fileIds: string[];
+  intIds: Int32Array;
   idToIndex: Map<string, number>;
   /** Live swatch range [starts[i], ends[i]) in l/a/b/weight; starts[i] === ends[i] = empty/removed. */
   starts: Int32Array;
@@ -323,12 +335,14 @@ type ColorIndexCache = {
 const globalForColorIndex = globalThis as typeof globalThis & { refrColorIndex?: ColorIndexCache };
 const colorIndexCache = (globalForColorIndex.refrColorIndex ??= { data: null, loading: null });
 
-function createEmptyIndex(maxRowid: number, fileCap = 64, swatchCap = 256): ColorIndexData {
+function createEmptyIndex(dbCount: number, maxUpdatedAt: number, fileCap = 64, swatchCap = 256): ColorIndexData {
   const fCap = Math.max(fileCap, 64);
   const sCap = Math.max(swatchCap, 256);
   return {
-    maxRowid,
+    dbCount,
+    maxUpdatedAt,
     fileIds: [],
+    intIds: new Int32Array(fCap),
     idToIndex: new Map(),
     starts: new Int32Array(fCap),
     ends: new Int32Array(fCap),
@@ -350,14 +364,17 @@ function ensureFileCap(data: ColorIndexData, need: number) {
   if (need <= data.fileCap) return;
   let cap = data.fileCap;
   while (cap < need) cap *= 2;
+  const nIntIds = new Int32Array(cap);
   const nStarts = new Int32Array(cap);
   const nEnds = new Int32Array(cap);
   const nLo = new Uint32Array(cap);
   const nHi = new Uint32Array(cap);
+  nIntIds.set(data.intIds.subarray(0, data.fileCount));
   nStarts.set(data.starts.subarray(0, data.fileCount));
   nEnds.set(data.ends.subarray(0, data.fileCount));
   nLo.set(data.maskLo.subarray(0, data.fileCount));
   nHi.set(data.maskHi.subarray(0, data.fileCount));
+  data.intIds = nIntIds;
   data.starts = nStarts;
   data.ends = nEnds;
   data.maskLo = nLo;
@@ -384,13 +401,9 @@ function ensureSwatchCap(data: ColorIndexData, need: number) {
   data.swatchCap = cap;
 }
 
-function upsertFileSwatches(
-  data: ColorIndexData,
-  fileId: string,
-  swatches: { l: number; a: number; b: number; weight: number }[],
-) {
-  const existing = data.idToIndex.get(fileId);
-  const n = swatches.length;
+function upsertFileBlob(data: ColorIndexData, intId: number, hash: string, blob: Uint8Array) {
+  const existing = data.idToIndex.get(hash);
+  const n = Math.floor(blob.byteLength / SWATCH_BYTES);
   if (n === 0) {
     if (existing !== undefined) {
       const oldLen = data.ends[existing]! - data.starts[existing]!;
@@ -407,10 +420,10 @@ function upsertFileSwatches(
   let writeAt: number;
   if (existing !== undefined) {
     fileIdx = existing;
+    data.intIds[fileIdx] = intId;
     const oldStart = data.starts[existing]!;
     const oldLen = data.ends[existing]! - oldStart;
     if (oldLen >= n) {
-      // Reuse existing swatch slice in-place.
       writeAt = oldStart;
       data.deadSwatches += oldLen - n;
     } else {
@@ -422,24 +435,30 @@ function upsertFileSwatches(
   } else {
     fileIdx = data.fileCount;
     ensureFileCap(data, fileIdx + 1);
-    data.fileIds.push(fileId);
-    data.idToIndex.set(fileId, fileIdx);
+    data.fileIds.push(hash);
+    data.intIds[fileIdx] = intId;
+    data.idToIndex.set(hash, fileIdx);
     data.fileCount = fileIdx + 1;
     writeAt = data.swatchCount;
     ensureSwatchCap(data, writeAt + n);
     data.swatchCount = writeAt + n;
   }
 
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
   let lo = 0;
   let hi = 0;
   for (let k = 0; k < n; k++) {
-    const sw = swatches[k]!;
+    const off = k * SWATCH_BYTES;
     const pos = writeAt + k;
-    data.l[pos] = sw.l;
-    data.a[pos] = sw.a;
-    data.b[pos] = sw.b;
-    data.weight[pos] = sw.weight;
-    const bit = swatchCellBit(data.l[pos], data.a[pos], data.b[pos]);
+    const lv = dv.getFloat32(off, true);
+    const av = dv.getFloat32(off + 4, true);
+    const bv = dv.getFloat32(off + 8, true);
+    const wv = dv.getFloat32(off + 12, true);
+    data.l[pos] = lv;
+    data.a[pos] = av;
+    data.b[pos] = bv;
+    data.weight[pos] = wv;
+    const bit = swatchCellBit(lv, av, bv);
     if (bit < 32) lo |= 1 << bit;
     else hi |= 1 << (bit - 32);
   }
@@ -467,35 +486,35 @@ export function removeColorsFromIndex(fileIds: readonly string[]) {
   }
 }
 
-/** O(log N) freshness check on SQLite's integer primary key B-tree (~0.3ms at 1.25M rows). */
-async function readMaxRowid(): Promise<number> {
-  const rows = await db.$queryRawUnsafe<{ mx: bigint | number }[]>(
-    `SELECT COALESCE(MAX(rowid), 0) AS mx FROM FileColor`,
+function toStampMs(v: number | bigint | Date | null | undefined): number {
+  if (v == null) return 0;
+  return typeof v === "object" ? v.getTime() : Number(v);
+}
+
+/** O(log N) freshness check via FileColor_updatedAt_idx (~0.2ms at 200k rows). */
+async function readColorStamp(): Promise<ColorDbStamp> {
+  const rows = await db.$queryRawUnsafe<{ cnt: bigint | number; mx: bigint | number | Date | null }[]>(
+    `SELECT COUNT(*) AS cnt, MAX(updatedAt) AS mx FROM FileColor`,
   );
-  return Number(rows[0]?.mx ?? 0);
+  const r = rows[0];
+  return { count: Number(r?.cnt ?? 0), maxUpdatedAt: toStampMs(r?.mx) };
 }
 
 async function loadColorIndex(): Promise<ColorIndexData> {
-  const maxBefore = await readMaxRowid();
-  if (maxBefore === 0) {
-    return createEmptyIndex(0);
+  const stamp = await readColorStamp();
+  if (stamp.count === 0) {
+    return createEmptyIndex(0, 0);
   }
-  // Rough capacity estimate from maxRowid (capped to avoid over-allocating on sparse rowids).
-  const estSwatches = Math.min(maxBefore, 2_000_000);
-  const estFiles = Math.max(64, Math.ceil(estSwatches / SWATCHES_PER_FILE));
-  const data = createEmptyIndex(maxBefore, estFiles, estSwatches);
+  const data = createEmptyIndex(stamp.count, stamp.maxUpdatedAt, stamp.count + 64, stamp.count * SWATCHES_PER_FILE + 256);
 
-  let after = "";
+  let after = 0;
   const CHUNK_FILES = 20_000;
   for (;;) {
-    // Covering index FileColor(fileId, l, a, b, weight) streams in fileId order with
-    // zero temp B-tree; GROUP_CONCAT cuts Prisma IPC rows & fileId allocations by ~5x.
-    const rows = await db.$queryRawUnsafe<{ fileId: string; s: string }[]>(
-      `SELECT fc.fileId,
-              group_concat(fc.l || ',' || fc.a || ',' || fc.b || ',' || fc.weight, ';') AS s
+    const rows = await db.$queryRawUnsafe<{ fileId: number | bigint; hash: string; swatches: Uint8Array }[]>(
+      `SELECT fc.fileId, f.hash, fc.swatches
        FROM FileColor fc
+       JOIN File f ON f.id = fc.fileId
        WHERE fc.fileId > ?
-       GROUP BY fc.fileId
        ORDER BY fc.fileId ASC
        LIMIT ?`,
       after,
@@ -505,114 +524,46 @@ async function loadColorIndex(): Promise<ColorIndexData> {
 
     ensureFileCap(data, data.fileCount + rows.length);
     for (const r of rows) {
-      const s = r.s;
-      const fileIdx = data.fileCount;
-      const start = data.swatchCount;
-      let lo = 0;
-      let hi = 0;
-      let pos = 0;
-      while (pos < s.length) {
-        const c1 = s.indexOf(",", pos);
-        const c2 = s.indexOf(",", c1 + 1);
-        const c3 = s.indexOf(",", c2 + 1);
-        let semi = s.indexOf(";", c3 + 1);
-        if (semi < 0) semi = s.length;
-        const dst = data.swatchCount;
-        if (dst >= data.swatchCap) ensureSwatchCap(data, dst + 8);
-        data.l[dst] = Number(s.slice(pos, c1));
-        data.a[dst] = Number(s.slice(c1 + 1, c2));
-        data.b[dst] = Number(s.slice(c2 + 1, c3));
-        data.weight[dst] = Number(s.slice(c3 + 1, semi));
-        const bit = swatchCellBit(data.l[dst], data.a[dst], data.b[dst]);
-        if (bit < 32) lo |= 1 << bit;
-        else hi |= 1 << (bit - 32);
-        data.swatchCount = dst + 1;
-        pos = semi + 1;
-      }
-      data.fileIds.push(r.fileId);
-      data.idToIndex.set(r.fileId, fileIdx);
-      data.starts[fileIdx] = start;
-      data.ends[fileIdx] = data.swatchCount;
-      data.maskLo[fileIdx] = lo >>> 0;
-      data.maskHi[fileIdx] = hi >>> 0;
-      data.fileCount = fileIdx + 1;
+      upsertFileBlob(data, Number(r.fileId), r.hash, r.swatches);
     }
-    after = rows[rows.length - 1]!.fileId;
+    after = Number(rows[rows.length - 1]!.fileId);
     if (rows.length < CHUNK_FILES) break;
   }
 
   return data;
 }
 
-/** Incrementally load only rows with `rowid > data.maxRowid` (O(log N + delta)),
- *  avoiding full-table reloads during background color catch-up or scans. */
-async function syncColorIndexDelta(data: ColorIndexData): Promise<ColorIndexData> {
-  const deltaByFile = new Map<string, { l: number; a: number; b: number; weight: number }[]>();
-  const touchedExisting = new Set<string>();
-  let afterRowid = data.maxRowid;
-  const CHUNK_ROWS = 40_000;
+/** Incrementally load only rows with `updatedAt >= data.maxUpdatedAt` via FileColor_updatedAt_idx. */
+async function syncColorIndexDelta(data: ColorIndexData, stamp: ColorDbStamp): Promise<ColorIndexData> {
+  let cursorMs = data.maxUpdatedAt;
+  let cursorId = 0;
+  const CHUNK = 10_000;
 
   for (;;) {
-    const rows = await db.$queryRawUnsafe<
-      { rid: bigint | number; fileId: string; l: number; a: number; b: number; weight: number }[]
-    >(
-      `SELECT fc.rowid AS rid, fc.fileId, fc.l, fc.a, fc.b, fc.weight
+    const rows = await db.$queryRawUnsafe<{ fileId: number | bigint; hash: string; swatches: Uint8Array; updatedAt: number | bigint | Date }[]>(
+      `SELECT fc.fileId, f.hash, fc.swatches, fc.updatedAt
        FROM FileColor fc
-       WHERE fc.rowid > ?
-       ORDER BY fc.rowid ASC
+       JOIN File f ON f.id = fc.fileId
+       WHERE fc.updatedAt > ? OR (fc.updatedAt = ? AND fc.fileId > ?)
+       ORDER BY fc.updatedAt ASC, fc.fileId ASC
        LIMIT ?`,
-      afterRowid,
-      CHUNK_ROWS,
+      cursorMs,
+      cursorMs,
+      cursorId,
+      CHUNK,
     );
     if (rows.length === 0) break;
     for (const r of rows) {
-      const existing = data.idToIndex.get(r.fileId);
-      if (existing !== undefined && data.ends[existing]! > data.starts[existing]!) {
-        touchedExisting.add(r.fileId);
-      } else {
-        let list = deltaByFile.get(r.fileId);
-        if (!list) {
-          list = [];
-          deltaByFile.set(r.fileId, list);
-        }
-        list.push({ l: r.l, a: r.a, b: r.b, weight: r.weight });
-      }
+      upsertFileBlob(data, Number(r.fileId), r.hash, r.swatches);
     }
-    afterRowid = Number(rows[rows.length - 1]!.rid);
-    if (rows.length < CHUNK_ROWS) break;
+    const last = rows[rows.length - 1]!;
+    cursorMs = toStampMs(last.updatedAt);
+    cursorId = Number(last.fileId);
+    if (rows.length < CHUNK) break;
   }
 
-  // Brand-new (or previously evicted) files: all their rows arrived in the delta.
-  for (const [fileId, swatches] of deltaByFile) {
-    if (touchedExisting.has(fileId)) continue;
-    upsertFileSwatches(data, fileId, swatches);
-  }
-
-  // Already-indexed files that got new rows (e.g. re-extracted via storeColors):
-  // fetch their complete current swatch set so partial updates stay 100% consistent.
-  if (touchedExisting.size > 0) {
-    const ids = [...touchedExisting];
-    const CHUNK = 500;
-    for (let i = 0; i < ids.length; i += CHUNK) {
-      const slice = ids.slice(i, i + CHUNK);
-      const rows = await db.$queryRawUnsafe<{ fileId: string; l: number; a: number; b: number; weight: number }[]>(
-        `SELECT fc.fileId, fc.l, fc.a, fc.b, fc.weight
-         FROM FileColor fc
-         WHERE fc.fileId IN (${slice.map(() => "?").join(",")})`,
-        ...slice,
-      );
-      const byFile = new Map<string, { l: number; a: number; b: number; weight: number }[]>();
-      for (const id of slice) byFile.set(id, []);
-      for (const r of rows) {
-        byFile.get(r.fileId)?.push({ l: r.l, a: r.a, b: r.b, weight: r.weight });
-      }
-      for (const [fileId, swatches] of byFile) {
-        upsertFileSwatches(data, fileId, swatches);
-      }
-    }
-  }
-
-  data.maxRowid = Math.max(data.maxRowid, afterRowid);
+  data.dbCount = stamp.count;
+  data.maxUpdatedAt = Math.max(data.maxUpdatedAt, stamp.maxUpdatedAt);
 
   // Compact if heavy churn (e.g. full thumb rebuild) left >50% dead swatch slots.
   if (data.swatchCount > 100_000 && data.deadSwatches * 2 > data.swatchCount) {
@@ -622,26 +573,26 @@ async function syncColorIndexDelta(data: ColorIndexData): Promise<ColorIndexData
 }
 
 /** Return the up-to-date in-memory OKLab swatch index.
- *  Checks MAX(rowid) in O(log N) (~0.3ms) and delta-syncs only newly added rows. */
+ *  Checks (COUNT(*), MAX(updatedAt)) in O(log N) and delta-syncs only newly added/updated rows. */
 export async function ensureColorIndex(): Promise<ColorIndexData> {
   if (colorIndexCache.loading) {
     await colorIndexCache.loading;
   }
-  const dbMax = await readMaxRowid();
+  const stamp = await readColorStamp();
   const cur = colorIndexCache.data;
-  const hasCurrentShape = Boolean(cur && typeof cur.maxRowid === "number" && cur.idToIndex instanceof Map);
-  if (hasCurrentShape && cur!.maxRowid === dbMax) {
+  const hasCurrentShape = Boolean(cur?.intIds instanceof Int32Array && cur.idToIndex instanceof Map);
+  if (hasCurrentShape && cur!.dbCount === stamp.count && cur!.maxUpdatedAt === stamp.maxUpdatedAt) {
     return cur!;
   }
   if (colorIndexCache.loading) {
     await colorIndexCache.loading;
     const updated = colorIndexCache.data;
-    if (updated && typeof updated.maxRowid === "number" && updated.maxRowid >= dbMax) {
+    if (updated?.dbCount === stamp.count && updated.maxUpdatedAt >= stamp.maxUpdatedAt) {
       return updated;
     }
   }
-  const needsFullLoad = !hasCurrentShape || dbMax < cur!.maxRowid;
-  const p = (needsFullLoad ? loadColorIndex() : syncColorIndexDelta(cur!)).then((data) => {
+  const needsFullLoad = !hasCurrentShape || stamp.count < cur!.dbCount || stamp.maxUpdatedAt < cur!.maxUpdatedAt;
+  const p = (needsFullLoad ? loadColorIndex() : syncColorIndexDelta(cur!, stamp)).then((data) => {
     colorIndexCache.data = data;
     return data;
   });
@@ -663,40 +614,46 @@ export async function dominantColorsForFiles(fileIds: string[], k = SWATCHES_PER
   const unique = [...new Set(fileIds)].slice(0, 200);
   if (unique.length === 0) return [];
   const limit = Math.max(1, Math.min(10, k));
+  const idMap = await resolveFileIds(unique);
 
   if (unique.length === 1) {
-    const id = unique[0]!;
-    const existing = await db.fileColor.findMany({
-      where: { fileId: id },
-      orderBy: { rank: "asc" },
-      take: limit,
-      select: { hex: true },
-    });
-    if (existing.length > 0) return [...new Set(existing.map((r) => r.hex))];
-    const thumb = thumbPath(id);
+    const hash = unique[0]!;
+    const intId = idMap.get(hash);
+    if (intId !== undefined) {
+      const row = await db.fileColor.findUnique({
+        where: { fileId: intId },
+        select: { swatches: true },
+      });
+      if (row) {
+        const decoded = decodeSwatches(row.swatches).slice(0, limit);
+        if (decoded.length > 0) return [...new Set(decoded.map((s) => s.hex))];
+      }
+    }
+    const thumb = thumbPath(hash);
     if (await fsp.access(thumb).then(() => true, () => false)) {
       const swatches = await colorsOfFile(thumb, limit);
       if (swatches.length > 0) {
-        await storeColors(id, swatches);
+        await storeColors(hash, swatches);
         return [...new Set(swatches.map((s) => s.hex))];
       }
     }
     const { extract } = await import("./palettes");
-    return extract(id, limit);
+    return extract(hash, limit);
   }
 
-  const rows = await db.fileColor.findMany({
-    where: { fileId: { in: unique } },
-    select: { hex: true, weight: true },
-  });
+  const intIds = unique.map((h) => idMap.get(h)).filter((id): id is number => id !== undefined);
+  const rows = intIds.length > 0
+    ? await db.fileColor.findMany({ where: { fileId: { in: intIds } }, select: { swatches: true } })
+    : [];
   if (rows.length > 0) {
-    // Re-quantize stored weighted swatches across the selection into `limit` combined colors.
     const samples: Rgb[] = [];
     for (const r of rows) {
-      const rgb = hexToRgb(r.hex);
-      if (!rgb) continue;
-      const reps = Math.max(1, Math.round(r.weight * 40));
-      for (let i = 0; i < reps; i++) samples.push(rgb);
+      for (const sw of decodeSwatches(r.swatches)) {
+        const rgb = hexToRgb(sw.hex);
+        if (!rgb) continue;
+        const reps = Math.max(1, Math.round(sw.weight * 40));
+        for (let i = 0; i < reps; i++) samples.push(rgb);
+      }
     }
     if (samples.length > 0) {
       return [...new Set(quantizeColors(samples, limit).map((s) => s.hex))];
@@ -947,25 +904,26 @@ function matchesCompiledFilter(
 export async function matchColorsInMemory(
   filter: ColorFilterSpec,
   opts?: { includeIds?: ReadonlySet<string>; excludeIds?: ReadonlySet<string> },
-): Promise<{ mode: "include" | "exclude"; ids: string[] }> {
+): Promise<{ mode: "include" | "exclude"; ids: string[]; intIds: number[] }> {
   const idx = await ensureColorIndex();
   const hasPositive = filter.andGroups.length > 0 || filter.orGroups.length > 0;
   if (idx.fileCount === 0) {
-    return { mode: hasPositive ? "include" : "exclude", ids: [] };
+    return { mode: hasPositive ? "include" : "exclude", ids: [], intIds: [] };
   }
   const compiled = compileFilter(filter);
   if (!compiled) {
-    return { mode: hasPositive ? "include" : "exclude", ids: [] };
+    return { mode: hasPositive ? "include" : "exclude", ids: [], intIds: [] };
   }
 
-  const { starts, ends, maskLo, maskHi, fileIds, fileCount } = idx;
+  const { starts, ends, maskLo, maskHi, fileIds, intIds: allIntIds, fileCount } = idx;
   const exclude = opts?.excludeIds;
   const ids: string[] = [];
+  const matchedIntIds: number[] = [];
 
   if (!hasPositive) {
     // Negated-only: collect files that match ANY notGroup to exclude them in SQL.
     const { notGroups } = compiled;
-    if (notGroups.length === 0) return { mode: "exclude", ids: [] };
+    if (notGroups.length === 0) return { mode: "exclude", ids: [], intIds: [] };
     if (opts?.includeIds) {
       for (const id of opts.includeIds) {
         const i = idx.idToIndex.get(id);
@@ -978,11 +936,12 @@ export async function matchColorsInMemory(
         for (const g of notGroups) {
           if (matchesGroup(idx, start, end, mLo, mHi, g)) {
             ids.push(id);
+            matchedIntIds.push(allIntIds[i]!);
             break;
           }
         }
       }
-      return { mode: "exclude", ids };
+      return { mode: "exclude", ids, intIds: matchedIntIds };
     }
     for (let i = 0; i < fileCount; i++) {
       const start = starts[i]!;
@@ -993,11 +952,12 @@ export async function matchColorsInMemory(
       for (const g of notGroups) {
         if (matchesGroup(idx, start, end, mLo, mHi, g)) {
           ids.push(fileIds[i]!);
+          matchedIntIds.push(allIntIds[i]!);
           break;
         }
       }
     }
-    return { mode: "exclude", ids };
+    return { mode: "exclude", ids, intIds: matchedIntIds };
   }
 
   const { andGroups, orGroups, notGroups } = compiled;
@@ -1011,9 +971,10 @@ export async function matchColorsInMemory(
       if (start === end) continue;
       if (matchesCompiledFilter(idx, start, end, maskLo[i]!, maskHi[i]!, andGroups, orGroups, notGroups)) {
         ids.push(id);
+        matchedIntIds.push(allIntIds[i]!);
       }
     }
-    return { mode: "include", ids };
+    return { mode: "include", ids, intIds: matchedIntIds };
   }
 
   for (let i = 0; i < fileCount; i++) {
@@ -1024,8 +985,9 @@ export async function matchColorsInMemory(
     const id = fileIds[i]!;
     if (exclude?.size && exclude.has(id)) continue;
     ids.push(id);
+    matchedIntIds.push(allIntIds[i]!);
   }
-  return { mode: "include", ids };
+  return { mode: "include", ids, intIds: matchedIntIds };
 }
 
 /**

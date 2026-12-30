@@ -24,7 +24,7 @@ import { buildAse, buildGpl, buildProcreateSwatches } from "refr/lib/palette-exp
 import { parseColorKeyword, parseValueKeyword } from "refr/lib/keywords";
 import { dominantColorsForFiles, matchColorsInMemory, quantizeColors, rankColorsInMemory, removeColorsFromIndex, storeColors } from "refr/server/services/colors";
 import { colorRankFromTokens, extractColorFilter, makeToken, tokensToWhere } from "refr/server/services/search";
-import { executeList, timelineBuckets, timelineMonth } from "refr/server/services/fileQuery";
+import { executeList, resolveTokensWhere, timelineBuckets, timelineMonth } from "refr/server/services/fileQuery";
 import { setTags } from "refr/server/services/tags";
 
 describe("perceptual color math & harmonies", () => {
@@ -210,10 +210,12 @@ describe("color keyword parsing & SQL color search", () => {
 
   it("filters and ranks files by single color, exact color, negation, tag combo, and palette", async () => {
     const t0 = Date.now();
+    const intByHash = new Map<string, number>();
     for (let i = 0; i < ids.length; i++) {
-      await db.file.create({
-        data: { id: ids[i]!, size: 100, mtime: new Date(t0 + i * 1000), mediaType: "image", width: 800, height: 600 },
+      const f = await db.file.create({
+        data: { hash: ids[i]!, size: 100, mtime: new Date(t0 + i * 1000), mediaType: "image", width: 800, height: 600 },
       });
+      intByHash.set(ids[i]!, f.id);
     }
     const swatch = (rank: number, hex: string, weight: number) => {
       const lab = hexToOklab(hex)!;
@@ -226,7 +228,7 @@ describe("color keyword parsing & SQL color search", () => {
     await setTags(["clr-red", "clr-blue"], ["color-test/study"], []);
 
     const run = async (tokens: ReturnType<typeof makeToken>[], sort: "date" | "similarity" = "similarity") => {
-      const where = tokensToWhere(tokens);
+      const where = await resolveTokensWhere(tokens);
       const colorRank = colorRankFromTokens(tokens);
       const res = await executeList({ where, sort, colorRank, limit: 50 });
       return res.items.map((f) => f.id).filter((id) => ids.includes(id));
@@ -260,16 +262,16 @@ describe("color keyword parsing & SQL color search", () => {
 
     // Pure in-memory top-K path (nonColorWhere: null) respects hidden duplicates, pagination, and fresh storeColors
     await db.fileMeta.upsert({
-      where: { fileId: "clr-red-blue" },
-      create: { fileId: "clr-red-blue", duplicateOf: "clr-red" },
-      update: { duplicateOf: "clr-red" },
+      where: { fileId: intByHash.get("clr-red-blue")! },
+      create: { fileId: intByHash.get("clr-red-blue")!, duplicateOf: intByHash.get("clr-red")! },
+      update: { duplicateOf: intByHash.get("clr-red")! },
     });
     const pureColorRank = colorRankFromTokens([makeToken({ tag: "color:#e03131" })]);
     const page1 = await executeList({ sort: "similarity", colorRank: pureColorRank, nonColorWhere: null, limit: 1 });
     expect(page1.items.map((f) => f.id)).toContain("clr-red");
     const pureAll = await executeList({ sort: "similarity", colorRank: pureColorRank, nonColorWhere: null, limit: 50 });
     expect(pureAll.items.map((f) => f.id).filter((id) => ids.includes(id))).not.toContain("clr-red-blue");
-    await db.fileMeta.update({ where: { fileId: "clr-red-blue" }, data: { duplicateOf: null } });
+    await db.fileMeta.update({ where: { fileId: intByHash.get("clr-red-blue")! }, data: { duplicateOf: null } });
 
     // Date-sorted multi-color palette uses the single-pass SQL path cleanly
     const datePalette = await run([makeToken({ tag: "color:#e03131,#1c7ed6" })], "date");
@@ -290,7 +292,7 @@ describe("color keyword parsing & SQL color search", () => {
     const mtimes = [jan, feb, feb, jan];
     for (let i = 0; i < baseIds.length; i++) {
       await db.file.create({
-        data: { id: baseIds[i]!, size: (i + 1) * 1000, mtime: mtimes[i]!, mediaType: "image", width: 800, height: 600 },
+        data: { hash: baseIds[i]!, size: (i + 1) * 1000, mtime: mtimes[i]!, mediaType: "image", width: 800, height: 600 },
       });
     }
     const swatch = (rank: number, hex: string, weight: number) => {
@@ -358,8 +360,8 @@ describe("color keyword parsing & SQL color search", () => {
 
     // Incremental delta sync: adding a new file + updating an existing file's swatches without full reload
     const addedId = "clr2-delta";
-    await db.file.create({
-      data: { id: addedId, size: 500, mtime: feb, mediaType: "image", width: 800, height: 600 },
+    const addedRow = await db.file.create({
+      data: { hash: addedId, size: 500, mtime: feb, mediaType: "image", width: 800, height: 600 },
     });
     await storeColors(addedId, [swatch(0, "#e03131", 0.95)]);
     const afterAdd = await rankColorsInMemory({
@@ -389,7 +391,7 @@ describe("color keyword parsing & SQL color search", () => {
     expect(noLongerGreen).toEqual([]);
 
     // In-place eviction removes deleted file from index immediately
-    await db.fileColor.deleteMany({ where: { fileId: addedId } });
+    await db.fileColor.deleteMany({ where: { fileId: addedRow.id } });
     removeColorsFromIndex([addedId]);
     const afterEvict = await rankColorsInMemory({
       rankColors: ["#e03131"],

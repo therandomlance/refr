@@ -41,10 +41,10 @@ describe("palette median cut", () => {
       .png()
       .toFile(file);
 
-    await db.file.create({
-      data: { id: "pal1", size: 1, mtime: new Date(), mediaType: "image" },
+    const pal = await db.file.create({
+      data: { hash: "pal1", size: 1, mtime: new Date(), mediaType: "image" },
     });
-    await db.filePath.create({ data: { path: file, fileId: "pal1", size: 1, mtime: new Date() } });
+    await db.filePath.create({ data: { path: file, fileId: pal.id, size: 1, mtime: new Date() } });
 
     const colors = await extract("pal1", 4);
     expect(colors).toHaveLength(4);

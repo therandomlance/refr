@@ -1,8 +1,8 @@
 import "server-only";
 import { db } from "refr/server/db";
-import { extractColorFilter, tokensToWhere, type Token } from "./search";
+import { extractColorFilter, type Token } from "./search";
 import { matchColorsInMemory } from "./colors";
-import { executeList, listByOrderedIds } from "./fileQuery";
+import { executeList, listByOrderedIds, resolveTokensWhere } from "./fileQuery";
 import * as ml from "./ml";
 
 type Hit = { fileId: string; score: number };
@@ -24,7 +24,7 @@ function parseSkip(raw: string | null | undefined): number {
 async function resolvePrefilterIds(input: {
   sqlTokens: Token[];
   where: { text: string; params: unknown[] };
-  colorMatch: { mode: "include" | "exclude"; ids: string[] } | null;
+  colorMatch: { mode: "include" | "exclude"; ids: string[]; intIds: number[] } | null;
   colorSet: ReadonlySet<string> | null;
   excludeId: string | null;
   limit: number;
@@ -32,11 +32,11 @@ async function resolvePrefilterIds(input: {
   const { sqlTokens, where, colorMatch, colorSet, excludeId, limit } = input;
 
   // Color-only include filter (or combined with SQL when the color set is already selective):
-  // filter the color IDs via CROSS JOIN json_each so SQLite always drives from the small JSON list.
-  if (colorMatch?.mode === "include" && colorMatch.ids.length <= limit) {
+  // filter the color integer IDs via CROSS JOIN json_each directly against File.id PK.
+  if (colorMatch?.mode === "include" && colorMatch.intIds.length <= limit) {
     const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-      `SELECT f.id FROM json_each(?) j CROSS JOIN File f ON f.id = j.value WHERE (${where.text})`,
-      JSON.stringify(colorMatch.ids),
+      `SELECT f.hash AS id FROM json_each(?) j CROSS JOIN File f ON f.id = j.value WHERE (${where.text})`,
+      JSON.stringify(colorMatch.intIds),
       ...where.params,
     );
     return excludeId ? rows.map((r) => r.id).filter((id) => id !== excludeId) : rows.map((r) => r.id);
@@ -45,7 +45,7 @@ async function resolvePrefilterIds(input: {
   if (sqlTokens.length === 0) return null;
 
   const probeRows = await db.$queryRawUnsafe<{ id: string }[]>(
-    `SELECT f.id FROM File f WHERE ${where.text} LIMIT ?`,
+    `SELECT f.hash AS id FROM File f WHERE ${where.text} LIMIT ?`,
     ...where.params,
     limit + 1,
   );
@@ -89,7 +89,7 @@ export async function vectorSearch(
   }
   const colorSet = colorMatch ? new Set(colorMatch.ids) : null;
   const sqlTokens = colorExtracted ? colorExtracted.rest : tagChips;
-  const where = tokensToWhere(sqlTokens, { model });
+  const where = await resolveTokensWhere(sqlTokens, { model });
 
   const fetchFiltered: FetchFilteredPage | undefined =
     opts?.fetchFiltered ??
@@ -141,10 +141,10 @@ export async function vectorSearch(
       : batch.map((hit) => hit.fileId);
     const allowed = new Set<string>();
     if (prefilteredIds.length > 0) {
-      // CROSS JOIN forces SQLite to drive from the small json_each batch via File's PK
+      // CROSS JOIN forces SQLite to drive from the small json_each batch via File_hash_key
       // instead of scanning json_each for every file matching a tag/path IN subquery.
       const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM json_each(?) j CROSS JOIN File f ON f.id = j.value WHERE (${where.text})`,
+        `SELECT f.hash AS id FROM json_each(?) j CROSS JOIN File f ON f.hash = j.value WHERE (${where.text})`,
         JSON.stringify(prefilteredIds), ...where.params,
       );
       for (const r of rows) allowed.add(r.id);
@@ -180,10 +180,10 @@ async function fallback(tagChips: Token[], cursor: string | null | undefined, pa
   const model = ml.currentModelId();
   const colorExtracted = extractColorFilter(tagChips);
   const nonColorWhere = colorExtracted
-    ? (colorExtracted.rest.length === 0 ? null : tokensToWhere(colorExtracted.rest, { model }))
+    ? (colorExtracted.rest.length === 0 ? null : await resolveTokensWhere(colorExtracted.rest, { model }))
     : undefined;
   const page = await executeList({
-    where: tokensToWhere(tagChips, { model }),
+    where: await resolveTokensWhere(tagChips, { model }),
     nonColorWhere,
     colorFilter: colorExtracted?.filter,
     sort: "date",

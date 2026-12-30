@@ -249,7 +249,7 @@ function luminance(p: Pixel): number {
 /** Extract N colors from a file via sharp → raw RGB ≤128px → median cut, sorted by luminance. */
 export async function extract(fileId: string, n: number): Promise<string[]> {
   const file = await db.file.findUnique({
-    where: { id: fileId },
+    where: { hash: fileId },
     select: { paths: { select: { path: true }, take: 1 } },
   });
   const src = file?.paths[0]?.path;
@@ -276,13 +276,13 @@ export async function extractMany(fileIds: string[], n: number): Promise<string[
   if (unique.length === 1) return extract(unique[0]!, n);
   const { thumbPath } = await import("./thumbs");
   const files = await db.file.findMany({
-    where: { id: { in: unique } },
-    select: { id: true, paths: { select: { path: true }, take: 1 } },
+    where: { hash: { in: unique } },
+    select: { hash: true, paths: { select: { path: true }, take: 1 } },
   });
   const sharp = (await import("sharp")).default;
   const pixels: Pixel[] = [];
   for (const f of files) {
-    const thumb = thumbPath(f.id);
+    const thumb = thumbPath(f.hash);
     const src = fs.existsSync(thumb) ? thumb : f.paths[0]?.path;
     if (!src || !fs.existsSync(src)) continue;
     try {

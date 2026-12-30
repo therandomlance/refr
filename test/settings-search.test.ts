@@ -138,19 +138,22 @@ describe("tag rule coverage", () => {
 
   beforeAll(async () => {
     fs.mkdirSync(subNested, { recursive: true });
-    for (const id of IDS) {
-      await db.file.upsert({
-        where: { id },
-        create: { id, mediaType: "image", size: 1, mtime: new Date(1000) },
+    const byHash = new Map<string, number>();
+    for (const hash of IDS) {
+      const f = await db.file.upsert({
+        where: { hash },
+        create: { hash, mediaType: "image", size: 1, mtime: new Date(1000) },
         update: {},
       });
+      byHash.set(hash, f.id);
     }
-    await db.filePath.deleteMany({ where: { fileId: { in: IDS } } });
+    const intIds = IDS.map((h) => byHash.get(h)!);
+    await db.filePath.deleteMany({ where: { fileId: { in: intIds } } });
     await db.filePath.createMany({
       data: [
-        { fileId: "rcov1", path: path.join(subA, "a.png"), size: 1, mtime: new Date(1000) },
-        { fileId: "rcov2", path: path.join(subNested, "b.png"), size: 1, mtime: new Date(1000) },
-        { fileId: "rcov3", path: path.join(root, "other", "c.png"), size: 1, mtime: new Date(1000) },
+        { fileId: byHash.get("rcov1")!, path: path.join(subA, "a.png"), size: 1, mtime: new Date(1000) },
+        { fileId: byHash.get("rcov2")!, path: path.join(subNested, "b.png"), size: 1, mtime: new Date(1000) },
+        { fileId: byHash.get("rcov3")!, path: path.join(root, "other", "c.png"), size: 1, mtime: new Date(1000) },
       ],
     });
     await setTags(["rcov1"], ["rcov-test/hands"], []);
@@ -159,7 +162,7 @@ describe("tag rule coverage", () => {
 
   afterAll(async () => {
     config.patch({ libraries: prevLibraries });
-    await db.file.deleteMany({ where: { id: { in: IDS } } });
+    await db.file.deleteMany({ where: { hash: { in: IDS } } });
     await db.tag.deleteMany({ where: { name: { startsWith: "rcov-test" } } });
     fs.rmSync(root, { recursive: true, force: true });
   });

@@ -500,6 +500,7 @@ def load_embeddings_and_tags(
     conn.execute("PRAGMA busy_timeout = 30000")
     try:
         file_ids: list[str] = []
+        int_ids: list[int] = []
         vec_chunks: list[np.ndarray] = []
         dim: int | None = None
         dup_clause = (
@@ -518,14 +519,16 @@ def load_embeddings_and_tags(
                 if not batch:
                     break
                 if dim is None:
-                    dim = len(batch[0][1]) // 4
+                    first_fmt = batch[0][3]
+                    dim = len(batch[0][2]) // (2 if first_fmt == 1 else 4)
                 arr = np.empty((len(batch), dim), dtype=np.float32)
-                for i, (fid, blob) in enumerate(batch):
-                    v = np.frombuffer(blob, dtype="<f4")
+                for i, (iid, fhash, blob, fmt) in enumerate(batch):
+                    v = np.frombuffer(blob, dtype="<f2" if fmt == 1 else "<f4")
                     if v.shape[0] != dim:
-                        raise ValueError(f"inconsistent embedding dimension for {fid}: expected {dim}, got {v.shape[0]}")
+                        raise ValueError(f"inconsistent embedding dimension for {fhash}: expected {dim}, got {v.shape[0]}")
                     arr[i] = v
-                    file_ids.append(fid)
+                    int_ids.append(int(iid))
+                    file_ids.append(fhash)
                 vec_chunks.append(arr)
 
         if allowed_ids is not None:
@@ -534,10 +537,11 @@ def load_embeddings_and_tags(
                 chunk = sorted_allowed[start : start + SQL_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
                 cur = conn.execute(
-                    f"""SELECT fe.fileId, fe.vector
-                        FROM FileEmbedding fe
+                    f"""SELECT fe.fileId, f.hash, fe.vector, fe.fmt
+                        FROM File f
+                        JOIN FileEmbedding fe ON fe.fileId = f.id
                         WHERE fe.model = ?
-                          AND fe.fileId IN ({placeholders})
+                          AND f.hash IN ({placeholders})
                           {dup_clause}
                         ORDER BY fe.fileId""",
                     (model_id, *chunk),
@@ -545,8 +549,9 @@ def load_embeddings_and_tags(
                 consume_cursor(cur)
         else:
             cur = conn.execute(
-                f"""SELECT fe.fileId, fe.vector
+                f"""SELECT fe.fileId, f.hash, fe.vector, fe.fmt
                     FROM FileEmbedding fe
+                    JOIN File f ON f.id = fe.fileId
                     WHERE fe.model = ?
                       {dup_clause}
                     ORDER BY fe.fileId""",
@@ -564,11 +569,11 @@ def load_embeddings_and_tags(
         norms[norms < 1e-12] = 1.0
         X /= norms
 
-        id_to_idx = {fid: i for i, fid in enumerate(file_ids)}
+        int_to_idx = {iid: i for i, iid in enumerate(int_ids)}
         file_tags: list[list[str]] = [[] for _ in file_ids]
         if allowed_ids is not None:
-            for start in range(0, len(file_ids), SQL_CHUNK):
-                chunk = file_ids[start : start + SQL_CHUNK]
+            for start in range(0, len(int_ids), SQL_CHUNK):
+                chunk = int_ids[start : start + SQL_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
                 for fid, tag_name in conn.execute(
                     f"""SELECT ft.fileId, t.name
@@ -577,14 +582,14 @@ def load_embeddings_and_tags(
                         WHERE ft.fileId IN ({placeholders})""",
                     chunk,
                 ):
-                    idx = id_to_idx.get(fid)
+                    idx = int_to_idx.get(int(fid))
                     if idx is not None:
                         file_tags[idx].append(tag_name)
         else:
             for fid, tag_name in conn.execute(
                 "SELECT ft.fileId, t.name FROM FileTag ft JOIN Tag t ON t.id = ft.tagId"
             ):
-                idx = id_to_idx.get(fid)
+                idx = int_to_idx.get(int(fid))
                 if idx is not None:
                     file_tags[idx].append(tag_name)
 
@@ -594,7 +599,7 @@ def load_embeddings_and_tags(
 
 
 def load_existing_clusters(db_path: str) -> list[tuple[int, int, set[str]]]:
-    """Load existing (id, level, member_file_ids) from refr.db for stable ID matching."""
+    """Load existing (id, level, member_file_hashes) from refr.db for stable ID matching."""
     uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=30.0)
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -605,10 +610,12 @@ def load_existing_clusters(db_path: str) -> list[tuple[int, int, set[str]]]:
         if not level_by_id:
             return []
         members: dict[int, set[str]] = {cid: set() for cid in level_by_id}
-        for cid, fid in conn.execute("SELECT clusterId, fileId FROM VisualClusterMember"):
+        for cid, fhash in conn.execute(
+            "SELECT vcm.clusterId, f.hash FROM VisualClusterMember vcm JOIN File f ON f.id = vcm.fileId"
+        ):
             s = members.get(int(cid))
             if s is not None:
-                s.add(fid)
+                s.add(fhash)
         return [(cid, level_by_id[cid], members[cid]) for cid in sorted(level_by_id)]
     except sqlite3.Error:
         return []
@@ -700,13 +707,13 @@ def write_canonical_to_db(
         conn.execute("PRAGMA busy_timeout = 30000")
         with conn:
             # Guard against files deleted by a concurrent scan/purge while EVoC was running.
-            existing_files = {row[0] for row in conn.execute("SELECT id FROM File")}
+            hash_to_int = {row[1]: int(row[0]) for row in conn.execute("SELECT id, hash FROM File")}
             live_members: dict[int, list[str]] = {}
             live_nodes: list[dict[str, Any]] = []
             dropped_ids: set[int] = set()
             for n in nodes:
                 cid = n["id"]
-                kept = [file_ids[row_idx] for row_idx in members_by_id.get(cid, []) if file_ids[row_idx] in existing_files]
+                kept = [file_ids[row_idx] for row_idx in members_by_id.get(cid, []) if file_ids[row_idx] in hash_to_int]
                 if not kept:
                     dropped_ids.add(cid)
                     continue
@@ -722,14 +729,14 @@ def write_canonical_to_db(
                         n["parentId"] = None
 
             final_meta = dict(meta_info)
-            if len(existing_files) < len(file_ids) or dropped_ids:
+            if len(hash_to_int) < len(file_ids) or dropped_ids:
                 covered = {fid for fids in live_members.values() for fid in fids}
-                live_total = sum(1 for fid in file_ids if fid in existing_files)
+                live_total = sum(1 for fid in file_ids if fid in hash_to_int)
                 final_meta["totalFiles"] = live_total
                 final_meta["clusteredFiles"] = len(covered)
                 final_meta["unclusteredCount"] = max(0, live_total - len(covered))
                 final_meta["unclusteredPreviewIds"] = [
-                    fid for fid in final_meta.get("unclusteredPreviewIds", []) if fid in existing_files
+                    fid for fid in final_meta.get("unclusteredPreviewIds", []) if fid in hash_to_int
                 ]
                 final_meta["groupCount"] = len(live_nodes)
                 final_meta["rootCount"] = sum(1 for n in live_nodes if n["parentId"] is None)
@@ -774,11 +781,11 @@ def write_canonical_to_db(
                     for n in live_nodes
                 ],
             )
-            # Insert members in chunks to keep memory steady even at 1M files.
-            batch: list[tuple[int, str, int]] = []
+            # Insert integer fileIds in chunks to keep memory steady even at 1M files.
+            batch: list[tuple[int, int, int]] = []
             for cid, fids in live_members.items():
-                for rank, fid in enumerate(fids):
-                    batch.append((cid, fid, rank))
+                for rank, fhash in enumerate(fids):
+                    batch.append((cid, hash_to_int[fhash], rank))
                     if len(batch) >= 10_000:
                         conn.executemany(
                             "INSERT INTO VisualClusterMember (clusterId, fileId, rank) VALUES (?, ?, ?)",

@@ -184,25 +184,25 @@ describe("on-the-fly video preview generation and API route", () => {
     const now = new Date();
     await db.file.create({
       data: {
-        id: longId, size: 1000n, mtime: now, mediaType: "video", width: 640, height: 360, duration: 8,
+        hash: longId, size: 1000n, mtime: now, mediaType: "video", ext: "mp4", width: 640, height: 360, duration: 8,
         paths: { create: { path: longVideoPath, size: 1000n, mtime: now } },
       },
     });
     await db.file.create({
       data: {
-        id: shortId, size: 500n, mtime: now, mediaType: "video", width: 480, height: 270, duration: 2,
+        hash: shortId, size: 500n, mtime: now, mediaType: "video", ext: "mp4", width: 480, height: 270, duration: 2,
         paths: { create: { path: shortVideoPath, size: 500n, mtime: now } },
       },
     });
     await db.file.create({
       data: {
-        id: gifId, size: 400n, mtime: now, mediaType: "image", width: 320, height: 240,
+        hash: gifId, size: 400n, mtime: now, mediaType: "image", ext: "gif", width: 320, height: 240,
         paths: { create: { path: gifPath, size: 400n, mtime: now } },
       },
     });
     await db.file.create({
       data: {
-        id: imageId, size: 100n, mtime: now, mediaType: "image", width: 100, height: 100,
+        hash: imageId, size: 100n, mtime: now, mediaType: "image", ext: "png", width: 100, height: 100,
         paths: { create: { path: imagePath, size: 100n, mtime: now } },
       },
     });
@@ -216,7 +216,7 @@ describe("on-the-fly video preview generation and API route", () => {
   afterAll(async () => {
     resetVideoPreviewState();
     config.patch({ animatedVideoThumbnails: true });
-    await db.file.deleteMany({ where: { id: { in: [longId, shortId, gifId, imageId] } } });
+    await db.file.deleteMany({ where: { hash: { in: [longId, shortId, gifId, imageId] } } });
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

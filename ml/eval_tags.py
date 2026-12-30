@@ -98,7 +98,7 @@ def load_dataset(db_path: Path, model_id: str | None) -> Dataset:
         has_meta = table_exists(conn, "FileMeta")
         if has_meta:
             emb_sql = """
-                SELECT fe.fileId, fe.vector
+                SELECT fe.fileId, fe.vector, fe.fmt
                 FROM FileEmbedding fe
                 LEFT JOIN FileMeta fm ON fm.fileId = fe.fileId
                 WHERE fe.model = ? AND fm.duplicateOf IS NULL
@@ -106,17 +106,17 @@ def load_dataset(db_path: Path, model_id: str | None) -> Dataset:
             """
         else:
             emb_sql = """
-                SELECT fileId, vector FROM FileEmbedding WHERE model = ? ORDER BY fileId
+                SELECT fileId, vector, fmt FROM FileEmbedding WHERE model = ? ORDER BY fileId
             """
         rows = conn.execute(emb_sql, (model_id,)).fetchall()
         if not rows:
             raise SystemExit(f"No embeddings found for model={model_id!r}.")
 
         ids = [r[0] for r in rows]
-        dim = len(rows[0][1]) // 4
+        dim = len(rows[0][1]) // (2 if rows[0][2] == 1 else 4)
         mat = np.empty((len(rows), dim), dtype=np.float32)
-        for i, (_, blob) in enumerate(rows):
-            mat[i] = np.frombuffer(blob, dtype="<f4")
+        for i, (_, blob, fmt) in enumerate(rows):
+            mat[i] = np.frombuffer(blob, dtype="<f2" if fmt == 1 else "<f4")
         # ensure unit norm (defensive)
         norms = np.linalg.norm(mat, axis=1, keepdims=True)
         mat /= np.maximum(norms, 1e-12)

@@ -13,6 +13,8 @@ import { setTags, undoTags, TagUndoConflict, type TagChange } from "./tags";
 import * as boards from "./boards";
 import * as queue from "./queue";
 import { mainTimelineWhere, sourceWhere } from "./fileQuery";
+import { resolveFileIds } from "./fileIds";
+import { decodeEmbeddingVector } from "refr/lib/float16";
 import {
   isVectorToken,
   resolvePathAliases,
@@ -99,13 +101,13 @@ async function ensureTables(): Promise<void> {
   await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualCluster_parentId_idx" ON "VisualCluster"("parentId")`);
   await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "VisualClusterMember" (
     "clusterId" INTEGER NOT NULL,
-    "fileId" TEXT NOT NULL,
+    "fileId" INTEGER NOT NULL,
     "rank" INTEGER NOT NULL,
     PRIMARY KEY ("clusterId", "fileId"),
     CONSTRAINT "VisualClusterMember_clusterId_fkey" FOREIGN KEY ("clusterId") REFERENCES "VisualCluster" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT "VisualClusterMember_fileId_fkey" FOREIGN KEY ("fileId") REFERENCES "File" ("id") ON DELETE CASCADE ON UPDATE CASCADE
   )`);
-  await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualClusterMember_clusterId_rank_idx" ON "VisualClusterMember"("clusterId", "rank")`);
+  await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualClusterMember_clusterId_rank_fileId_idx" ON "VisualClusterMember"("clusterId", "rank", "fileId")`);
   await db.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "VisualClusterMember_fileId_idx" ON "VisualClusterMember"("fileId")`);
   globalForClusters.refrClusterSchemaReady = true;
 }
@@ -369,17 +371,18 @@ export async function tree(): Promise<{ summary: VisualGroupSummary; nodes: Visu
   return { summary: sum, nodes };
 }
 
-/** Visual groups containing `fileId`, ordered tightest/finest -> broadest. */
-export async function groupsForFile(fileId: string): Promise<VisualGroupNode[]> {
+/** Visual groups containing `fileHash`, ordered tightest/finest -> broadest. */
+export async function groupsForFile(fileHash: string): Promise<VisualGroupNode[]> {
   await ensureTables();
   const [rows, customLabels, propagated] = await Promise.all([
     db.$queryRawUnsafe<ClusterRow[]>(
       `SELECT vc.id, vc.level, vc.parentId, vc.size, vc.label, vc.topTagsJson, vc.previewJson
-       FROM VisualClusterMember vcm
+       FROM File f
+       JOIN VisualClusterMember vcm ON vcm.fileId = f.id
        JOIN VisualCluster vc ON vc.id = vcm.clusterId
-       WHERE vcm.fileId = ?
+       WHERE f.hash = ?
        ORDER BY vc.level DESC, vc.size ASC`,
-      fileId,
+      fileHash,
     ),
     loadCustomLabels(),
     loadPropagatedStore(),
@@ -527,7 +530,7 @@ export async function facets(input: ScopeSpec & { limit?: number }): Promise<{
   const previewRows = await db.$queryRawUnsafe<{ clusterId: number; fileId: string }[]>(
     `SELECT clusterId, fileId FROM (
        SELECT vcm.clusterId AS clusterId,
-              vcm.fileId AS fileId,
+              f.hash AS fileId,
               ROW_NUMBER() OVER (PARTITION BY vcm.clusterId ORDER BY vcm.rank ASC) AS rn
        FROM VisualClusterMember vcm
        JOIN File f ON f.id = vcm.fileId
@@ -796,7 +799,7 @@ export async function regroupScope(scope: ScopeSpec): Promise<AdHocRegroupResult
     throw new Error("Regrouping isn't available for text/similarity/suggestion searches.");
   }
   const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-    `SELECT f.id
+    `SELECT f.hash AS id
      FROM File f
      JOIN FileEmbedding fe ON fe.fileId = f.id AND fe.model = ?
      WHERE ${whereSql}
@@ -939,7 +942,7 @@ async function getGroupFileIds(clusterId: number, untaggedOnly = false): Promise
   const where = withVisible(sourceWhere({ clusterId, untaggedOnly }));
   if (clusterId > 0) {
     const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-      `SELECT f.id
+      `SELECT f.hash AS id
        FROM File f
        JOIN VisualClusterMember vcm ON vcm.fileId = f.id AND vcm.clusterId = ?
        WHERE ${where.text}
@@ -950,7 +953,7 @@ async function getGroupFileIds(clusterId: number, untaggedOnly = false): Promise
     return rows.map((r) => r.id);
   }
   const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-    `SELECT f.id FROM File f WHERE ${where.text} ORDER BY f.mtime DESC, f.id DESC`,
+    `SELECT f.hash AS id FROM File f WHERE ${where.text} ORDER BY f.mtime DESC, f.id DESC`,
     ...where.params,
   );
   return rows.map((r) => r.id);
@@ -1070,13 +1073,6 @@ function dotVec(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-function bufferToFloat32(buf: Buffer | Uint8Array): Float32Array {
-  const out = new Float32Array(Math.floor(buf.byteLength / 4));
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  for (let i = 0; i < out.length; i++) out[i] = view.getFloat32(i * 4, true);
-  return out;
-}
-
 function areClusterRelatives(a: number, b: number, parentOf: Map<number, number | null>): boolean {
   if (a === b) return true;
   let cur: number | null = a;
@@ -1109,8 +1105,8 @@ async function getClusterCentroids(): Promise<CentroidCache> {
     return globalForClusters.refrClusterCentroids;
   }
 
-  const rows = await db.$queryRawUnsafe<{ clusterId: number; vector: Buffer }[]>(
-    `SELECT vc.id AS clusterId, fe.vector AS vector
+  const rows = await db.$queryRawUnsafe<{ clusterId: number; vector: Uint8Array; fmt: number }[]>(
+    `SELECT vc.id AS clusterId, fe.vector AS vector, fe.fmt AS fmt
      FROM VisualCluster vc
      CROSS JOIN VisualClusterMember vcm ON vcm.clusterId = vc.id AND vcm.rank < ?
      CROSS JOIN FileEmbedding fe ON fe.fileId = vcm.fileId
@@ -1122,7 +1118,7 @@ async function getClusterCentroids(): Promise<CentroidCache> {
   const sums = new Map<number, Float32Array>();
   let dim = 0;
   for (const row of rows) {
-    const vec = bufferToFloat32(row.vector);
+    const vec = decodeEmbeddingVector(row.vector, Number(row.fmt));
     if (vec.length === 0) continue;
     if (dim === 0) dim = vec.length;
     if (vec.length !== dim) continue;
@@ -1379,9 +1375,11 @@ function isTagRelated(a: string, b: string): boolean {
 /** Refresh `label` and `topTagsJson` for every cluster containing any of `fileIds` (parents before children). */
 async function refreshClustersForFiles(fileIds: string[], extraClusterIds: number[] = []) {
   await ensureTables();
+  const idMap = await resolveFileIds(fileIds);
+  const intIds = fileIds.map((h) => idMap.get(h)).filter((id): id is number => id !== undefined);
   const clusterIds = new Set<number>(extraClusterIds.filter((id) => id > 0));
-  for (let i = 0; i < fileIds.length; i += QUERY_CHUNK) {
-    const chunk = fileIds.slice(i, i + QUERY_CHUNK);
+  for (let i = 0; i < intIds.length; i += QUERY_CHUNK) {
+    const chunk = intIds.slice(i, i + QUERY_CHUNK);
     const placeholders = chunk.map(() => "?").join(",");
     const rows = await db.$queryRawUnsafe<{ clusterId: number }[]>(
       `SELECT DISTINCT clusterId FROM VisualClusterMember WHERE fileId IN (${placeholders})`,

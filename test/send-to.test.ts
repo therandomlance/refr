@@ -23,7 +23,7 @@ it("sends the whole selection, skips existing filenames, and keeps going after m
     const id = crypto.createHash("sha256").update(content).digest("hex");
     ids.push(id);
     await db.file.create({ data: {
-      id, size: content.length, mtime: new Date(), mediaType: "image",
+      hash: id, size: content.length, mtime: new Date(), mediaType: "image",
       paths: { create: { path: source, size: content.length, mtime: new Date() } },
     } });
     return { id, source };
@@ -82,7 +82,7 @@ it("sends the whole selection, skips existing filenames, and keeps going after m
     expect((await settings.get()).sendToPaths[0]?.alias).toBeUndefined();
   } finally {
     config.patch({ sendToPaths: previous });
-    await db.file.deleteMany({ where: { id: { in: ids } } });
+    await db.file.deleteMany({ where: { hash: { in: ids } } });
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

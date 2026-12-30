@@ -14,17 +14,19 @@ describe("timeline buckets", () => {
       { id: "tl2", mtime: jan2 },
       { id: "tl3", mtime: jul },
     ];
+    const byHash = new Map<string, number>();
     for (const r of rows) {
-      await db.file.upsert({
-        where: { id: r.id },
-        create: { id: r.id, size: 1, mtime: new Date(r.mtime), mediaType: "image" },
+      const f = await db.file.upsert({
+        where: { hash: r.id },
+        create: { hash: r.id, size: 1, mtime: new Date(r.mtime), mediaType: "image" },
         update: { mtime: new Date(r.mtime) },
       });
+      byHash.set(r.id, f.id);
     }
     const paths = [
-      { path: "/tllib/a.png", fileId: "tl1" },
-      { path: "/tllib/b.png", fileId: "tl2" },
-      { path: "/otherlib/c.png", fileId: "tl3" },
+      { path: "/tllib/a.png", fileId: byHash.get("tl1")! },
+      { path: "/tllib/b.png", fileId: byHash.get("tl2")! },
+      { path: "/otherlib/c.png", fileId: byHash.get("tl3")! },
     ];
     for (const p of paths) {
       await db.filePath.upsert({
@@ -36,7 +38,7 @@ describe("timeline buckets", () => {
   });
 
   it("groups by local month, newest first, with count + mtime range", async () => {
-    const where = { text: `f.id IN (?,?,?)`, params: ids };
+    const where = { text: `f.hash IN (?,?,?)`, params: ids };
     const buckets = await timelineBuckets(where);
     expect(buckets.map((b) => `${b.year}-${b.month}`)).toEqual(["2021-7", "2020-1"]);
     expect(buckets[0]!.count).toBe(1);
@@ -46,7 +48,7 @@ describe("timeline buckets", () => {
   });
 
   it("roots limit buckets to enabled libraries", async () => {
-    const where = { text: `f.id IN (?,?,?)`, params: ids };
+    const where = { text: `f.hash IN (?,?,?)`, params: ids };
     const only = await timelineBuckets(where, ["/tllib"]);
     expect(only.map((b) => `${b.year}-${b.month}`)).toEqual(["2020-1"]);
     expect(only[0]!.count).toBe(2);
@@ -57,10 +59,10 @@ describe("timeline buckets", () => {
     const ids = Array.from({ length: 601 }, (_, i) => `dense-${String(i).padStart(4, "0")}`);
     const start = new Date(2024, 1, 1);
     const end = new Date(2024, 2, 1);
-    await db.file.createMany({ data: ids.map((id, i) => ({
-      id, size: 1, mediaType: "image", mtime: i === 600 ? end : start,
+    await db.file.createMany({ data: ids.map((hash, i) => ({
+      hash, size: 1, mediaType: "image", mtime: i === 600 ? end : start,
     })) });
-    const where = { text: "f.id LIKE ?", params: ["dense-%"] };
+    const where = { text: "f.hash LIKE ?", params: ["dense-%"] };
     const month = await timelineMonth(where, { year: 2024, month: 2 });
     expect(month.items.map((f) => f.id)).toEqual(ids.slice(0, 600).reverse());
     expect(month.items.every((f) => f.mtime === start.getTime())).toBe(true);

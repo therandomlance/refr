@@ -11,6 +11,8 @@ import { getRules } from "./tagRules";
 import * as config from "./config";
 import { paths } from "./dataDir";
 import { thumbPath, hasThumb, thumbStatus } from "./thumbs";
+import { resolveFileId, resolveFileIds } from "./fileIds";
+import { decodeEmbeddingVector, encodeFloat16 } from "refr/lib/float16";
 import { isUnder } from "refr/lib/tag-names";
 import { conflictingExclusiveTags, exclusiveImplicationTriggers } from "refr/lib/tag-rules";
 import type { TagModelMode } from "refr/lib/ml-models";
@@ -553,21 +555,21 @@ export async function bootMl() {
 const embedJob = globalForMl.refrEmbedJob ??= { running: false };
 
 type EmbedBatch = {
-  batchEnd: string;
-  withThumbs: { fileId: string }[];
+  batchEnd: number;
+  withThumbs: { intId: number; fileId: string }[];
 };
 
 async function fetchNextEmbedBatch(
   modelId: string,
-  startCursor: string,
+  startCursor: number,
   batchSize: number,
 ): Promise<EmbedBatch | null> {
   let cursor = startCursor;
-  const collected: { fileId: string }[] = [];
+  const collected: { intId: number; fileId: string }[] = [];
   for (;;) {
     const need = batchSize - collected.length;
-    const batch = await db.$queryRawUnsafe<{ fileId: string }[]>(
-      `SELECT f.id AS fileId FROM File f
+    const batch = await db.$queryRawUnsafe<{ intId: number | bigint; fileId: string }[]>(
+      `SELECT f.id AS intId, f.hash AS fileId FROM File f
        LEFT JOIN FileEmbedding fe ON fe.fileId = f.id AND fe.model = ?
        WHERE fe.fileId IS NULL AND f.id > ?
        ORDER BY f.id LIMIT ?`,
@@ -578,10 +580,12 @@ async function fetchNextEmbedBatch(
     if (batch.length === 0) {
       return collected.length > 0 ? { batchEnd: cursor, withThumbs: collected } : null;
     }
-    cursor = batch[batch.length - 1]!.fileId;
+    cursor = Number(batch[batch.length - 1]!.intId);
     const checked = await Promise.all(
       batch.map(async (b) =>
-        (await fsp.access(thumbPath(b.fileId)).then(() => true, () => false)) ? b : null,
+        (await fsp.access(thumbPath(b.fileId)).then(() => true, () => false))
+          ? { intId: Number(b.intId), fileId: b.fileId }
+          : null,
       ),
     );
     for (const item of checked) {
@@ -598,7 +602,7 @@ const EMBED_UPSERT_CHUNK = 200;
 const EMBED_BATCH_TIMEOUT_MS = 300_000;
 
 async function writeEmbeddingBatch(
-  withThumbs: { fileId: string }[],
+  withThumbs: { intId: number; fileId: string }[],
   vectors: Float32Array[],
   kept: number[],
   modelId: string,
@@ -611,16 +615,17 @@ async function writeEmbeddingBatch(
     const params: unknown[] = [];
     for (let i = offset; i < end; i++) {
       const idx = kept[i]!;
-      placeholders.push("(?, ?, ?, ?)");
-      params.push(withThumbs[idx]!.fileId, vecToBytes(vectors[i]!), modelId, now);
+      placeholders.push("(?, ?, 1, ?, ?)");
+      params.push(withThumbs[idx]!.intId, encodeFloat16(vectors[i]!), modelId, now);
     }
     await db.$executeRawUnsafe(
-      `INSERT INTO "FileEmbedding" ("fileId", "vector", "model", "updatedAt")
-       SELECT column1, column2, column3, column4
+      `INSERT INTO "FileEmbedding" ("fileId", "vector", "fmt", "model", "updatedAt")
+       SELECT column1, column2, column3, column4, column5
        FROM (VALUES ${placeholders.join(",")})
        WHERE EXISTS (SELECT 1 FROM "File" f WHERE f.id = column1)
        ON CONFLICT("fileId") DO UPDATE SET
          "vector" = excluded."vector",
+         "fmt" = excluded."fmt",
          "model" = excluded."model",
          "updatedAt" = excluded."updatedAt"`,
       ...params,
@@ -680,7 +685,7 @@ export function enqueueEmbeddings(): Promise<void> {
         // /embed/image requests in flight so the sidecar decodes & resizes batch N+1 on
         // decode_pool while batch N executes model inference, overlapped with batch N-1's
         // SQLite write and batch N+1's path prefetch.
-        const first = await fetchNextEmbedBatch(modelId, "", batchSize);
+        const first = await fetchNextEmbedBatch(modelId, 0, batchSize);
         if (!first) continue;
         let active: InFlightEmbed | null = startEmbedBatch(first);
         let next: InFlightEmbed | null = null;
@@ -867,33 +872,40 @@ export async function knn(
   });
 }
 
-/** Ids hidden as duplicates (FileMeta.duplicateOf). Uses the duplicateOf index
- *  directly so net-zero swaps (unhide one + hide another) or cross-module
- *  writes can never serve stale exclusions. */
+/** Hashes hidden as duplicates (FileMeta.duplicateOf). Uses the partial duplicateOf index. */
 async function hiddenDuplicateIds(): Promise<string[]> {
-  const rows = await db.fileMeta.findMany({ where: { duplicateOf: { not: null } }, select: { fileId: true } });
-  return rows.map((r) => r.fileId);
+  const rows = await db.$queryRawUnsafe<{ hash: string }[]>(
+    `SELECT f.hash FROM FileMeta m JOIN File f ON f.id = m.fileId WHERE m.duplicateOf IS NOT NULL`,
+  );
+  return rows.map((r) => r.hash);
 }
 
-export async function fileVector(fileId: string): Promise<Float32Array | null> {
+export async function fileVector(fileHash: string): Promise<Float32Array | null> {
   const modelId = currentModelId();
-  const rows = await db.$queryRawUnsafe<{ vector: Uint8Array }[]>(
-    `SELECT vector FROM FileEmbedding WHERE fileId = ? AND model = ? LIMIT 1`,
-    fileId,
+  const rows = await db.$queryRawUnsafe<{ vector: Uint8Array; fmt: number }[]>(
+    `SELECT fe.vector, fe.fmt
+     FROM File f
+     JOIN FileEmbedding fe ON fe.fileId = f.id
+     WHERE f.hash = ? AND fe.model = ?
+     LIMIT 1`,
+    fileHash,
     modelId,
   );
   if (rows[0]) {
-    return toVecCopy(rows[0].vector);
+    return decodeEmbeddingVector(rows[0].vector, Number(rows[0].fmt));
   }
   // on-demand single embed for unembedded files (§13.6: allowed in request path)
-  if (!(await isReady()) || !hasThumb(fileId)) return null;
-  const { vectors } = await embedImages([thumbPath(fileId)]);
+  if (!(await isReady()) || !hasThumb(fileHash)) return null;
+  const intId = await resolveFileId(fileHash);
+  if (intId === null) return null;
+  const { vectors } = await embedImages([thumbPath(fileHash)]);
   const v = vectors[0];
   if (!v) return null;
+  const vec16 = encodeFloat16(v);
   await db.fileEmbedding.upsert({
-    where: { fileId },
-    create: { fileId, vector: vecToBytes(v), model: modelId },
-    update: { vector: vecToBytes(v), model: modelId },
+    where: { fileId: intId },
+    create: { fileId: intId, vector: vec16, fmt: 1, model: modelId },
+    update: { vector: vec16, fmt: 1, model: modelId },
   });
   return v;
 }
@@ -911,29 +923,30 @@ export async function similar(fileId: string): Promise<{ fileId: string; score: 
  * embedding are skipped (no on-demand embedding — this runs on every board edit).
  * The caller filters its own hidden list, so hiding one doesn't refetch.
  */
-async function loadEmbeddingsForFiles(fileIds: string[], model: string): Promise<{ vector: Uint8Array }[]> {
-  const rows: { vector: Uint8Array }[] = [];
-  for (let i = 0; i < fileIds.length; i += QUERY_CHUNK) {
-    const chunk = fileIds.slice(i, i + QUERY_CHUNK);
-    const part = await db.$queryRawUnsafe<{ vector: Uint8Array }[]>(
-      `SELECT vector FROM FileEmbedding WHERE model = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
+async function loadEmbeddingsForFiles(fileHashes: string[], model: string): Promise<Float32Array[]> {
+  const idMap = await resolveFileIds(fileHashes);
+  const intIds = fileHashes.map((h) => idMap.get(h)).filter((id): id is number => id !== undefined);
+  const vectors: Float32Array[] = [];
+  for (let i = 0; i < intIds.length; i += QUERY_CHUNK) {
+    const chunk = intIds.slice(i, i + QUERY_CHUNK);
+    const part = await db.$queryRawUnsafe<{ vector: Uint8Array; fmt: number }[]>(
+      `SELECT vector, fmt FROM FileEmbedding WHERE model = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
       model,
       ...chunk,
     );
-    rows.push(...part);
+    for (const r of part) vectors.push(decodeEmbeddingVector(r.vector, Number(r.fmt)));
   }
-  return rows;
+  return vectors;
 }
 
 export async function suggestForFiles(fileIds: string[], k = 100): Promise<{ fileId: string; score: number }[]> {
   if (fileIds.length === 0 || !(await isReady())) return [];
-  const rows = await loadEmbeddingsForFiles(fileIds, currentModelId());
-  if (rows.length === 0) return [];
-  const dim = rows[0]!.vector.length / 4;
+  const vectors = await loadEmbeddingsForFiles(fileIds, currentModelId());
+  if (vectors.length === 0) return [];
+  const dim = vectors[0]!.length;
   if (dim <= 0) return [];
   const mean = new Float32Array(dim);
-  for (const r of rows) {
-    const v = toVec(r.vector);
+  for (const v of vectors) {
     if (v.length !== dim) continue;
     for (let i = 0; i < dim; i++) mean[i]! += v[i]!;
   }
@@ -946,8 +959,11 @@ export async function suggestForFiles(fileIds: string[], k = 100): Promise<{ fil
 // ---------------------------------------------------------------- suggestion exclusions
 
 export async function getExclusions(tagName: string): Promise<Set<string>> {
-  const rows = await db.suggestionDenial.findMany({ where: { tagName }, select: { fileId: true } });
-  return new Set(rows.map((r) => r.fileId));
+  const rows = await db.$queryRawUnsafe<{ hash: string }[]>(
+    `SELECT f.hash FROM SuggestionDenial sd JOIN File f ON f.id = sd.fileId WHERE sd.tagName = ?`,
+    tagName,
+  );
+  return new Set(rows.map((r) => r.hash));
 }
 
 export async function excludeSuggestion(tagName: string, fileId: string) {
@@ -958,37 +974,52 @@ export async function excludeSuggestion(tagName: string, fileId: string) {
 export async function excludeSuggestions(tagName: string, fileIds: string[]) {
   const unique = [...new Set(fileIds)];
   if (unique.length === 0) return { newlyExcluded: [] as string[] };
+  const idMap = await resolveFileIds(unique);
+  const intToHash = new Map<number, string>();
+  const intIds: number[] = [];
+  for (const h of unique) {
+    const id = idMap.get(h);
+    if (id !== undefined) {
+      intIds.push(id);
+      intToHash.set(id, h);
+    }
+  }
+  if (intIds.length === 0) return { newlyExcluded: [] as string[] };
   return db.$transaction(async (tx) => {
-    const existing = new Set<string>();
-    for (let i = 0; i < unique.length; i += QUERY_CHUNK) {
-      const chunk = unique.slice(i, i + QUERY_CHUNK);
-      const rows = await tx.$queryRawUnsafe<{ fileId: string }[]>(
+    const existing = new Set<number>();
+    for (let i = 0; i < intIds.length; i += QUERY_CHUNK) {
+      const chunk = intIds.slice(i, i + QUERY_CHUNK);
+      const rows = await tx.$queryRawUnsafe<{ fileId: number | bigint }[]>(
         `SELECT fileId FROM SuggestionDenial WHERE tagName = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
         tagName,
         ...chunk,
       );
-      for (const r of rows) existing.add(r.fileId);
+      for (const r of rows) existing.add(Number(r.fileId));
     }
-    const newlyExcluded = unique.filter((id) => !existing.has(id));
-    for (let i = 0; i < newlyExcluded.length; i += QUERY_CHUNK) {
-      const chunk = newlyExcluded.slice(i, i + QUERY_CHUNK);
+    const newlyExcludedInts = intIds.filter((id) => !existing.has(id));
+    for (let i = 0; i < newlyExcludedInts.length; i += QUERY_CHUNK) {
+      const chunk = newlyExcludedInts.slice(i, i + QUERY_CHUNK);
       await tx.$executeRawUnsafe(
         `INSERT OR IGNORE INTO SuggestionDenial (tagName, fileId) VALUES ${chunk.map(() => "(?, ?)").join(",")}`,
         ...chunk.flatMap((id) => [tagName, id]),
       );
     }
-    return { newlyExcluded };
+    return { newlyExcluded: newlyExcludedInts.map((id) => intToHash.get(id)!) };
   });
 }
 
-export async function restoreSuggestion(tagName: string, fileId: string) {
+export async function restoreSuggestion(tagName: string, fileHash: string) {
+  const fileId = await resolveFileId(fileHash);
+  if (fileId === null) return;
   await db.suggestionDenial.deleteMany({ where: { tagName, fileId } });
 }
 
 export async function restoreSuggestions(tagName: string, fileIds: string[]) {
   const unique = [...new Set(fileIds)];
-  for (let i = 0; i < unique.length; i += QUERY_CHUNK) {
-    const chunk = unique.slice(i, i + QUERY_CHUNK);
+  const idMap = await resolveFileIds(unique);
+  const intIds = unique.map((h) => idMap.get(h)).filter((id): id is number => id !== undefined);
+  for (let i = 0; i < intIds.length; i += QUERY_CHUNK) {
+    const chunk = intIds.slice(i, i + QUERY_CHUNK);
     await db.suggestionDenial.deleteMany({ where: { tagName, fileId: { in: chunk } } });
   }
 }
@@ -1144,7 +1175,7 @@ async function computeTagVector(
   // the 650MB FileEmbedding table with ORDER BY RANDOM()), then pull embedding blobs in
   // small 200-ID chunks yielding between chunks so SQLite's single connection stays free
   // for interactive tag edits and searches.
-  const idRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
+  const idRows = await db.$queryRawUnsafe<{ fileId: number | bigint }[]>(
     `SELECT DISTINCT ft.fileId AS fileId
      FROM FileTag ft
      JOIN Tag t ON t.id = ft.tagId
@@ -1154,7 +1185,7 @@ async function computeTagVector(
     `${tagName.replace(/[%_\\]/g, (c) => "\\" + c)}/%`,
   );
   if (stale?.()) return null;
-  const candidateIds = idRows.map((r) => r.fileId);
+  const candidateIds = idRows.map((r) => Number(r.fileId));
   if (candidateIds.length === 0) return { v: textEmb, fileCount: 0 };
 
   // Fisher-Yates shuffle in RAM so sampling is unbiased without SQLite temp-B-tree sorting.
@@ -1172,13 +1203,13 @@ async function computeTagVector(
     if (stale?.()) return null;
     const need = TAG_VECTOR_SAMPLE_LIMIT - matched;
     const chunk = candidateIds.slice(offset, offset + Math.min(TAG_VECTOR_FETCH_CHUNK, need));
-    const rows = await db.$queryRawUnsafe<{ vector: Buffer }[]>(
-      `SELECT vector FROM FileEmbedding WHERE model = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
+    const rows = await db.$queryRawUnsafe<{ vector: Uint8Array; fmt: number }[]>(
+      `SELECT vector, fmt FROM FileEmbedding WHERE model = ? AND fileId IN (${chunk.map(() => "?").join(",")})`,
       modelId,
       ...chunk,
     );
     for (const s of rows) {
-      const sv = toVec(s.vector);
+      const sv = decodeEmbeddingVector(s.vector, Number(s.fmt));
       if (sv.length !== dim) continue;
       for (let i = 0; i < dim; i++) sum[i]! += sv[i]!;
       matched++;
@@ -1625,10 +1656,14 @@ async function buildExcludedTagNames(existingTags: readonly string[]): Promise<S
   return excludeNames;
 }
 
-async function excludedTagsForFile(fileId: string): Promise<Set<string>> {
+async function excludedTagsForFile(fileHash: string): Promise<Set<string>> {
   const existing = await db.$queryRawUnsafe<{ name: string }[]>(
-    `SELECT t.name AS name FROM FileTag ft JOIN Tag t ON t.id = ft.tagId WHERE ft.fileId = ?`,
-    fileId,
+    `SELECT t.name AS name
+     FROM File f
+     JOIN FileTag ft ON ft.fileId = f.id
+     JOIN Tag t ON t.id = ft.tagId
+     WHERE f.hash = ?`,
+    fileHash,
   );
   return buildExcludedTagNames(existing.map((e) => e.name));
 }
@@ -1720,14 +1755,13 @@ async function selectionEmbeddingsAndExclusions(
     return { vectors: [v], centroid: v, excludeNames: await excludedTagsForFile(unique[0]!) };
   }
   const embedIds = sampleIds(unique, MAX_CENTROID_EMBEDDINGS);
-  const rows = await loadEmbeddingsForFiles(embedIds, currentModelId());
-  if (rows.length === 0) return null;
-  const dim = rows[0]!.vector.length / 4;
+  const loaded = await loadEmbeddingsForFiles(embedIds, currentModelId());
+  if (loaded.length === 0) return null;
+  const dim = loaded[0]!.length;
   if (dim <= 0) return null;
   const vectors: Float32Array[] = [];
   const sum = new Float32Array(dim);
-  for (const r of rows) {
-    const sv = toVecCopy(r.vector);
+  for (const sv of loaded) {
     if (sv.length !== dim) continue;
     vectors.push(sv);
     for (let i = 0; i < dim; i++) sum[i]! += sv[i]!;

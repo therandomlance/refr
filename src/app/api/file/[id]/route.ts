@@ -20,7 +20,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   if (!/^[0-9a-f]{64}$/.test(id)) return new NextResponse(null, { status: 400 });
 
   const file = await db.file.findUnique({
-    where: { id },
+    where: { hash: id },
     select: { paths: { select: { path: true } } },
   });
   const existing = file?.paths.map((p) => p.path).find((p) => fs.existsSync(p));

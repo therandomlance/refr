@@ -14,7 +14,7 @@ import { thumbPath, thumbStatus } from "refr/server/services/thumbs";
 const LIB = "/tmp/refr-vitest-lib";
 
 async function idsInDb(): Promise<string[]> {
-  return (await db.file.findMany({ select: { id: true } })).map((f) => f.id).sort();
+  return (await db.file.findMany({ select: { hash: true } })).map((f) => f.hash).sort();
 }
 
 function hashOf(p: string): string {
@@ -52,7 +52,7 @@ describe("scanner", () => {
     try {
       await scanNow();
       expect(stat.mock.calls.filter(([p]) => p === known)).toHaveLength(1);
-      expect((await db.filePath.findUnique({ where: { path: added } }))?.fileId).toBe(hashOf(added));
+      expect((await db.filePath.findUnique({ where: { path: added }, include: { file: { select: { hash: true } } } }))?.file.hash).toBe(hashOf(added));
     } finally { stat.mockRestore(); }
   });
 
@@ -63,8 +63,8 @@ describe("scanner", () => {
     await scanNow();
     const tags = await forFiles([id]);
     expect(tags).toContain("keepme");
-    const row = await db.filePath.findUnique({ where: { path: path.join(LIB, "renamed.jpg") } });
-    expect(row?.fileId).toBe(id);
+    const row = await db.filePath.findUnique({ where: { path: path.join(LIB, "renamed.jpg") }, include: { file: { select: { hash: true } } } });
+    expect(row?.file.hash).toBe(id);
   });
 
   it("content change re-hashes and moves path", async () => {
@@ -73,10 +73,10 @@ describe("scanner", () => {
     await scanNow();
     const newId = hashOf(path.join(LIB, "renamed.jpg"));
     expect(newId).not.toBe(oldId);
-    const row = await db.filePath.findUnique({ where: { path: path.join(LIB, "renamed.jpg") } });
-    expect(row?.fileId).toBe(newId);
+    const row = await db.filePath.findUnique({ where: { path: path.join(LIB, "renamed.jpg") }, include: { file: { select: { hash: true } } } });
+    expect(row?.file.hash).toBe(newId);
     // old file row stays (tags preserved), just zero paths
-    const old = await db.file.findUnique({ where: { id: oldId }, include: { paths: true } });
+    const old = await db.file.findUnique({ where: { hash: oldId }, include: { paths: true } });
     expect(old).not.toBeNull();
     expect(old!.paths).toHaveLength(0);
   });
@@ -85,7 +85,7 @@ describe("scanner", () => {
     const id = hashOf(path.join(LIB, "sub/b.jpg"));
     fs.rmSync(path.join(LIB, "sub/b.jpg"));
     await scanNow();
-    const row = await db.file.findUnique({ where: { id }, include: { paths: true } });
+    const row = await db.file.findUnique({ where: { hash: id }, include: { paths: true } });
     expect(row!.paths).toHaveLength(0);
     expect(await db.filePath.count({ where: { path: path.join(LIB, "sub/b.jpg") } })).toBe(0);
   });
@@ -130,7 +130,7 @@ describe("scanner", () => {
       for (const { file, id, orientation, corners } of fixtures) {
         const swap = orientation != null && orientation >= 5;
         const dims = { width: swap ? 48 : 80, height: swap ? 80 : 48 };
-        expect(await db.file.findUnique({ where: { id } })).toMatchObject(dims);
+        expect(await db.file.findUnique({ where: { hash: id } })).toMatchObject(dims);
         const { data, info } = await sharp(thumbPath(id)).raw().toBuffer({ resolveWithObject: true });
         expect(info).toMatchObject(dims);
         const actual = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(([x, y]) => {
@@ -200,19 +200,19 @@ describe("scanner", () => {
       await vi.waitFor(() => expect(thumbStatus().running).toBe(false));
 
       // Duplicate files in the same batch collapse onto one File row with max mtime and both paths.
-      const f1 = await db.file.findUnique({ where: { id: id1 }, include: { paths: true, meta: true, colors: true } });
+      const f1 = await db.file.findUnique({ where: { hash: id1 }, include: { paths: true, meta: true, colors: true } });
       expect(f1).not.toBeNull();
       expect(f1!.mtime.getTime()).toBe(tNew.getTime());
       expect(f1!.paths.map((p) => p.path).sort()).toEqual([img1, img1Copy].sort());
       // Inline single-decode thumbnailing populates dHash + dominant colors without separate catch-up passes.
       expect(f1!.meta?.dhash).not.toBeNull();
-      expect(f1!.colors.length).toBeGreaterThan(0);
+      expect(f1!.colors?.swatches.byteLength ?? 0).toBeGreaterThan(0);
 
-      const f2 = await db.file.findUnique({ where: { id: id2 }, include: { meta: true, colors: true } });
+      const f2 = await db.file.findUnique({ where: { hash: id2 }, include: { meta: true, colors: true } });
       expect(f2?.meta?.dhash).not.toBeNull();
-      expect((f2?.colors.length ?? 0)).toBeGreaterThan(0);
+      expect(f2?.colors?.swatches.byteLength ?? 0).toBeGreaterThan(0);
 
-      await db.file.deleteMany({ where: { id: { in: [id1, id2] } } });
+      await db.file.deleteMany({ where: { hash: { in: [id1, id2] } } });
       fs.rmSync(thumbPath(id1), { force: true });
       fs.rmSync(thumbPath(id2), { force: true });
     } finally {
@@ -243,15 +243,15 @@ describe("scanner", () => {
       await run;
 
       expect(scanStatus()).toMatchObject({ running: false, cancelling: false });
-      expect(await db.file.findUnique({ where: { id } })).toBeNull();
+      expect(await db.file.findUnique({ where: { hash: id } })).toBeNull();
 
       // A follow-up scan runs normally after cancellation.
       await scanNow();
-      expect(await db.file.findUnique({ where: { id } })).not.toBeNull();
+      expect(await db.file.findUnique({ where: { hash: id } })).not.toBeNull();
     } finally {
       read.mockRestore();
       config.patch({ libraries });
-      await db.file.deleteMany({ where: { id } });
+      await db.file.deleteMany({ where: { hash: id } });
       fs.rmSync(thumbPath(id), { force: true });
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -16,11 +16,14 @@ import {
   nextCursorFor,
   PAGE_SIZE,
   pathUnderSql,
+  tokenToColorGroup,
+  tokensToWhere,
   type ColorFilter,
   type ColorRank,
   type FileSummary,
   type ListResult,
   type Sort,
+  type Token,
 } from "./search";
 
 type Sql = { text: string; params: unknown[] };
@@ -79,28 +82,48 @@ function orSql(parts: Sql[]): Sql {
   return { text: `(${parts.map((p) => p.text).join(" OR ")})`, params: parts.flatMap((p) => p.params) };
 }
 
-/** Is there any row (matching `where`) newer than (mtime,id)? Drives
+/** Resolve tokens to SQL WHERE, pre-evaluating any residual color: tokens (e.g. mixed `~color ~tag` ORs)
+ *  against the in-memory color index so packed FileColor BLOBs never need SQL float scanning. */
+export async function resolveTokensWhere(tokens: Token[], opts?: { model?: string }): Promise<Sql> {
+  const colorTokens = tokens.filter((t) => tokenToColorGroup(t) !== null);
+  if (colorTokens.length === 0) return tokensToWhere(tokens, opts);
+  const resolvedColors = new Map<Token, number[]>();
+  for (const t of colorTokens) {
+    const g = tokenToColorGroup(t)!;
+    const m = await matchColorsInMemory({ andGroups: [g], orGroups: [], notGroups: [] });
+    resolvedColors.set(t, m.intIds);
+  }
+  return tokensToWhere(tokens, { ...opts, resolvedColors });
+}
+
+/** Is there any row (matching `where`) newer than (mtime, id)? Drives
  *  hasPreviousPage so scrolling up stops at the newest file. */
-async function existsNewer(where: Sql | undefined, mtime: number, id: string): Promise<boolean> {
+async function existsNewer(where: Sql | undefined, mtime: number, intId: number): Promise<boolean> {
   const rows = await db.$queryRawUnsafe<unknown[]>(
     `SELECT 1 FROM File f WHERE ${where?.text ?? "1=1"}
      AND (f.mtime, f.id) > (?, ?) LIMIT 1`,
     ...(where?.params ?? []),
     mtime,
-    id,
+    intId,
   );
   return rows.length > 0;
 }
 
-/** Attach sorted tag names to a batch of file summaries in one query per 500 IDs,
- *  eliminating per-tile N+1 `tags.forFiles` queries in the grid. */
-async function attachTags(items: FileSummary[]): Promise<FileSummary[]> {
-  if (items.length === 0) return items;
-  const byFile = new Map<string, string[]>();
+type RawSummaryRow = Omit<FileSummary, "mtime" | "favorite" | "animated"> & {
+  _intId: number | bigint;
+  mtime: number | bigint | Date;
+  favorite: number | bigint;
+  animated: number | bigint;
+};
+
+/** Attach sorted tag names to a batch of file summaries using their internal integer IDs. */
+async function attachTags(rows: readonly { _intId: number; summary: FileSummary }[]): Promise<FileSummary[]> {
+  if (rows.length === 0) return [];
+  const byFile = new Map<number, string[]>();
   const CHUNK = 500;
-  for (let i = 0; i < items.length; i += CHUNK) {
-    const ids = items.slice(i, i + CHUNK).map((f) => f.id);
-    const rows = await db.$queryRawUnsafe<{ fileId: string; name: string }[]>(
+  for (let i = 0; i < rows.length; i += CHUNK) {
+    const ids = rows.slice(i, i + CHUNK).map((r) => r._intId);
+    const tagRows = await db.$queryRawUnsafe<{ fileId: number | bigint; name: string }[]>(
       `SELECT ft.fileId AS fileId, t.name AS name
        FROM FileTag ft
        JOIN Tag t ON t.id = ft.tagId
@@ -108,13 +131,30 @@ async function attachTags(items: FileSummary[]): Promise<FileSummary[]> {
        ORDER BY t.name ASC`,
       ...ids,
     );
-    for (const r of rows) {
-      const list = byFile.get(r.fileId);
+    for (const r of tagRows) {
+      const fid = Number(r.fileId);
+      const list = byFile.get(fid);
       if (list) list.push(r.name);
-      else byFile.set(r.fileId, [r.name]);
+      else byFile.set(fid, [r.name]);
     }
   }
-  return items.map((f) => ({ ...f, tags: byFile.get(f.id) ?? [] }));
+  return rows.map(({ _intId, summary }) => ({ ...summary, tags: byFile.get(_intId) ?? [] }));
+}
+
+function toSummaryPair(r: RawSummaryRow): { _intId: number; summary: FileSummary } {
+  return {
+    _intId: Number(r._intId),
+    summary: {
+      id: r.id,
+      mediaType: r.mediaType,
+      width: r.width,
+      height: r.height,
+      duration: r.duration,
+      mtime: toMs(r.mtime),
+      favorite: Boolean(r.favorite),
+      animated: Boolean(r.animated),
+    },
+  };
 }
 
 const COLOR_PREFILTER_LIMIT = 20_000;
@@ -124,11 +164,11 @@ function toMs(v: number | bigint | Date | undefined): number {
   return v === undefined ? 0 : typeof v === "object" ? v.getTime() : Number(v);
 }
 
-function combineColorJsonWhere(base: Sql, mode: "include" | "exclude", ids: string[]): Sql {
+function combineColorJsonWhere(base: Sql, mode: "include" | "exclude", intIds: number[]): Sql {
   const op = mode === "include" ? "IN" : "NOT IN";
   return {
     text: `(${base.text}) AND f.id ${op} (SELECT value FROM json_each(?))`,
-    params: [...base.params, JSON.stringify(ids)],
+    params: [...base.params, JSON.stringify(intIds)],
   };
 }
 
@@ -150,10 +190,10 @@ async function executeColorRankedList(input: {
 
   // Case 1: Pure color/palette search (including -color: / ~color:; no extra tag/path filters).
   if (input.nonColorWhere === null) {
-    const hiddenRows = await db.$queryRawUnsafe<{ fileId: string }[]>(
-      `SELECT m.fileId FROM FileMeta m WHERE m.duplicateOf IS NOT NULL`,
+    const hiddenRows = await db.$queryRawUnsafe<{ hash: string }[]>(
+      `SELECT f.hash FROM FileMeta m JOIN File f ON f.id = m.fileId WHERE m.duplicateOf IS NOT NULL`,
     );
-    const excludeIds = hiddenRows.length > 0 ? new Set(hiddenRows.map((r) => r.fileId)) : undefined;
+    const excludeIds = hiddenRows.length > 0 ? new Set(hiddenRows.map((r) => r.hash)) : undefined;
     const ranked = await rankColorsInMemory({
       rankColors: input.colorRank.colors,
       rankRadius: input.colorRank.radius,
@@ -194,9 +234,9 @@ async function executeColorRankedList(input: {
   }
 
   // Probe the non-color SQL filter first: for selective filters (tags, folders, favs, dates)
-  // this returns all matching IDs in ONE query, and color ranking only inspects those files.
+  // this returns all matching hashes in ONE query, and color ranking only inspects those files.
   const probeRows = await db.$queryRawUnsafe<{ id: string }[]>(
-    `SELECT f.id FROM File f WHERE ${filterWhere.text} LIMIT ?`,
+    `SELECT f.hash AS id FROM File f WHERE ${filterWhere.text} LIMIT ?`,
     ...filterWhere.params,
     COLOR_PREFILTER_LIMIT + 1,
   );
@@ -241,7 +281,7 @@ async function executeColorRankedList(input: {
     for (let i = checked; i < candidates.length && passed.length < need; i += BATCH) {
       const chunk = candidates.slice(i, i + BATCH);
       const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM json_each(?) j CROSS JOIN File f ON f.id = j.value WHERE (${filterWhere.text})`,
+        `SELECT f.hash AS id FROM json_each(?) j CROSS JOIN File f ON f.hash = j.value WHERE (${filterWhere.text})`,
         JSON.stringify(chunk),
         ...filterWhere.params,
       );
@@ -269,11 +309,11 @@ async function executeColorRankedList(input: {
   };
 }
 
-/** Stream `File` in keyset `(mtime, id)` order and filter by a large in-memory color set. */
+/** Stream `File` in keyset `(mtime, id)` order and filter by a large in-memory integer color set. */
 async function executeDateStreamedColorList(input: {
   baseWhere: Sql;
   mode: "include" | "exclude";
-  idSet: ReadonlySet<string>;
+  intIdSet: ReadonlySet<number>;
   cursor?: string | null;
   limit: number;
 }): Promise<ListResult> {
@@ -283,20 +323,27 @@ async function executeDateStreamedColorList(input: {
   const raw = cursor ? cursor.replace(/^[!^]/, "") : null;
 
   let curMtime: number | null = null;
-  let curId: string | null = null;
+  let curId: number | null = null;
   if (raw) {
-    const [m, id] = raw.split("|");
+    const [m, idPart] = raw.split("|");
     curMtime = Number(m);
-    curId = id ?? "";
+    if (!idPart) {
+      curId = 0;
+    } else if (/^\d+$/.test(idPart)) {
+      curId = Number(idPart);
+    } else {
+      const r = await db.file.findUnique({ where: { hash: idPart }, select: { id: true } });
+      curId = r?.id ?? 0;
+    }
   }
 
-  const matches = (id: string) => (input.mode === "include" ? input.idSet.has(id) : !input.idSet.has(id));
-  const collected: { id: string; mtime: number }[] = [];
+  const matches = (id: number) => (input.mode === "include" ? input.intIdSet.has(id) : !input.intIdSet.has(id));
+  const collected: { id: number; hash: string; mtime: number }[] = [];
   const need = input.limit + 1;
   const CHUNK = 2000;
 
   for (;;) {
-    let text = `SELECT f.id, f.mtime FROM File f WHERE (${input.baseWhere.text})`;
+    let text = `SELECT f.id, f.hash, f.mtime FROM File f WHERE (${input.baseWhere.text})`;
     const params: unknown[] = [...input.baseWhere.params];
     if (curMtime !== null && curId !== null) {
       text += backward ? ` AND (f.mtime, f.id) > (?, ?)` : ` AND (f.mtime, f.id) < (?, ?)`;
@@ -307,24 +354,25 @@ async function executeDateStreamedColorList(input: {
       : ` ORDER BY f.mtime DESC, f.id DESC LIMIT ?`;
     params.push(CHUNK);
 
-    const rows = await db.$queryRawUnsafe<{ id: string; mtime: number | bigint | Date }[]>(text, ...params);
+    const rows = await db.$queryRawUnsafe<{ id: number | bigint; hash: string; mtime: number | bigint | Date }[]>(text, ...params);
     if (rows.length === 0) break;
     for (const r of rows) {
-      if (!matches(r.id)) continue;
-      collected.push({ id: r.id, mtime: toMs(r.mtime) });
+      const iid = Number(r.id);
+      if (!matches(iid)) continue;
+      collected.push({ id: iid, hash: r.hash, mtime: toMs(r.mtime) });
       if (collected.length >= need) break;
     }
     if (collected.length >= need || rows.length < CHUNK) break;
     const last = rows[rows.length - 1]!;
     curMtime = toMs(last.mtime);
-    curId = last.id;
+    curId = Number(last.id);
   }
 
   const hasMore = collected.length > input.limit;
   const page = collected.slice(0, input.limit);
   if (backward) page.reverse();
 
-  const items = await listByOrderedIds(page.map((r) => r.id));
+  const items = await listByOrderedIds(page.map((r) => r.hash));
 
   let nextCursor: string | null = null;
   if (!backward && hasMore && page.length > 0) {
@@ -339,7 +387,7 @@ async function executeDateStreamedColorList(input: {
     let checkId = first.id;
     let hasNewer = false;
     for (;;) {
-      const rows = await db.$queryRawUnsafe<{ id: string; mtime: number | bigint | Date }[]>(
+      const rows = await db.$queryRawUnsafe<{ id: number | bigint; mtime: number | bigint | Date }[]>(
         `SELECT f.id, f.mtime FROM File f WHERE (${input.baseWhere.text}) AND (f.mtime, f.id) > (?, ?)
          ORDER BY f.mtime ASC, f.id ASC LIMIT ?`,
         ...input.baseWhere.params,
@@ -348,14 +396,14 @@ async function executeDateStreamedColorList(input: {
         CHUNK,
       );
       if (rows.length === 0) break;
-      if (rows.some((r) => matches(r.id))) {
+      if (rows.some((r) => matches(Number(r.id)))) {
         hasNewer = true;
         break;
       }
       if (rows.length < CHUNK) break;
       const last = rows[rows.length - 1]!;
       checkM = toMs(last.mtime);
-      checkId = last.id;
+      checkId = Number(last.id);
     }
     if (hasNewer) prevCursor = `^${first.mtime}|${first.id}`;
   }
@@ -373,11 +421,11 @@ async function executeColorFilteredList(input: {
   clusterId?: number;
 }): Promise<ListResult> {
   const colorMatch = await matchColorsInMemory(input.colorFilter);
-  if (colorMatch.mode === "include" && colorMatch.ids.length === 0) {
+  if (colorMatch.mode === "include" && colorMatch.intIds.length === 0) {
     return { items: [], nextCursor: null, prevCursor: null };
   }
   const baseWhere = input.nonColorWhere ?? VISIBLE_SQL;
-  if (colorMatch.mode === "exclude" && colorMatch.ids.length === 0) {
+  if (colorMatch.mode === "exclude" && colorMatch.intIds.length === 0) {
     return executeSqlList({
       where: baseWhere,
       sort: input.sort,
@@ -387,19 +435,19 @@ async function executeColorFilteredList(input: {
     });
   }
   if (
-    colorMatch.ids.length > COLOR_JSON_IN_LIMIT &&
+    colorMatch.intIds.length > COLOR_JSON_IN_LIMIT &&
     (input.sort === "date" || (input.sort === "similarity" && !(input.clusterId && input.clusterId > 0)))
   ) {
     return executeDateStreamedColorList({
       baseWhere,
       mode: colorMatch.mode,
-      idSet: new Set(colorMatch.ids),
+      intIdSet: new Set(colorMatch.intIds),
       cursor: input.cursor,
       limit: input.limit,
     });
   }
   return executeSqlList({
-    where: combineColorJsonWhere(baseWhere, colorMatch.mode, colorMatch.ids),
+    where: combineColorJsonWhere(baseWhere, colorMatch.mode, colorMatch.intIds),
     sort: input.sort,
     cursor: input.cursor,
     limit: input.limit,
@@ -420,27 +468,14 @@ async function executeSqlList(input: {
   const backward = cursor?.startsWith("^") ?? false;
   const seek = cursor?.startsWith("!") ?? false;
   const q = buildListQuery(input);
-  const rawRows = await db.$queryRawUnsafe<
-    (FileSummary & { mtime?: number | bigint | Date })[]
-  >(q.text, ...q.params);
+  const rawRows = await db.$queryRawUnsafe<RawSummaryRow[]>(q.text, ...q.params);
 
   // backward pages are fetched ASC (nearest newer first) then flipped to DESC
   const hasMore = rawRows.length > limit;
   // Drop the lookahead BEFORE reversing; otherwise every backward page skips a file.
   const page = rawRows.slice(0, limit);
   if (backward) page.reverse();
-  const items: FileSummary[] = await attachTags(
-    page.map((r) => ({
-      id: r.id,
-      mediaType: r.mediaType,
-      width: r.width,
-      height: r.height,
-      duration: r.duration,
-      mtime: toMs(r.mtime),
-      favorite: Boolean(r.favorite),
-      animated: Boolean(r.animated),
-    })),
-  );
+  const items: FileSummary[] = await attachTags(page.map(toSummaryPair));
 
   // nextCursor (older) only for forward pages; a backward page's "more" is newer
   let nextCursor: string | null = null;
@@ -449,7 +484,7 @@ async function executeSqlList(input: {
       input.sort,
       items,
       cursor,
-      page.map((r) => ({ mtime: new Date(toMs(r.mtime)) })),
+      page.map((r) => ({ mtime: new Date(toMs(r.mtime)), _intId: Number(r._intId) })),
       input.clusterId,
       !!input.colorRank,
     );
@@ -460,8 +495,9 @@ async function executeSqlList(input: {
   if ((backward || seek) && input.sort === "date" && page.length > 0) {
     const first = page[0]!;
     const firstMs = toMs(first.mtime);
-    if (await existsNewer(input.where, firstMs, first.id)) {
-      prevCursor = `^${firstMs}|${first.id}`;
+    const firstIntId = Number(first._intId);
+    if (await existsNewer(input.where, firstMs, firstIntId)) {
+      prevCursor = `^${firstMs}|${firstIntId}`;
     }
   }
 
@@ -523,48 +559,32 @@ export async function timelineMonth(
 
   if (colorOpts?.colorFilter) {
     const colorMatch = await matchColorsInMemory(colorOpts.colorFilter);
-    if (colorMatch.mode === "include" && colorMatch.ids.length === 0) {
+    if (colorMatch.mode === "include" && colorMatch.intIds.length === 0) {
       return { items: [], nextCursor: null, prevCursor: null };
     }
     const baseWhere = colorOpts.nonColorWhere ?? VISIBLE_SQL;
-    const rows = await db.$queryRawUnsafe<
-      (Omit<FileSummary, "mtime" | "favorite" | "animated"> & { mtime: number | bigint | Date; favorite: number | bigint; animated: number | bigint })[]
-    >(
+    const rows = await db.$queryRawUnsafe<RawSummaryRow[]>(
       `SELECT ${SUMMARY_COLS} FROM File f
        WHERE (${baseWhere.text}) AND f.mtime >= ? AND f.mtime < ?
        ORDER BY f.mtime DESC, f.id DESC`,
       ...baseWhere.params, start.getTime(), end.getTime(),
     );
-    const idSet = colorMatch.ids.length > 0 ? new Set(colorMatch.ids) : null;
+    const idSet = colorMatch.intIds.length > 0 ? new Set(colorMatch.intIds) : null;
     const filtered = idSet
-      ? rows.filter((r) => (colorMatch.mode === "include" ? idSet.has(r.id) : !idSet.has(r.id)))
+      ? rows.filter((r) => (colorMatch.mode === "include" ? idSet.has(Number(r._intId)) : !idSet.has(Number(r._intId))))
       : rows;
-    const items = await attachTags(
-      filtered.map((r) => ({
-        ...r,
-        mtime: toMs(r.mtime),
-        favorite: Boolean(r.favorite),
-        animated: Boolean(r.animated),
-      })),
-    );
+    const items = await attachTags(filtered.map(toSummaryPair));
     return { items, nextCursor: null, prevCursor: null };
   }
 
-  const rows = await db.$queryRawUnsafe<(Omit<FileSummary, "mtime" | "favorite" | "animated"> & { mtime: number | bigint | Date; favorite: number | bigint; animated: number | bigint })[]>(
+  const rows = await db.$queryRawUnsafe<RawSummaryRow[]>(
     `SELECT ${SUMMARY_COLS} FROM File f
      WHERE (${where?.text ?? "1=1"}) AND f.mtime >= ? AND f.mtime < ?
      ORDER BY f.mtime DESC, f.id DESC`,
     ...(where?.params ?? []), start.getTime(), end.getTime(),
   );
   // ponytail: whole-month metadata, like Immich; page within a month if a single month exhausts memory.
-  const items = await attachTags(
-    rows.map((r) => ({
-      ...r,
-      mtime: r.mtime instanceof Date ? r.mtime.getTime() : Number(r.mtime),
-      favorite: Boolean(r.favorite),
-      animated: Boolean(r.animated),
-    })),
-  );
+  const items = await attachTags(rows.map(toSummaryPair));
   return {
     items,
     nextCursor: null, prevCursor: null,
@@ -584,12 +604,12 @@ export async function timelineBuckets(
 ): Promise<TimelineBucket[]> {
   if (colorOpts?.colorFilter) {
     const colorMatch = await matchColorsInMemory(colorOpts.colorFilter);
-    if (colorMatch.mode === "include" && colorMatch.ids.length === 0) return [];
+    if (colorMatch.mode === "include" && colorMatch.intIds.length === 0) return [];
     const baseWhere = colorOpts.nonColorWhere ?? VISIBLE_SQL;
-    if (colorMatch.mode === "exclude" && colorMatch.ids.length === 0) {
+    if (colorMatch.mode === "exclude" && colorMatch.intIds.length === 0) {
       return timelineBuckets(baseWhere, roots);
     }
-    if (colorMatch.ids.length > COLOR_JSON_IN_LIMIT && colorOpts.nonColorWhere) {
+    if (colorMatch.intIds.length > COLOR_JSON_IN_LIMIT && colorOpts.nonColorWhere) {
       // Selective non-color filter + broad color match: probe non-color rows and bucket in RAM.
       const clauses = [baseWhere.text];
       const params: unknown[] = [...baseWhere.params];
@@ -598,16 +618,17 @@ export async function timelineBuckets(
         clauses.push(libraries.text);
         params.push(...libraries.params);
       }
-      const probe = await db.$queryRawUnsafe<{ id: string; mtime: number | bigint | Date }[]>(
+      const probe = await db.$queryRawUnsafe<{ id: number | bigint; mtime: number | bigint | Date }[]>(
         `SELECT f.id, f.mtime FROM File f WHERE ${clauses.join(" AND ")} LIMIT ?`,
         ...params,
         COLOR_PREFILTER_LIMIT + 1,
       );
       if (probe.length <= COLOR_PREFILTER_LIMIT) {
-        const idSet = new Set(colorMatch.ids);
+        const idSet = new Set(colorMatch.intIds);
         const byMonth = new Map<string, TimelineBucket>();
         for (const r of probe) {
-          if (colorMatch.mode === "include" ? !idSet.has(r.id) : idSet.has(r.id)) continue;
+          const iid = Number(r.id);
+          if (colorMatch.mode === "include" ? !idSet.has(iid) : idSet.has(iid)) continue;
           const ms = toMs(r.mtime);
           const d = new Date(ms);
           const year = d.getFullYear();
@@ -625,7 +646,7 @@ export async function timelineBuckets(
         return [...byMonth.values()].sort((a, b) => b.maxMtime - a.maxMtime);
       }
     }
-    return timelineBuckets(combineColorJsonWhere(baseWhere, colorMatch.mode, colorMatch.ids), roots);
+    return timelineBuckets(combineColorJsonWhere(baseWhere, colorMatch.mode, colorMatch.intIds), roots);
   }
 
   const clauses = [where?.text ?? "1=1"];
@@ -720,38 +741,29 @@ export function sourceWhere(input: {
 export function idsWhere(ids: string[]): Sql {
   if (ids.length === 0) return { text: "1=0", params: [] };
   return {
-    text: `f.id IN (${ids.map(() => "?").join(",")})`,
+    text: `f.hash IN (${ids.map(() => "?").join(",")})`,
     params: ids,
   };
 }
 
-/** Explicit ordered ids (queue/similar/color): preserve order, one SQL query per 500 IDs + tags. */
+/** Explicit ordered ids (queue/similar/color): preserve order, one SQL query per 500 hashes + tags. */
 export async function listByOrderedIds(ids: string[]): Promise<FileSummary[]> {
   if (ids.length === 0) return [];
   const CHUNK = 500;
-  const byId = new Map<string, FileSummary>();
+  const byHash = new Map<string, { _intId: number; summary: FileSummary }>();
   for (let i = 0; i < ids.length; i += CHUNK) {
     const slice = ids.slice(i, i + CHUNK);
-    const rows = await db.$queryRawUnsafe<
-      (Omit<FileSummary, "mtime" | "favorite" | "animated"> & { mtime: number | bigint | Date; favorite: number | bigint; animated: number | bigint })[]
-    >(
-      `SELECT ${SUMMARY_COLS} FROM File f WHERE f.id IN (${slice.map(() => "?").join(",")})`,
+    const rows = await db.$queryRawUnsafe<RawSummaryRow[]>(
+      `SELECT ${SUMMARY_COLS} FROM File f WHERE f.hash IN (${slice.map(() => "?").join(",")})`,
       ...slice,
     );
     for (const r of rows) {
-      byId.set(r.id, {
-        id: r.id,
-        mediaType: r.mediaType,
-        width: r.width,
-        height: r.height,
-        duration: r.duration,
-        mtime: r.mtime instanceof Date ? r.mtime.getTime() : Number(r.mtime),
-        favorite: Boolean(r.favorite),
-        animated: Boolean(r.animated),
-      });
+      byHash.set(r.id, toSummaryPair(r));
     }
   }
-  return attachTags(ids.map((id) => byId.get(id)).filter((r): r is FileSummary => r !== undefined));
+  return attachTags(
+    ids.map((h) => byHash.get(h)).filter((r): r is { _intId: number; summary: FileSummary } => r !== undefined),
+  );
 }
 
 /** Distinct canonical file extensions present in the configured libraries

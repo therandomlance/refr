@@ -14,7 +14,7 @@ const createPrismaClient = () => {
   void client.$queryRawUnsafe("PRAGMA busy_timeout=30000").catch(() => undefined);
   void client.$queryRawUnsafe("PRAGMA cache_size=-65536").catch(() => undefined);
   void client.$queryRawUnsafe("PRAGMA temp_store=MEMORY").catch(() => undefined);
-  void client.$queryRawUnsafe("PRAGMA mmap_size=268435456").catch(() => undefined);
+  void client.$queryRawUnsafe("PRAGMA mmap_size=536870912").catch(() => undefined);
   return client;
 };
 

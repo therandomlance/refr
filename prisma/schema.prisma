@@ -11,20 +11,22 @@ datasource db {
 }
 
 model File {
-    id        String    @id // sha256 hex
+    id        Int       @id @default(autoincrement()) // internal SQLite INTEGER PRIMARY KEY (rowid alias)
+    hash      String    @unique // sha256 hex (external content identity)
     size      BigInt
     mtime     DateTime // from best-known path; grouping/sorting key
     width     Int?
     height    Int?
     duration  Float? // seconds, video only
     mediaType String // "image" | "video"
+    ext       String? // canonical lowercase extension ('jpg', 'png', 'gif', 'mp4', ...), denormalized from FilePath
     addedAt   DateTime  @default(now())
     paths     FilePath[]
     tags      FileTag[]
     embedding      FileEmbedding?
     denials        SuggestionDenial[]
     meta           FileMeta?
-    colors         FileColor[]
+    colors         FileColor?
     visualClusters VisualClusterMember[]
 
     @@index([mtime, id]) // keyset pagination for default sort
@@ -34,7 +36,7 @@ model File {
 model FilePath {
     id     Int      @id @default(autoincrement())
     path   String   @unique
-    fileId String
+    fileId Int
     size   BigInt // stat at scan time — drift detection
     mtime  DateTime // stat at scan time — drift detection
     file   File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
@@ -44,17 +46,15 @@ model FilePath {
 }
 
 model Tag {
-    id    Int        @id @default(autoincrement())
-    name  String     @unique
-    files FileTag[]
-    vector TagVector?
+    id          Int             @id @default(autoincrement())
+    name        String          @unique
+    files       FileTag[]
+    vector      TagVector?
     classifiers TagClassifier[]
-
-    @@index([name])
 }
 
 model FileTag {
-    fileId String
+    fileId Int
     tagId  Int
     file   File @relation(fields: [fileId], references: [id], onDelete: Cascade)
     tag    Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
@@ -64,8 +64,9 @@ model FileTag {
 }
 
 model FileEmbedding {
-    fileId    String   @id
-    vector    Bytes // 768 x float32 LE, L2-normalized
+    fileId    Int      @id
+    vector    Bytes // L2-normalized embedding: fmt=1 -> float16 LE (2B/dim), fmt=0 -> float32 LE (4B/dim)
+    fmt       Int      @default(1) // 0 = float32, 1 = float16
     model     String
     updatedAt DateTime @updatedAt
     file      File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
@@ -106,36 +107,33 @@ model Meta {
 
 model SuggestionDenial {
     tagName String
-    fileId  String
+    fileId  Int
     file    File   @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
     @@id([tagName, fileId])
-    @@index([tagName])
 }
 
 /// Per-file user data + derived extras, 1:1 with File, created lazily (upsert).
-/// A separate table rather than File columns: CREATE TABLE IF NOT EXISTS stays
-/// idempotent with the boot fallback in instrumentation-node.ts; ALTER ADD COLUMN isn't.
+/// Partial indexes created in SQL migration & boot fallback:
+///   FileMeta_favorite_partial_idx    ON FileMeta(fileId) WHERE favorite = 1
+///   FileMeta_duplicateOf_partial_idx ON FileMeta(fileId) WHERE duplicateOf IS NOT NULL
 model FileMeta {
-    fileId      String    @id
+    fileId      Int       @id
     favorite    Boolean   @default(false)
     dhash       BigInt? // 64-bit difference hash of the thumbnail (duplicates.ts)
-    duplicateOf String? // set = hidden near-duplicate of this keeper fileId
+    duplicateOf Int? // set = hidden near-duplicate of this keeper File.id
     source      String? // origin URL
     note        String? // markdown note
     takenAt     DateTime? // EXIF DateTimeOriginal
     camera      String? // EXIF Make + Model
     exifChecked Boolean   @default(false) // probed for EXIF (backfill runs once per file)
     file        File      @relation(fields: [fileId], references: [id], onDelete: Cascade)
-
-    @@index([favorite, fileId])
-    @@index([duplicateOf, dhash, fileId])
 }
 
-/// "Not duplicates" decisions from the duplicate finder; a < b.
+/// "Not duplicates" decisions from the duplicate finder; a < b (File.id ints).
 model DuplicateDismissal {
-    a String
-    b String
+    a Int
+    b Int
 
     @@id([a, b])
 }
@@ -149,7 +147,7 @@ model VisualCluster {
     size        Int
     label       String // auto-detected tag label, or "" when untagged
     topTagsJson String // JSON array of { tag, count, share }
-    previewJson String // JSON array of up to 4 representative fileIds
+    previewJson String // JSON array of up to 4 representative file hashes
     members     VisualClusterMember[]
 
     @@index([level, size])
@@ -159,7 +157,7 @@ model VisualCluster {
 /// Ordered membership of a File inside a VisualCluster (rank 0 = closest to centroid).
 model VisualClusterMember {
     clusterId Int
-    fileId    String
+    fileId    Int
     rank      Int
     cluster   VisualCluster @relation(fields: [clusterId], references: [id], onDelete: Cascade)
     file      File          @relation(fields: [fileId], references: [id], onDelete: Cascade)
@@ -169,18 +167,13 @@ model VisualClusterMember {
     @@index([fileId])
 }
 
-/// Dominant perceptual colors per file (up to 5 OKLab swatches extracted from thumbnail).
+/// Dominant perceptual colors per file (1 row per file; up to 5 swatches packed as
+/// 20 bytes each: <float32 L, float32 a, float32 b, float32 weight, uint8 r, uint8 g, uint8 b, uint8 pad>).
 model FileColor {
-    fileId String
-    rank   Int // 0..4 (0 = largest pixel share)
-    hex    String // "#rrggbb"
-    l      Float // OKLab L [0..1]
-    a      Float // OKLab a
-    b      Float // OKLab b
-    weight Float // fraction of pixels in bucket [0..1]
-    file   File   @relation(fields: [fileId], references: [id], onDelete: Cascade)
+    fileId    Int      @id
+    swatches  Bytes
+    updatedAt DateTime @default(now())
+    file      File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
-    @@id([fileId, rank])
-    @@index([l, a, b, fileId])
-    @@index([fileId, l, a, b, weight])
+    @@index([updatedAt])
 }

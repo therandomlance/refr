@@ -68,6 +68,10 @@ export async function runNightlyTasks(): Promise<void> {
   await refreshVisualGroupsAfterScan().catch((e) =>
     console.error("[scheduler] visual groups refresh failed:", e),
   );
+  const { maintainDb } = await import("./dbMigrate");
+  await maintainDb().catch((e) =>
+    console.error("[scheduler] db maintenance failed:", e),
+  );
   if (!get().backup.enabled) return;
   // Wait for any thumbnail catch-up to finish before VACUUM INTO so the backup
   // doesn't contend with catchUpMissingThumbs() on Prisma's single SQLite connection.

@@ -7,7 +7,8 @@ import * as config from "./config";
 import { paths } from "./dataDir";
 import { listJson, readJson, safeName, writeJson } from "./jsonStore";
 import { getRules } from "./tagRules";
-import { makeToken, resolvePathAliases, resolveTagAliases, tokenSchema, tokensToWhere, type Token } from "./search";
+import { resolveTokensWhere } from "./fileQuery";
+import { makeToken, resolvePathAliases, resolveTagAliases, tokenSchema, type Token } from "./search";
 
 /** One row of a template. `images` blocks draw `count` random files matching
  *  `tokens` (canonical search chips; legacy templates have only `tag`, read as
@@ -118,10 +119,10 @@ function blockTokens(block: SessionBlock): Token[] {
 
 async function draw(tokens: Token[], count: number, exclude: Set<string>): Promise<string[]> {
   if (count <= 0) return [];
-  const where = tokensToWhere(tokens); // includes the hidden-duplicate filter
+  const where = await resolveTokensWhere(tokens); // includes the hidden-duplicate filter
   const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-    `SELECT f.id FROM File f
-     WHERE (${where.text}) AND f.id NOT IN (SELECT value FROM json_each(?))
+    `SELECT f.hash AS id FROM File f
+     WHERE (${where.text}) AND f.hash NOT IN (SELECT value FROM json_each(?))
      ORDER BY RANDOM() LIMIT ?`,
     ...where.params, JSON.stringify([...exclude]), count,
   );

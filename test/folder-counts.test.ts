@@ -11,11 +11,13 @@ it("counts distinct files recursively per folder and detects indexed subdirector
     ["fc3", `${root}/top.png`], // direct child file, not a subfolder
     ["fc4", `${root}-sibling/x.png`], // shares the prefix string, not the folder
   ];
-  for (const id of new Set(rows.map(([id]) => id))) {
-    await db.file.upsert({ where: { id }, create: { id, size: 1, mtime: new Date(), mediaType: "image" }, update: {} });
+  const byHash = new Map<string, number>();
+  for (const hash of new Set(rows.map(([h]) => h))) {
+    const f = await db.file.upsert({ where: { hash }, create: { hash, size: 1, mtime: new Date(), mediaType: "image" }, update: {} });
+    byHash.set(hash, f.id);
   }
-  for (const [fileId, path] of rows) {
-    await db.filePath.upsert({ where: { path }, create: { path, fileId, size: 1, mtime: new Date() }, update: {} });
+  for (const [hash, path] of rows) {
+    await db.filePath.upsert({ where: { path }, create: { path, fileId: byHash.get(hash)!, size: 1, mtime: new Date() }, update: {} });
   }
 
   expect(await folderFileCount(root)).toBe(3);

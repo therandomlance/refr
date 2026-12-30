@@ -58,14 +58,17 @@ describe("SQL translation (seeded sqlite)", () => {
     // f4 untagged
   };
 
+  const fileIds = new Map<string, number>();
+
   it("setup", async () => {
-    for (const id of files) {
-      await db.file.create({
-        data: { id, size: 100, mtime: new Date(), mediaType: "image" },
+    for (const hash of files) {
+      const f = await db.file.create({
+        data: { hash, size: 100, mtime: new Date(), mediaType: "image" },
       });
-      for (const tag of tagmap[id] ?? []) {
+      fileIds.set(hash, f.id);
+      for (const tag of tagmap[hash] ?? []) {
         const t = await db.tag.upsert({ where: { name: tag }, create: { name: tag }, update: {} });
-        await db.fileTag.create({ data: { fileId: id, tagId: t.id } });
+        await db.fileTag.create({ data: { fileId: f.id, tagId: t.id } });
       }
     }
   });
@@ -117,10 +120,10 @@ describe("SQL translation (seeded sqlite)", () => {
   });
 
   it("setup paths", async () => {
-    await db.filePath.create({ data: { path: "/refrtest/lib/sub/a.png", fileId: "f1", size: 1, mtime: new Date() } });
-    await db.filePath.create({ data: { path: "/refrtest/lib/b.png", fileId: "f2", size: 1, mtime: new Date() } });
-    await db.filePath.create({ data: { path: "/refrtest/other/c.png", fileId: "f3", size: 1, mtime: new Date() } });
-    await db.filePath.create({ data: { path: "/refrtest/other/d.png", fileId: "f4", size: 1, mtime: new Date() } });
+    await db.filePath.create({ data: { path: "/refrtest/lib/sub/a.png", fileId: fileIds.get("f1")!, size: 1, mtime: new Date() } });
+    await db.filePath.create({ data: { path: "/refrtest/lib/b.png", fileId: fileIds.get("f2")!, size: 1, mtime: new Date() } });
+    await db.filePath.create({ data: { path: "/refrtest/other/c.png", fileId: fileIds.get("f3")!, size: 1, mtime: new Date() } });
+    await db.filePath.create({ data: { path: "/refrtest/other/d.png", fileId: fileIds.get("f4")!, size: 1, mtime: new Date() } });
   });
 
   it("path: keyword filters by library path", async () => {
@@ -180,13 +183,13 @@ describe("metadata + value keywords", () => {
 
   it("setup", async () => {
     for (const f of fixtures) {
-      await db.file.create({
-        data: { id: f.id, size: 1, mtime: f.mtime, addedAt: new Date(f.added), mediaType: f.type, width: f.w, height: f.h },
+      const created = await db.file.create({
+        data: { hash: f.id, size: 1, mtime: f.mtime, addedAt: new Date(f.added), mediaType: f.type, width: f.w, height: f.h },
       });
-      if (f.path) await db.filePath.create({ data: { path: `/refrtest/kw/${f.id}.png`, fileId: f.id, size: 1, mtime: f.mtime } });
+      if (f.path) await db.filePath.create({ data: { path: `/refrtest/kw/${f.id}.png`, fileId: created.id, size: 1, mtime: f.mtime } });
       for (const tag of f.tags) {
         const t = await db.tag.upsert({ where: { name: tag }, create: { name: tag }, update: {} });
-        await db.fileTag.create({ data: { fileId: f.id, tagId: t.id } });
+        await db.fileTag.create({ data: { fileId: created.id, tagId: t.id } });
       }
     }
   });
@@ -195,7 +198,7 @@ describe("metadata + value keywords", () => {
     // scope in SQL, not after paging: broad keywords (`missing`, `tags=0`) match other
     // suites' rows too, which can push these older-dated fixtures off the first page
     const w = tokensToWhere(parseQuery(q));
-    const res = await executeList({ where: { text: `(${w.text}) AND f.id LIKE 'kw%'`, params: w.params }, sort: "date" });
+    const res = await executeList({ where: { text: `(${w.text}) AND f.hash LIKE 'kw%'`, params: w.params }, sort: "date" });
     return res.items.map((i) => i.id).sort();
   }
 
@@ -218,12 +221,12 @@ describe("metadata + value keywords", () => {
     ];
     for (const f of wp) {
       await db.file.create({
-        data: { id: f.id, size: 1, mtime: new Date(2024, 0, 1), mediaType: f.type, width: f.w, height: f.h },
+        data: { hash: f.id, size: 1, mtime: new Date(2024, 0, 1), mediaType: f.type, width: f.w, height: f.h },
       });
     }
     const wpIds = async (q: string) => {
       const w = tokensToWhere(parseQuery(q));
-      const res = await executeList({ where: { text: `(${w.text}) AND f.id LIKE 'wp%'`, params: w.params }, sort: "date" });
+      const res = await executeList({ where: { text: `(${w.text}) AND f.hash LIKE 'wp%'`, params: w.params }, sort: "date" });
       return res.items.map((i) => i.id).sort();
     };
     expect(await wpIds("wallpaper:any")).toEqual(["wp1", "wp2", "wp4"]);
@@ -293,14 +296,14 @@ describe("metadata + value keywords", () => {
     for (const f of fixtures) {
       await db.file.create({
         data: {
-          id: f.id, size: 10, mtime: new Date(2024, 0, 1), mediaType: f.mediaType,
+          hash: f.id, size: 10, mtime: new Date(2024, 0, 1), mediaType: f.mediaType,
           paths: { create: { path: f.path, size: 10, mtime: new Date(2024, 0, 1) } },
         },
       });
     }
     const ftIds = async (q: string) => {
       const w = tokensToWhere(parseQuery(q));
-      const res = await executeList({ where: { text: `(${w.text}) AND f.id LIKE 'ft%'`, params: w.params }, sort: "date" });
+      const res = await executeList({ where: { text: `(${w.text}) AND f.hash LIKE 'ft%'`, params: w.params }, sort: "date" });
       return res.items.map((i) => i.id).sort();
     };
     try {
@@ -317,7 +320,7 @@ describe("metadata + value keywords", () => {
       expect(await ftIds("~filetype:gif ~filetype:mp4")).toEqual(["ft4", "ft5"]);
 
       // `animated` summary flag is true for videos and GIFs, false for static images.
-      const summary = await executeList({ where: { text: `f.id LIKE 'ft%'`, params: [] }, sort: "date" });
+      const summary = await executeList({ where: { text: `f.hash LIKE 'ft%'`, params: [] }, sort: "date" });
       const animatedIds = summary.items.filter((i) => i.animated).map((i) => i.id).sort();
       expect(animatedIds).toEqual(["ft4", "ft5", "ft6"]);
 
@@ -333,7 +336,7 @@ describe("metadata + value keywords", () => {
       ]);
     } finally {
       config.patch({ libraries: prevLibs });
-      await db.file.deleteMany({ where: { id: { in: fixtures.map((f) => f.id) } } });
+      await db.file.deleteMany({ where: { hash: { in: fixtures.map((f) => f.id) } } });
     }
   });
 });

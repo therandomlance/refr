@@ -6,6 +6,7 @@ import { db } from "refr/server/db";
 import { mapConcurrent } from "refr/lib/concurrency";
 import { setTags } from "./tags";
 import { thumbPath } from "./thumbs";
+import { resolveFileId, resolveFileIds } from "./fileIds";
 
 /**
  * Near-duplicate finder. Each image gets a 64-bit difference hash (dHash) of
@@ -74,22 +75,22 @@ export function catchUpDhash(): Promise<void> {
     ) as [{ n: bigint }];
     hashWorker.total = Number(n);
     hashWorker.done = 0;
-    let after = "";
+    let after = 0;
     for (;;) {
-      const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM File f LEFT JOIN FileMeta m ON m.fileId = f.id
+      const rows = await db.$queryRawUnsafe<{ id: number | bigint; hash: string }[]>(
+        `SELECT f.id, f.hash FROM File f LEFT JOIN FileMeta m ON m.fileId = f.id
          WHERE f.mediaType = 'image' AND m.dhash IS NULL AND f.id > ?
          ORDER BY f.id LIMIT 200`,
         after,
       );
       if (rows.length === 0) break;
-      after = rows[rows.length - 1]!.id;
-      const computed = await mapConcurrent(rows, DHASH_CONCURRENCY, async ({ id }) => {
-        const thumb = thumbPath(id);
+      after = Number(rows[rows.length - 1]!.id);
+      const computed = await mapConcurrent(rows, DHASH_CONCURRENCY, async ({ hash }) => {
+        const thumb = thumbPath(hash);
         let res: { fileId: string; hash: bigint } | null = null;
         if (await fsp.access(thumb).then(() => true, () => false)) {
           try {
-            res = { fileId: id, hash: await dhashOf(thumb) };
+            res = { fileId: hash, hash: await dhashOf(thumb) };
           } catch {
             // unreadable thumbnail — leave unhashed
           }
@@ -108,14 +109,20 @@ export function catchUpDhash(): Promise<void> {
 
 export async function storeHashes(entries: readonly { fileId: string; hash: bigint }[]) {
   if (entries.length === 0) return;
+  const idMap = await resolveFileIds(entries.map((e) => e.fileId));
+  const resolved: { intId: number; dhash: bigint }[] = [];
+  for (const e of entries) {
+    const intId = idMap.get(e.fileId);
+    if (intId !== undefined) resolved.push({ intId, dhash: e.hash });
+  }
   const CHUNK = 250;
-  for (let i = 0; i < entries.length; i += CHUNK) {
-    const batch = entries.slice(i, i + CHUNK);
+  for (let i = 0; i < resolved.length; i += CHUNK) {
+    const batch = resolved.slice(i, i + CHUNK);
     const placeholders = batch.map(() => "(?, ?)").join(",");
     await db.$executeRawUnsafe(
       `INSERT INTO FileMeta (fileId, dhash) VALUES ${placeholders}
        ON CONFLICT (fileId) DO UPDATE SET dhash = excluded.dhash`,
-      ...batch.flatMap((e) => [e.fileId, e.hash]),
+      ...batch.flatMap((e) => [e.intId, e.dhash]),
     );
   }
 }
@@ -221,12 +228,24 @@ async function allPairs(): Promise<DuplicatePair[]> {
   if (pairState.pending?.stamp === stamp) return pairState.pending.promise;
   const promise = (async () => {
     const rows = await db.$queryRawUnsafe<{ id: string; dhash: bigint }[]>(
-      `SELECT fileId AS id, dhash FROM FileMeta WHERE dhash IS NOT NULL AND duplicateOf IS NULL`,
+      `SELECT f.hash AS id, m.dhash FROM FileMeta m JOIN File f ON f.id = m.fileId
+       WHERE m.dhash IS NOT NULL AND m.duplicateOf IS NULL`,
     );
-    const dismissed = await db.duplicateDismissal.findMany();
+    const dismissedRows = await db.$queryRawUnsafe<{ a: string; b: string }[]>(
+      `SELECT fa.hash AS a, fb.hash AS b
+       FROM DuplicateDismissal dd
+       JOIN File fa ON fa.id = dd.a
+       JOIN File fb ON fb.id = dd.b`,
+    );
+    const dismissedSet = new Set(
+      dismissedRows.map((d) => {
+        const [lo, hi] = d.a < d.b ? [d.a, d.b] : [d.b, d.a];
+        return `${lo}|${hi}`;
+      }),
+    );
     const pairs = findPairs(
       rows.map((r) => ({ id: r.id, hash: BigInt(r.dhash) })),
-      new Set(dismissed.map((d) => `${d.a}|${d.b}`)),
+      dismissedSet,
     );
     pairState.cache = { stamp, pairs };
     return pairs;
@@ -247,15 +266,15 @@ export async function listPairs(input: { fileId?: string; offset: number; limit:
   const page = pairs.slice(input.offset, input.offset + input.limit);
   const ids = [...new Set(page.flatMap((p) => [p.a, p.b]))];
   const files = await db.file.findMany({
-    where: { id: { in: ids } },
+    where: { hash: { in: ids } },
     select: {
-      id: true, width: true, height: true, size: true, mediaType: true,
+      hash: true, width: true, height: true, size: true, mediaType: true,
       paths: { select: { path: true }, orderBy: { path: "asc" }, take: 1 },
       _count: { select: { tags: true } },
     },
   });
-  const byId = new Map<string, PairFile>(files.map((f) => [f.id, {
-    id: f.id, width: f.width, height: f.height, size: Number(f.size), mediaType: f.mediaType,
+  const byId = new Map<string, PairFile>(files.map((f) => [f.hash, {
+    id: f.hash, width: f.width, height: f.height, size: Number(f.size), mediaType: f.mediaType,
     path: f.paths[0]?.path ?? null, tags: f._count.tags,
   }]));
   return {
@@ -286,19 +305,23 @@ export function resolvePair(keeper: string, copy: string) {
 
 async function resolveNow(keeper: string, copy: string) {
   if (keeper === copy) throw new Error("keeper and copy are the same file");
+  const idMap = await resolveFileIds([keeper, copy]);
+  const keeperId = idMap.get(keeper);
+  const copyId = idMap.get(copy);
+  if (keeperId === undefined || copyId === undefined) throw new Error("file not found");
   const before = await cacheStamp();
   // a hidden keeper becomes visible again below and may gain pairs: rebuild then
-  const keeperHidden = (await db.fileMeta.findUnique({ where: { fileId: keeper }, select: { duplicateOf: true } }))?.duplicateOf != null;
-  const links = await db.fileTag.findMany({ where: { fileId: copy }, include: { tag: true } });
+  const keeperHidden = (await db.fileMeta.findUnique({ where: { fileId: keeperId }, select: { duplicateOf: true } }))?.duplicateOf != null;
+  const links = await db.fileTag.findMany({ where: { fileId: copyId }, include: { tag: true } });
   if (links.length) await setTags([keeper], links.map((l) => l.tag.name), []);
   await db.$transaction(async (tx) => {
     const [k, c] = await Promise.all([
-      tx.fileMeta.findUnique({ where: { fileId: keeper } }),
-      tx.fileMeta.findUnique({ where: { fileId: copy } }),
+      tx.fileMeta.findUnique({ where: { fileId: keeperId } }),
+      tx.fileMeta.findUnique({ where: { fileId: copyId } }),
     ]);
     await tx.fileMeta.upsert({
-      where: { fileId: keeper },
-      create: { fileId: keeper, favorite: c?.favorite ?? false, source: c?.source ?? null, note: c?.note ?? null },
+      where: { fileId: keeperId },
+      create: { fileId: keeperId, favorite: c?.favorite ?? false, source: c?.source ?? null, note: c?.note ?? null },
       update: {
         favorite: (k?.favorite ?? false) || (c?.favorite ?? false),
         source: filled(k?.source) ?? filled(c?.source),
@@ -307,25 +330,32 @@ async function resolveNow(keeper: string, copy: string) {
       },
     });
     await tx.fileMeta.upsert({
-      where: { fileId: copy },
-      create: { fileId: copy, duplicateOf: keeper },
-      update: { duplicateOf: keeper },
+      where: { fileId: copyId },
+      create: { fileId: copyId, duplicateOf: keeperId },
+      update: { duplicateOf: keeperId },
     });
     // copies previously hidden under `copy` now point at the surviving keeper
-    await tx.fileMeta.updateMany({ where: { duplicateOf: copy }, data: { duplicateOf: keeper } });
+    await tx.fileMeta.updateMany({ where: { duplicateOf: copyId }, data: { duplicateOf: keeperId } });
   });
   if (!keeperHidden) await patchCache(before, (p) => p.a === copy || p.b === copy);
 }
 
 export function dismissPair(x: string, y: string) {
-  const [a, b] = [x, y].sort() as [string, string];
+  const [ha, hb] = [x, y].sort() as [string, string];
   return serial(async () => {
+    const idMap = await resolveFileIds([ha, hb]);
+    const ix = idMap.get(ha);
+    const iy = idMap.get(hb);
+    if (ix === undefined || iy === undefined) return;
+    const [a, b] = ix < iy ? [ix, iy] : [iy, ix];
     const before = await cacheStamp();
     await db.duplicateDismissal.upsert({ where: { a_b: { a, b } }, create: { a, b }, update: {} });
-    await patchCache(before, (p) => p.a === a && p.b === b);
+    await patchCache(before, (p) => p.a === ha && p.b === hb);
   });
 }
 
-export async function unhide(fileId: string) {
+export async function unhide(fileHash: string) {
+  const fileId = await resolveFileId(fileHash);
+  if (fileId === null) return;
   await db.fileMeta.updateMany({ where: { fileId }, data: { duplicateOf: null } });
 }

@@ -51,8 +51,10 @@ import {
 const clearRules = () => fs.rmSync(paths.tagRules, { force: true });
 
 const IDS = ["tr1", "tr2", "tr3", "tr4"];
-async function tagsOf(fileId: string): Promise<string[]> {
-  const rows = await db.fileTag.findMany({ where: { fileId }, include: { tag: true } });
+async function tagsOf(fileHash: string): Promise<string[]> {
+  const f = await db.file.findUnique({ where: { hash: fileHash }, select: { id: true } });
+  if (!f) return [];
+  const rows = await db.fileTag.findMany({ where: { fileId: f.id }, include: { tag: true } });
   return rows.map((r) => r.tag.name).sort();
 }
 
@@ -238,7 +240,7 @@ describe("tag rules (pure)", () => {
 describe("tag rules (applied)", () => {
   beforeAll(async () => {
     clearRules();
-    for (const id of IDS) await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    for (const hash of IDS) await db.file.create({ data: { hash, size: 1, mtime: new Date(), mediaType: "image" } });
   });
   afterAll(clearRules);
 
@@ -302,7 +304,7 @@ describe("tag rules (applied)", () => {
     const onTimeline = async () => {
       const where = mainTimelineWhere();
       const rows = await db.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT f.id FROM File f WHERE (${where?.text ?? "1=1"}) AND f.id IN (${IDS.map(() => "?").join(",")}) ORDER BY f.id`,
+        `SELECT f.hash AS id FROM File f WHERE (${where?.text ?? "1=1"}) AND f.hash IN (${IDS.map(() => "?").join(",")}) ORDER BY f.hash`,
         ...(where?.params ?? []), ...IDS,
       );
       return rows.map((r) => r.id);
@@ -421,12 +423,12 @@ describe("tag rules (applied)", () => {
 
   it("enforces hard vs soft exclusivity on setTags, undo, rename/merge, backfill, and maintenance cleanup", async () => {
     const exIds = ["trex1", "trex2", "trex3", "trex4"];
-    for (const id of exIds) {
-      await db.file.create({ data: { id, size: 1, mtime: new Date(), mediaType: "image" } });
+    for (const hash of exIds) {
+      await db.file.create({ data: { hash, size: 1, mtime: new Date(), mediaType: "image" } });
     }
     onTestFinished(async () => {
       clearRules();
-      await db.file.deleteMany({ where: { id: { in: exIds } } });
+      await db.file.deleteMany({ where: { hash: { in: exIds } } });
       await db.tag.deleteMany({ where: { name: { startsWith: "trex" } } });
     });
 

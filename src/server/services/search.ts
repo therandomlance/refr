@@ -1,6 +1,5 @@
 import { z } from "zod";
-import { DUPLICATE_KEYWORD, expandFiletypeExt, parseColorKeyword, parseValueKeyword, type KEYWORD_NAMES } from "refr/lib/keywords";
-import { hexToOklab } from "refr/lib/color";
+import { canonicalFiletypeExt, DUPLICATE_KEYWORD, expandFiletypeExt, parseColorKeyword, parseValueKeyword, type KEYWORD_NAMES } from "refr/lib/keywords";
 import { normalize } from "refr/lib/tag-names";
 import { resolveAlias, type TagRules } from "refr/lib/tag-rules";
 import { resolveAliasedPath } from "refr/lib/timeline";
@@ -272,46 +271,16 @@ function minPaletteMatches(n: number): number {
   return n <= 1 ? 1 : Math.min(n, Math.max(2, Math.ceil(n * 0.5)));
 }
 
-function oklabBoxCond(hex: string, radius: number): Sql {
-  const lab = hexToOklab(hex);
-  if (!lab) return { text: "1=0", params: [] };
-  const r2 = radius * radius;
-  return {
-    text: `fc.l BETWEEN ? AND ? AND fc.a BETWEEN ? AND ? AND fc.b BETWEEN ? AND ? AND ((fc.l - ?) * (fc.l - ?) + (fc.a - ?) * (fc.a - ?) + (fc.b - ?) * (fc.b - ?)) <= ?`,
-    params: [
-      lab.l - radius, lab.l + radius,
-      lab.a - radius, lab.a + radius,
-      lab.b - radius, lab.b + radius,
-      lab.l, lab.l, lab.a, lab.a, lab.b, lab.b,
-      r2,
-    ],
-  };
-}
-
-function colorTokenClause(colors: string[], exact: boolean): Sql {
-  if (colors.length === 1) {
-    const r = exact ? COLOR_RADIUS_EXACT : COLOR_RADIUS_NORMAL;
-    const cond = oklabBoxCond(colors[0]!, r);
-    return {
-      text: `EXISTS (SELECT 1 FROM FileColor fc WHERE fc.fileId = f.id AND ${cond.text})`,
-      params: cond.params,
-    };
+function colorTokenClause(colors: string[], exact: boolean, resolvedIntIds?: number[]): Sql {
+  if (resolvedIntIds) {
+    if (resolvedIntIds.length === 0) return { text: "1=0", params: [] };
+    return { text: `f.id IN (SELECT value FROM json_each(?))`, params: [JSON.stringify(resolvedIntIds)] };
   }
-  // Single-pass scan over covering index FileColor(fileId, l, a, b, weight) in PK order:
-  // avoids N-way UNION ALL + N temp B-tree GROUP BY sorts.
-  const r = exact ? COLOR_RADIUS_EXACT : COLOR_RADIUS_PALETTE;
-  const hitTerms: string[] = [];
-  const params: unknown[] = [];
-  for (const hex of colors) {
-    const cond = oklabBoxCond(hex, r);
-    hitTerms.push(`MAX(CASE WHEN ${cond.text} THEN 1 ELSE 0 END)`);
-    params.push(...cond.params);
-  }
-  params.push(minPaletteMatches(colors.length));
-  return {
-    text: `f.id IN (SELECT fc.fileId FROM FileColor fc GROUP BY fc.fileId HAVING (${hitTerms.join(" + ")}) >= ?)`,
-    params,
-  };
+  // FileColor stores packed binary swatches; callers resolve color: tokens via matchColorsInMemory.
+  // Keep a safe fallback when tokensToWhere is invoked directly without pre-resolved IDs.
+  void colors;
+  void exact;
+  return { text: "1=0", params: [] };
 }
 
 export type ColorGroup = { colors: string[]; radius: number; minMatches: number };
@@ -325,7 +294,8 @@ export type ColorFilter = {
 };
 export type ColorRank = { colors: string[]; radius: number; groups?: ColorGroup[]; filter?: ColorFilter };
 
-function tokenToColorGroup(t: Token): ColorGroup | null {
+/** Convert a single color: token to its ColorGroup spec (exported for mixed OR resolution). */
+export function tokenToColorGroup(t: Token): ColorGroup | null {
   if (t.kind !== "tag" || t.wildcard) return null;
   const parsed = parseColorKeyword(t.tag);
   if (!parsed || parsed.length === 0) return null;
@@ -411,37 +381,10 @@ export function colorRankFromTokens(tokens: Token[]): ColorRank | undefined {
   };
 }
 
-function buildColorRankJoin(rank: ColorRank): Sql {
-  const aggs: string[] = [];
-  const cntTerms: string[] = [];
-  const distTerms: string[] = [];
-  const wTerms: string[] = [];
-  const params: unknown[] = [];
-  for (let i = 0; i < rank.colors.length; i++) {
-    const hex = rank.colors[i]!;
-    const lab = hexToOklab(hex)!;
-    const cond = oklabBoxCond(hex, rank.radius);
-    const distExpr = `((fc.l - ?) * (fc.l - ?) + (fc.a - ?) * (fc.a - ?) + (fc.b - ?) * (fc.b - ?))`;
-    aggs.push(`MIN(CASE WHEN ${cond.text} THEN ${distExpr} END) AS d${i}`);
-    params.push(...cond.params, lab.l, lab.l, lab.a, lab.a, lab.b, lab.b);
-    aggs.push(`MAX(CASE WHEN ${cond.text} THEN fc.weight END) AS w${i}`);
-    params.push(...cond.params);
-    cntTerms.push(`(d${i} IS NOT NULL)`);
-    distTerms.push(`COALESCE(d${i}, 0.0)`);
-    wTerms.push(`COALESCE(w${i}, 0.0)`);
-  }
-  const cnt = `(${cntTerms.join(" + ")})`;
-  const score = `(${cnt} * -1.0 + (${distTerms.join(" + ")}) / ${cnt} - (${wTerms.join(" + ")}) / ${cnt} * 0.02)`;
-  return {
-    text: `JOIN (SELECT agg.fileId, ${score} AS score FROM (SELECT fc.fileId, ${aggs.join(", ")} FROM FileColor fc GROUP BY fc.fileId) agg WHERE ${cnt} > 0) cr ON cr.fileId = f.id`,
-    params,
-  };
-}
-
 /** Value-carrying keywords (`w>2000`, `tags=0`, `added:7d`, `date:2024-03`, `color:#e05a47`) —
  *  grammar in parseValueKeyword (lib, client-safe). `=` exact tightens `color:` radius;
  *  negation is applied by the caller. Dates are epoch ms. */
-function valueKeywordClause(t: Token): Sql | null {
+function valueKeywordClause(t: Token, resolvedColors?: ReadonlyMap<Token, number[]>): Sql | null {
   if (t.wildcard) return null;
   const k = parseValueKeyword(t.tag);
   if (!k) return null;
@@ -466,9 +409,18 @@ function valueKeywordClause(t: Token): Sql | null {
         params: ["%" + escapeLike(k.text) + "%"],
       };
     case "color":
-      return colorTokenClause(k.colors, t.exact);
+      return colorTokenClause(k.colors, t.exact, resolvedColors?.get(t));
     case "filetype": {
-      const exts = expandFiletypeExt(k.ext, t.exact);
+      if (!t.exact) {
+        const canonical = canonicalFiletypeExt(k.ext);
+        const exts = expandFiletypeExt(k.ext, false);
+        const conds = exts.map(() => `lower(fp.path) LIKE ? ESCAPE '\\'`).join(" OR ");
+        return {
+          text: `((f.ext IS NOT NULL AND f.ext = ?) OR (f.ext IS NULL AND EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id AND (${conds}))))`,
+          params: [canonical, ...exts.map((ext) => `%.${ext}`)],
+        };
+      }
+      const exts = expandFiletypeExt(k.ext, true);
       const conds = exts.map(() => `lower(fp.path) LIKE ? ESCAPE '\\'`).join(" OR ");
       return {
         text: `EXISTS (SELECT 1 FROM FilePath fp WHERE fp.fileId = f.id AND (${conds}))`,
@@ -480,7 +432,7 @@ function valueKeywordClause(t: Token): Sql | null {
 
 export const KEYWORDS: Record<string, () => Sql> = KEYWORD_SQL;
 
-function tokenClause(t: Token, model?: string): Sql {
+function tokenClause(t: Token, model?: string, resolvedColors?: ReadonlyMap<Token, number[]>): Sql {
   if (t.kind === "cluster") {
     if (t.tag === "unclustered" || t.tag === "-1") {
       const embedFilter = model
@@ -509,7 +461,7 @@ function tokenClause(t: Token, model?: string): Sql {
   }
   const pc = pathClause(t);
   if (pc) return pc;
-  const vc = valueKeywordClause(t);
+  const vc = valueKeywordClause(t, resolvedColors);
   if (vc) return t.negate ? { text: `NOT (${vc.text})`, params: vc.params } : vc;
   const kw = KEYWORDS[t.tag];
   if (kw && !t.exact && !t.wildcard) {
@@ -523,7 +475,10 @@ function tokenClause(t: Token, model?: string): Sql {
  * Translate tag & visual-group tokens to a WHERE clause (without leading WHERE).
  * AND for plain terms, one OR group for all ~terms, NOT for -terms.
  */
-export function tokensToWhere(tokens: Token[], opts?: { model?: string }): Sql {
+export function tokensToWhere(
+  tokens: Token[],
+  opts?: { model?: string; resolvedColors?: ReadonlyMap<Token, number[]> },
+): Sql {
   const filterTokens = tokens.filter((t) => t.kind === "tag" || t.kind === "cluster");
   const clauses: string[] = [];
   const params: unknown[] = [];
@@ -533,12 +488,12 @@ export function tokensToWhere(tokens: Token[], opts?: { model?: string }): Sql {
   const ors = filterTokens.filter((t) => !t.negate && t.or);
 
   for (const t of [...positive, ...negated]) {
-    const c = tokenClause(t, opts?.model);
+    const c = tokenClause(t, opts?.model, opts?.resolvedColors);
     clauses.push(c.text);
     params.push(...c.params);
   }
   if (ors.length > 0) {
-    const parts = ors.map((t) => tokenClause(t, opts?.model));
+    const parts = ors.map((t) => tokenClause(t, opts?.model, opts?.resolvedColors));
     clauses.push("(" + parts.map((p) => p.text).join(" OR ") + ")");
     params.push(...parts.flatMap((p) => p.params));
   }
@@ -584,9 +539,9 @@ export type ListResult = {
   prevCursor?: string | null;
 };
 
-export const SUMMARY_COLS = `f.id, f.mediaType, f.width, f.height, f.duration, f.mtime,
+export const SUMMARY_COLS = `f.id AS _intId, f.hash AS id, f.mediaType, f.width, f.height, f.duration, f.mtime,
   EXISTS (SELECT 1 FROM FileMeta m WHERE m.fileId = f.id AND m.favorite = 1) AS favorite,
-  (f.mediaType = 'video' OR EXISTS (SELECT 1 FROM FilePath p WHERE p.fileId = f.id AND lower(p.path) LIKE '%.gif')) AS animated`;
+  (f.mediaType = 'video' OR f.ext = 'gif' OR (f.ext IS NULL AND EXISTS (SELECT 1 FROM FilePath p WHERE p.fileId = f.id AND lower(p.path) LIKE '%.gif'))) AS animated`;
 
 /**
  * Build the shared list query (§9.4). Keyset for date, offset for name/size,
@@ -610,20 +565,6 @@ export function buildListQuery(input: ListInput): Sql {
     };
   }
 
-  if (input.sort === "similarity" && input.colorRank && input.colorRank.colors.length > 0) {
-    const rawOffset = input.cursor ? Number(input.cursor) : 0;
-    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
-    const join = buildColorRankJoin(input.colorRank);
-    return {
-      text: `SELECT ${SUMMARY_COLS} FROM File f
-             ${join.text}
-             WHERE ${where}
-             ORDER BY cr.score ASC, f.id ASC
-             LIMIT ? OFFSET ?`,
-      params: [...join.params, ...params, limit + 1, offset],
-    };
-  }
-
   if (input.sort === "date" || input.sort === "similarity") {
     // cursor prefixes: plain = older (forward page), "!" = seek anchor,
     // "^" = newer (backward page, used when scrolling up)
@@ -632,11 +573,21 @@ export function buildListQuery(input: ListInput): Sql {
     const raw = cursor ? cursor.replace(/^[!^]/, "") : null;
     let text = `SELECT ${SUMMARY_COLS} FROM File f WHERE ${where}`;
     if (raw) {
-      const [mtime, id] = raw.split("|");
-      text += backward
-        ? ` AND (f.mtime, f.id) > (?, ?)`
-        : ` AND (f.mtime, f.id) < (?, ?)`;
-      params.push(Number(mtime), id);
+      const [mtime, idPart] = raw.split("|");
+      if (!idPart) {
+        // Empty tie-breaker ("!<mtime>|"): 0 < every positive integer File.id
+        text += backward ? ` AND (f.mtime, f.id) > (?, 0)` : ` AND (f.mtime, f.id) < (?, 0)`;
+        params.push(Number(mtime));
+      } else if (/^\d+$/.test(idPart)) {
+        text += backward ? ` AND (f.mtime, f.id) > (?, ?)` : ` AND (f.mtime, f.id) < (?, ?)`;
+        params.push(Number(mtime), Number(idPart));
+      } else {
+        // Hash tie-breaker (e.g. seek cursor "!<mtime>|<hash>"): resolve via File_hash_key
+        text += backward
+          ? ` AND (f.mtime, f.id) > (?, COALESCE((SELECT id FROM File WHERE hash = ?), 0))`
+          : ` AND (f.mtime, f.id) < (?, COALESCE((SELECT id FROM File WHERE hash = ?), 0))`;
+        params.push(Number(mtime), idPart);
+      }
     }
     text += backward
       ? ` ORDER BY f.mtime ASC, f.id ASC LIMIT ?`
@@ -676,7 +627,7 @@ export function nextCursorFor(
   sort: Sort,
   items: FileSummary[],
   prevCursor: string | null | undefined,
-  rawRows: { mtime?: Date }[],
+  rawRows: { mtime?: Date; _intId?: number }[],
   clusterId?: number,
   hasColorRank?: boolean,
 ): string | null {
@@ -687,7 +638,7 @@ export function nextCursorFor(
   }
   if (sort === "date" || sort === "similarity") {
     const last = rawRows[rawRows.length - 1];
-    const lastId = items[items.length - 1]!.id;
+    const lastId = last?._intId !== undefined ? String(last._intId) : items[items.length - 1]!.id;
     if (!last?.mtime) return null;
     return `${last.mtime.getTime()}|${lastId}`;
   }

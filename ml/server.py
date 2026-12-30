@@ -122,13 +122,13 @@ class KnnCache:
         n = len(self.ids)
         dim = self.matrix.shape[1]
         delta = conn.execute(
-            "SELECT fileId, vector FROM FileEmbedding WHERE model = ? AND updatedAt >= ? ORDER BY fileId",
+            "SELECT f.hash, fe.vector, fe.fmt FROM FileEmbedding fe JOIN File f ON f.id = fe.fileId WHERE fe.model = ? AND fe.updatedAt >= ? ORDER BY fe.fileId",
             (MODEL_ID, self.db_stamp[1]),
         ).fetchall()
         add_ids = []
         add_vecs = []
-        for fid, blob in delta:
-            v = np.frombuffer(blob, dtype="<f4")
+        for fid, blob, fmt in delta:
+            v = np.frombuffer(blob, dtype="<f2" if fmt == 1 else "<f4").astype(np.float32, copy=False)
             if v.shape[0] != dim:
                 return False
             existing = self.index.get(fid)
@@ -186,15 +186,16 @@ class KnnCache:
                 if self._try_incremental_append(conn, db_stamp):
                     return
                 rows = conn.execute(
-                    "SELECT fileId, vector FROM FileEmbedding WHERE model = ?",
+                    "SELECT f.hash, fe.vector, fe.fmt FROM FileEmbedding fe JOIN File f ON f.id = fe.fileId WHERE fe.model = ?",
                     (MODEL_ID,),
                 ).fetchall()
                 ids = [r[0] for r in rows]
                 if rows:
-                    dim = len(rows[0][1]) // 4
+                    first_fmt = rows[0][2]
+                    dim = len(rows[0][1]) // (2 if first_fmt == 1 else 4)
                     buf = np.empty((len(rows) + 1024, dim), dtype=np.float32)
-                    for i, r in enumerate(rows):
-                        buf[i] = np.frombuffer(r[1], dtype="<f4")
+                    for i, (_, blob, fmt) in enumerate(rows):
+                        buf[i] = np.frombuffer(blob, dtype="<f2" if fmt == 1 else "<f4")
                     mat = buf[: len(rows)]
                 else:
                     buf = None
@@ -221,7 +222,9 @@ def tag_file_ids(tag):
         esc = tag.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pat = esc.rstrip("/") + "/%"
         rows = conn.execute(
-            """SELECT DISTINCT ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+            """SELECT DISTINCT f.hash FROM FileTag ft
+               JOIN Tag t ON t.id = ft.tagId
+               JOIN File f ON f.id = ft.fileId
                WHERE t.name = ? OR t.name LIKE ? ESCAPE '\\'""",
             (tag, pat),
         ).fetchall()
@@ -286,7 +289,9 @@ class Membership:
     def _hidden_duplicate_ids(self, conn):
         try:
             return tuple(
-                r[0] for r in conn.execute("SELECT fileId FROM FileMeta WHERE duplicateOf IS NOT NULL ORDER BY fileId")
+                r[0] for r in conn.execute(
+                    "SELECT f.hash FROM FileMeta m JOIN File f ON f.id = m.fileId WHERE m.duplicateOf IS NOT NULL ORDER BY m.fileId"
+                )
             )
         except sqlite3.OperationalError:
             return ()
@@ -306,7 +311,9 @@ class Membership:
                 hidden_set = set(hidden_ids)
                 acc = {}
                 direct_acc = {}
-                for name, fid in conn.execute("SELECT t.name, ft.fileId FROM FileTag ft JOIN Tag t ON t.id = ft.tagId"):
+                for name, fid in conn.execute(
+                    "SELECT t.name, f.hash FROM FileTag ft JOIN Tag t ON t.id = ft.tagId JOIN File f ON f.id = ft.fileId"
+                ):
                     if fid in hidden_set:
                         continue
                     r = index.get(fid)
