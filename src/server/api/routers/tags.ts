@@ -45,6 +45,12 @@ export const tagsRouter = createTRPCRouter({
     .input(z.object({ fileIds: z.array(z.string()).min(1) }))
     .query(({ input }) => tags.forFiles(input.fileIds)),
 
+  /** POST-backed tally of direct tag instances across a selection, sorted by count desc.
+   *  Uses mutation (HTTP POST) so chunked bulk selections stay off GET URL length limits. */
+  countsForFiles: protectedProcedure
+    .input(z.object({ fileIds: z.array(z.string()).min(1) }))
+    .mutation(({ input }) => tags.countsForFiles(input.fileIds)),
+
   countRedundantParents: protectedProcedure.query(() => tags.countRedundantParentTags()),
 
   clearRedundantParents: protectedProcedure.mutation(() => tags.clearRedundantParentTags()),

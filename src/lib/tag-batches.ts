@@ -12,6 +12,8 @@ export const TAG_UNDO_CHUNK_MAX_BYTES = 256 * 1024;
 
 export type TagUndoChange = { fileId: string; before: string[]; after: string[] };
 
+export type TagCount = { name: string; count: number };
+
 export type ChunkProgress = {
   processed: number;
   total: number;
@@ -180,4 +182,58 @@ export function createChunkedTagUndoRunner<TChange extends TagUndoChange>(
 
     return { undone, chunkCount: chunks.length };
   };
+}
+
+/** Sort tag tallies by count descending, breaking ties alphabetically by tag name. */
+export function sortTagCounts(counts: Iterable<[string, number]>): TagCount[] {
+  const out: TagCount[] = [];
+  for (const [name, count] of counts) {
+    if (count > 0) out.push({ name, count });
+  }
+  return out.sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** Tally direct tag occurrences sequentially across bounded `fileIds` chunks
+ *  (reusing `TAG_EDIT_CHUNK_SIZE`), merging counts and sorting by count descending. */
+export async function runChunkedTagCounts(opts: {
+  fileIds: readonly string[];
+  chunkSize?: number;
+  signal?: AbortSignal;
+  executeChunk: (chunkFileIds: string[]) => Promise<readonly TagCount[]>;
+  onStart?: (progress: ChunkProgress) => void;
+  onChunkDone?: (merged: TagCount[], progress: ChunkProgress) => void;
+}): Promise<{ counts: TagCount[]; total: number; processed: number; chunkCount: number; aborted: boolean }> {
+  const chunks = chunkTagFileIds(opts.fileIds, opts.chunkSize);
+  const total = chunks.reduce((sum, c) => sum + c.length, 0);
+  if (chunks.length === 0) {
+    return { counts: [], total: 0, processed: 0, chunkCount: 0, aborted: false };
+  }
+
+  opts.onStart?.({ processed: 0, total, chunkIndex: 0, chunkCount: chunks.length });
+
+  const totals = new Map<string, number>();
+  let processed = 0;
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (opts.signal?.aborted) {
+      return { counts: sortTagCounts(totals), total, processed, chunkCount: chunks.length, aborted: true };
+    }
+    const chunk = chunks[i]!;
+    const chunkCounts = await opts.executeChunk(chunk);
+    if (opts.signal?.aborted) {
+      return { counts: sortTagCounts(totals), total, processed, chunkCount: chunks.length, aborted: true };
+    }
+    processed += chunk.length;
+    for (const { name, count } of chunkCounts) {
+      if (count > 0) totals.set(name, (totals.get(name) ?? 0) + count);
+    }
+    opts.onChunkDone?.(sortTagCounts(totals), {
+      processed,
+      total,
+      chunkIndex: i + 1,
+      chunkCount: chunks.length,
+    });
+  }
+
+  return { counts: sortTagCounts(totals), total, processed, chunkCount: chunks.length, aborted: false };
 }

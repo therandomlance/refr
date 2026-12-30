@@ -3,6 +3,7 @@ import { db } from "refr/server/db";
 import {
   clearRedundantParentTags,
   countRedundantParentTags,
+  countsForFiles,
   deleteTag,
   getOrCreateTag,
   invalidateTreeCache,
@@ -350,5 +351,29 @@ describe("batched tag edits", () => {
       expect(await db.fileTag.count({ where: { fileId: { in: intIds } } })).toBe(0);
       expect(await db.tag.findUnique({ where: { name: "bulk/rollback" } })).toBeNull();
     } finally { await db.file.deleteMany({ where: { hash: { in: ids } } }); invalidateTreeCache(); }
+  });
+
+  it("tallies direct tag counts across files sorted descending, deduping fileIds and crossing SQLite chunk boundaries", async () => {
+    const ids = Array.from({ length: 505 }, (_, i) => `tally-tag-${i}`);
+    await db.file.createMany({ data: ids.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" })) });
+    try {
+      await setTags(ids.slice(0, 505), ["tally/common"], []);
+      await setTags(ids.slice(0, 3), ["tally/zeta", "tally/alpha"], []);
+      await setTags(ids.slice(0, 1), ["tally/rare"], []);
+
+      // Duplicate IDs and missing IDs must not skew counts; ties sort alphabetically
+      expect(await countsForFiles([...ids, ids[0]!, ids[1]!, "tally-missing"])).toEqual([
+        { name: "tally/common", count: 505 },
+        { name: "tally/alpha", count: 3 },
+        { name: "tally/zeta", count: 3 },
+        { name: "tally/rare", count: 1 },
+      ]);
+      expect(await countsForFiles([])).toEqual([]);
+      expect(await countsForFiles(["tally-missing"])).toEqual([]);
+    } finally {
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
+      await db.tag.deleteMany({ where: { name: { startsWith: "tally/" } } });
+      invalidateTreeCache();
+    }
   });
 });

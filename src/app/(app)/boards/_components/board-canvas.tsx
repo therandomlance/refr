@@ -1374,6 +1374,7 @@ export function BoardCanvas({ name, resetHiddenSignal }: { name: string; resetHi
           label={tagPrompt.mode === "add" ? "Tags to add" : "Tags to remove"}
           confirmLabel={tagPrompt.mode === "add" ? "Add" : "Remove"}
           suggestFor={tagPrompt.mode === "add" ? tagPrompt.fileIds : undefined}
+          removeFor={tagPrompt.mode === "remove" ? tagPrompt.fileIds : undefined}
           onSubmit={(tags) => {
             tagEdit.mutate({
               fileIds: tagPrompt.fileIds,

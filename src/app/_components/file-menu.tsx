@@ -184,6 +184,7 @@ export function useFileContextMenu(
           label={`Tags to ${prompt.mode}${prompt.fileIds.length > 1 ? ` on ${prompt.fileIds.length} files` : ""}`}
           confirmLabel={prompt.mode === "add" ? "Add" : "Remove"}
           suggestFor={prompt.mode === "add" ? prompt.fileIds : undefined}
+          removeFor={prompt.mode === "remove" ? prompt.fileIds : undefined}
           onSubmit={(tags) => {
             if (prompt.mode === "add" && tags.length > 0) tagAdded.current = true;
             setTags.mutate({

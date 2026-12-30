@@ -8,8 +8,11 @@ import {
   chunkTagFileIds,
   chunkTagUndoChanges,
   createChunkedTagUndoRunner,
+  runChunkedTagCounts,
   runChunkedTagEdit,
+  sortTagCounts,
   type ChunkProgress,
+  type TagCount,
   type TagUndoChange,
 } from "refr/lib/tag-batches";
 
@@ -148,6 +151,74 @@ describe("tag batch chunking", () => {
     // Calling again once fully undone is a no-op
     expect(await runUndo()).toEqual({ undone: 0, chunkCount: 0 });
   });
+
+  it("tallies tag counts across chunks, sorts descending with alphabetical tie-breaks, and honors abort", async () => {
+    expect(
+      sortTagCounts([
+        ["b", 2],
+        ["a", 2],
+        ["c", 5],
+        ["zero", 0],
+      ]),
+    ).toEqual([
+      { name: "c", count: 5 },
+      { name: "a", count: 2 },
+      { name: "b", count: 2 },
+    ]);
+
+    const perFile: Record<string, string[]> = {
+      f1: ["art/portrait", "sketch"],
+      f2: ["art/portrait", "lighting/warm"],
+      f3: ["art/portrait", "sketch", "lighting/warm"],
+      f4: ["lighting/warm"],
+      f5: ["sketch"],
+    };
+    const seenChunks: string[][] = [];
+    const progressEvents: ChunkProgress[] = [];
+
+    const res = await runChunkedTagCounts({
+      fileIds: ["f1", "f2", "f1", "f3", "f4", "f5"],
+      chunkSize: 2,
+      onChunkDone: (_merged, p) => { progressEvents.push(p); },
+      executeChunk: async (chunk) => {
+        seenChunks.push(chunk);
+        const map = new Map<string, number>();
+        for (const id of chunk) {
+          for (const t of perFile[id] ?? []) map.set(t, (map.get(t) ?? 0) + 1);
+        }
+        return sortTagCounts(map);
+      },
+    });
+
+    expect(seenChunks).toEqual([["f1", "f2"], ["f3", "f4"], ["f5"]]);
+    expect(progressEvents).toEqual([
+      { processed: 2, total: 5, chunkIndex: 1, chunkCount: 3 },
+      { processed: 4, total: 5, chunkIndex: 2, chunkCount: 3 },
+      { processed: 5, total: 5, chunkIndex: 3, chunkCount: 3 },
+    ]);
+    expect(res.aborted).toBe(false);
+    expect(res.counts).toEqual([
+      { name: "art/portrait", count: 3 },
+      { name: "lighting/warm", count: 3 },
+      { name: "sketch", count: 3 },
+    ]);
+
+    // Abort mid-stream stops further chunks
+    const controller = new AbortController();
+    const abortedChunks: string[][] = [];
+    const abortedRes = await runChunkedTagCounts({
+      fileIds: ["f1", "f2", "f3", "f4", "f5"],
+      chunkSize: 2,
+      signal: controller.signal,
+      executeChunk: async (chunk) => {
+        abortedChunks.push(chunk);
+        controller.abort();
+        return [{ name: "sketch", count: 1 }] satisfies TagCount[];
+      },
+    });
+    expect(abortedChunks).toEqual([["f1", "f2"]]);
+    expect(abortedRes.aborted).toBe(true);
+  });
 });
 
 describe("chunked tag edit + undo integration with tags service", () => {
@@ -194,5 +265,61 @@ describe("chunked tag edit + undo integration with tags service", () => {
       expect(await tags.forFiles([id])).toEqual([]);
     }
     expect(await db.tag.findUnique({ where: { name: uniqueTag } })).toBeNull();
+  });
+
+  it("tallies, chunk-removes, and undoes removals across chunks cleanly", async () => {
+    const tagA = "batch-chunk-remove-a";
+    const tagB = "batch-chunk-remove-b";
+    try {
+      await tags.setTags(fileIds, [tagA], []);
+      await tags.setTags(fileIds.slice(0, 2), [tagB], []);
+
+      const tallied = await runChunkedTagCounts({
+        fileIds,
+        chunkSize: 2,
+        executeChunk: (chunk) => tags.countsForFiles(chunk),
+      });
+      expect(tallied.chunkCount).toBe(3);
+      expect(tallied.counts).toEqual([
+        { name: tagA, count: 5 },
+        { name: tagB, count: 2 },
+      ]);
+
+      const removeRes = await runChunkedTagEdit({
+        fileIds,
+        chunkSize: 2,
+        executeChunk: (chunk) => tags.setTags(chunk, [], [tagA, tagB]),
+      });
+      expect(removeRes.chunkCount).toBe(3);
+      expect(removeRes.changes).toHaveLength(5);
+
+      const afterRemove = await runChunkedTagCounts({
+        fileIds,
+        chunkSize: 2,
+        executeChunk: (chunk) => tags.countsForFiles(chunk),
+      });
+      expect(afterRemove.counts).toEqual([]);
+      expect(await db.tag.findUnique({ where: { name: tagA } })).toBeNull();
+      expect(await db.tag.findUnique({ where: { name: tagB } })).toBeNull();
+
+      const runUndo = createChunkedTagUndoRunner(removeRes.changes, {
+        maxItems: 2,
+        executeChunk: (chunk) => tags.undoTags(chunk),
+      });
+      expect(await runUndo()).toEqual({ undone: 5, chunkCount: 3 });
+
+      const afterUndo = await runChunkedTagCounts({
+        fileIds,
+        chunkSize: 2,
+        executeChunk: (chunk) => tags.countsForFiles(chunk),
+      });
+      expect(afterUndo.counts).toEqual([
+        { name: tagA, count: 5 },
+        { name: tagB, count: 2 },
+      ]);
+    } finally {
+      await tags.setTags(fileIds, [], [tagA, tagB]);
+      await db.tag.deleteMany({ where: { name: { in: [tagA, tagB] } } });
+    }
   });
 });

@@ -820,7 +820,7 @@ export function MediaGrid({
 
   // selection bulk actions (⋮ menu)
   const [selMenu, setSelMenu] = useState<{ x: number; y: number } | null>(null);
-  const [tagPrompt, setTagPrompt] = useState<"add" | "remove" | null>(null);
+  const [tagPrompt, setTagPrompt] = useState<{ mode: "add" | "remove"; fileIds: string[] } | null>(null);
   const tagAdded = useRef(false);
   const setTags = useTagEdit();
 
@@ -1553,8 +1553,8 @@ export function MediaGrid({
           y={selMenu.y}
           onClose={() => setSelMenu(null)}
           items={[
-            { label: "Add tag…", hint: FILE_SHORTCUTS.addTag.hint(), onClick: () => { tagAdded.current = false; setTagPrompt("add"); } },
-            { label: "Remove tag…", hint: FILE_SHORTCUTS.removeTag.hint(), onClick: () => { tagAdded.current = false; setTagPrompt("remove"); } },
+            { label: "Add tag…", hint: FILE_SHORTCUTS.addTag.hint(), onClick: () => { tagAdded.current = false; setTagPrompt({ mode: "add", fileIds: [...selection] }); } },
+            { label: "Remove tag…", hint: FILE_SHORTCUTS.removeTag.hint(), onClick: () => { tagAdded.current = false; setTagPrompt({ mode: "remove", fileIds: [...selection] }); } },
             "sep",
             { label: "Invert selection", hint: FILE_SHORTCUTS.invert.hint(), onClick: gridActions.invertSelection },
           ]}
@@ -1562,16 +1562,17 @@ export function MediaGrid({
       )}
       {tagPrompt && (
         <TagPromptDialog
-          title={tagPrompt === "add" ? "Add tags" : "Remove tags"}
-          label={`Tags to ${tagPrompt} on ${selection.size} file${selection.size === 1 ? "" : "s"}`}
-          confirmLabel={tagPrompt === "add" ? "Add" : "Remove"}
-          suggestFor={tagPrompt === "add" ? [...selection] : undefined}
+          title={tagPrompt.mode === "add" ? "Add tags" : "Remove tags"}
+          label={`Tags to ${tagPrompt.mode} on ${tagPrompt.fileIds.length} file${tagPrompt.fileIds.length === 1 ? "" : "s"}`}
+          confirmLabel={tagPrompt.mode === "add" ? "Add" : "Remove"}
+          suggestFor={tagPrompt.mode === "add" ? tagPrompt.fileIds : undefined}
+          removeFor={tagPrompt.mode === "remove" ? tagPrompt.fileIds : undefined}
           onSubmit={(tags) => {
-            if (tagPrompt === "add" && tags.length > 0) tagAdded.current = true;
+            if (tagPrompt.mode === "add" && tags.length > 0) tagAdded.current = true;
             setTags.mutate({
-              fileIds: [...selection],
-              add: tagPrompt === "add" ? tags : [],
-              remove: tagPrompt === "remove" ? tags : [],
+              fileIds: tagPrompt.fileIds,
+              add: tagPrompt.mode === "add" ? tags : [],
+              remove: tagPrompt.mode === "remove" ? tags : [],
             });
           }}
           onClose={() => {

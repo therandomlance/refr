@@ -11,7 +11,10 @@ import {
 import {
   ChunkedTagEditError,
   createChunkedTagUndoRunner,
+  runChunkedTagCounts,
   runChunkedTagEdit,
+  type ChunkProgress,
+  type TagCount,
   type TagUndoChange,
 } from "refr/lib/tag-batches";
 import { useActionFeedback } from "./action-feedback";
@@ -210,13 +213,17 @@ export function useTagEdit() {
       : null;
 
     try {
+      const progressLabel =
+        (input.add?.length ?? 0) === 0 && (input.remove?.length ?? 0) > 0
+          ? "Removing tags"
+          : "Updating tags";
       const result = await runChunkedTagEdit({
         fileIds: input.fileIds,
         executeChunk: (chunkFileIds) => edit.mutateAsync({ ...input, fileIds: chunkFileIds }),
         onStart: (progress) => {
           if (progress.chunkCount > 1) {
             notify({
-              message: `Updating tags… (0 / ${progress.total.toLocaleString()})`,
+              message: `${progressLabel}… (0 / ${progress.total.toLocaleString()})`,
               busy: true,
             });
           }
@@ -230,7 +237,7 @@ export function useTagEdit() {
           }
           if (progress.chunkCount > 1 && progress.processed < progress.total) {
             notify({
-              message: `Updating tags… (${progress.processed.toLocaleString()} / ${progress.total.toLocaleString()})`,
+              message: `${progressLabel}… (${progress.processed.toLocaleString()} / ${progress.total.toLocaleString()})`,
               busy: true,
             });
           }
@@ -293,6 +300,92 @@ export function useTagEdit() {
     mutateAsync,
     mutate: (input: TagInput, callbacks?: Callbacks) => { void mutateAsync(input, callbacks).catch(() => undefined); },
   };
+}
+
+export type SelectionTagCountsState = {
+  counts: TagCount[] | null;
+  loading: boolean;
+  progress: ChunkProgress | null;
+  error: string | null;
+  totalFiles: number;
+};
+
+/** Fetch tallied tag counts across a file selection using bounded POST chunks
+ *  (same chunking limits as `useTagEdit`), sorted by count descending. */
+export function useSelectionTagCounts(fileIds: readonly string[] | undefined): SelectionTagCountsState {
+  const utils = api.useUtils?.();
+  const utilsRef = useRef(utils);
+  utilsRef.current = utils;
+
+  const stableIdsRef = useRef<readonly string[]>([]);
+  const nextIds = fileIds ?? [];
+  if (
+    nextIds.length !== stableIdsRef.current.length ||
+    nextIds.some((id, i) => id !== stableIdsRef.current[i])
+  ) {
+    stableIdsRef.current = nextIds;
+  }
+  const stableIds = stableIdsRef.current;
+
+  const [state, setState] = useState<SelectionTagCountsState>({
+    counts: null,
+    loading: false,
+    progress: null,
+    error: null,
+    totalFiles: 0,
+  });
+
+  useEffect(() => {
+    if (stableIds.length === 0) {
+      setState({ counts: null, loading: false, progress: null, error: null, totalFiles: 0 });
+      return;
+    }
+    const client = utilsRef.current?.client;
+    if (!client?.tags?.countsForFiles) return;
+
+    const controller = new AbortController();
+    setState({ counts: null, loading: true, progress: null, error: null, totalFiles: stableIds.length });
+
+    void runChunkedTagCounts({
+      fileIds: stableIds,
+      signal: controller.signal,
+      executeChunk: (chunkFileIds) => client.tags.countsForFiles.mutate({ fileIds: chunkFileIds }),
+      onStart: (progress) => {
+        if (controller.signal.aborted) return;
+        setState((prev) => ({ ...prev, loading: true, progress, totalFiles: progress.total }));
+      },
+      onChunkDone: (_merged, progress) => {
+        if (controller.signal.aborted) return;
+        if (progress.chunkCount > 1 && progress.processed < progress.total) {
+          setState((prev) => ({ ...prev, progress }));
+        }
+      },
+    })
+      .then((res) => {
+        if (controller.signal.aborted || res.aborted) return;
+        setState({
+          counts: res.counts,
+          loading: false,
+          progress: null,
+          error: null,
+          totalFiles: res.total,
+        });
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setState((prev) => ({
+          ...prev,
+          counts: null,
+          loading: false,
+          progress: null,
+          error: err instanceof Error ? err.message : "Could not load tags for selection.",
+        }));
+      });
+
+    return () => controller.abort();
+  }, [stableIds]);
+
+  return state;
 }
 
 const SUGGESTION_INVALIDATE_COALESCE_MS = 600;

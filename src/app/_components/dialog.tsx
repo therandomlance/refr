@@ -11,6 +11,7 @@ import {
 } from "refr/lib/tag-prompt";
 import { Icon } from "./icon";
 import { SuggestedTagGroups } from "./suggested-tag-groups";
+import { useSelectionTagCounts } from "./tag-actions";
 import { TagLabel } from "./tag-label";
 import { TagInput } from "./tag-input";
 
@@ -155,6 +156,7 @@ export function TagPromptDialog({
   onSubmit,
   onClose,
   suggestFor,
+  removeFor,
 }: {
   title: string;
   label: string;
@@ -164,6 +166,8 @@ export function TagPromptDialog({
   onClose: () => void;
   /** file ids of the selection — shows sectioned clickable tag suggestions (viewer-style) */
   suggestFor?: string[];
+  /** file ids of the selection (Remove mode) — tallies tags on these files sorted by count desc */
+  removeFor?: string[];
 }) {
   const [staged, setStaged] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
@@ -171,6 +175,7 @@ export function TagPromptDialog({
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const sampledSuggestFor = useMemo(() => sampleSuggestFileIds(suggestFor, 64), [suggestFor]);
+  const selectionCounts = useSelectionTagCounts(removeFor);
   const tagRulesQ = api.tagRules?.get?.useQuery?.(undefined, { staleTime: 5 * 60_000 });
   const mlStatus = api.ml.ready.useQuery(undefined, {
     enabled: sampledSuggestFor.length > 0,
@@ -195,6 +200,11 @@ export function TagPromptDialog({
   const excludedSuggestionPrefixes = useMemo(
     () => (overrideAncestors ? excludedSuggestionPrefixSet(staged, tagRulesQ?.data) : undefined),
     [staged, overrideAncestors, tagRulesQ?.data],
+  );
+  const stagedSet = useMemo(() => new Set(staged), [staged]);
+  const visibleTagCounts = useMemo(
+    () => (selectionCounts.counts ?? []).filter((t) => !stagedSet.has(t.name)),
+    [selectionCounts.counts, stagedSet],
   );
 
   const keepDialogFocus = () => {
@@ -312,6 +322,55 @@ export function TagPromptDialog({
               className="max-h-[42dvh] overflow-y-auto pr-0.5"
               onPick={stageTag}
             />
+          )}
+          {removeFor && removeFor.length > 0 && (
+            selectionCounts.loading ? (
+              <p role="status" className="mt-4 text-xs text-fg-subtle">
+                {selectionCounts.progress && selectionCounts.progress.chunkCount > 1
+                  ? `Counting tags… (${selectionCounts.progress.processed.toLocaleString()} / ${selectionCounts.progress.total.toLocaleString()})`
+                  : "Loading tags…"}
+              </p>
+            ) : selectionCounts.error ? (
+              <p role="alert" className="mt-4 text-xs text-danger">
+                Could not load tags for selection.
+              </p>
+            ) : selectionCounts.counts !== null && selectionCounts.counts.length === 0 ? (
+              <p className="mt-4 text-xs text-fg-subtle">
+                {selectionCounts.totalFiles === 1
+                  ? "This file has no tags."
+                  : "None of the selected files have tags."}
+              </p>
+            ) : visibleTagCounts.length > 0 ? (
+              <>
+                <div className="mb-2 mt-4 flex items-baseline justify-between gap-2 text-xs font-medium uppercase tracking-wide text-fg-subtle">
+                  <span>Tags in selection</span>
+                  <span className="font-normal normal-case tabular-nums">
+                    {visibleTagCounts.length.toLocaleString()} tag{visibleTagCounts.length === 1 ? "" : "s"}
+                  </span>
+                </div>
+                <div className="flex max-h-[42dvh] flex-wrap gap-1.5 overflow-y-auto pr-0.5" aria-label="Tags in selection">
+                  {visibleTagCounts.map((t) => (
+                    <button
+                      type="button"
+                      key={t.name}
+                      title={
+                        selectionCounts.totalFiles > 1
+                          ? `${t.name} — on ${t.count.toLocaleString()} of ${selectionCounts.totalFiles.toLocaleString()} files`
+                          : t.name
+                      }
+                      className="chip max-w-full cursor-pointer border border-dashed border-line-strong pr-2.5 transition-colors hover:border-danger hover:bg-surface-3"
+                      onClick={() => stageTag(t.name)}
+                    >
+                      <span className="text-fg-subtle" aria-hidden="true">−</span>
+                      <TagLabel tag={t.name} />
+                      <span className="ml-0.5 text-[11px] font-normal tabular-nums text-fg-subtle">
+                        {t.count.toLocaleString()}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : null
           )}
           <div className="mt-4 flex items-center justify-end gap-2">
             <button type="button" className="btn" onClick={discard}>Cancel</button>

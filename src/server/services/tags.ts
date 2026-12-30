@@ -666,6 +666,33 @@ export async function searchTags(term: string, limit = 20): Promise<TagSuggestio
   return [...exact, ...rows.filter((r) => r.alias !== t)].slice(0, limit);
 }
 
+export type TagCount = { name: string; count: number };
+
+/** Tally direct tag occurrences across a selection of files, sorted by count
+ *  descending (then tag name ascending). */
+export async function countsForFiles(fileIds: string[]): Promise<TagCount[]> {
+  const unique = [...new Set(fileIds)];
+  if (unique.length === 0) return [];
+  const idMap = await resolveFileIds(unique);
+  const intIds = unique.map((h) => idMap.get(h)).filter((id): id is number => id !== undefined);
+  if (intIds.length === 0) return [];
+  const counts = new Map<string, number>();
+  for (let i = 0; i < intIds.length; i += 500) {
+    const chunk = intIds.slice(i, i + 500);
+    const rows = await db.$queryRawUnsafe<{ name: string; c: bigint | number }[]>(
+      `SELECT t.name AS name, COUNT(*) AS c
+       FROM FileTag ft JOIN Tag t ON t.id = ft.tagId
+       WHERE ft.fileId IN (${chunk.map(() => "?").join(",")})
+       GROUP BY ft.tagId`,
+      ...chunk,
+    );
+    for (const r of rows) counts.set(r.name, (counts.get(r.name) ?? 0) + Number(r.c));
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 /** Intersection of tags across files (for viewer/multi-select). */
 export async function forFiles(fileIds: string[]): Promise<string[]> {
   const unique = [...new Set(fileIds)];

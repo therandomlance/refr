@@ -118,10 +118,19 @@ describe("tag-prompt helpers", () => {
   });
 });
 
+import type { SelectionTagCountsState } from "refr/app/_components/tag-actions";
+
 const uiState = vi.hoisted(() => ({
   states: [] as unknown[],
   idx: 0,
   groups: [] as SuggestedTagGroup[],
+  tagCountsState: {
+    counts: null,
+    loading: false,
+    progress: null,
+    error: null,
+    totalFiles: 0,
+  } as SelectionTagCountsState,
   tagInputProps: null as null | { onCommit: (v: string) => void; onEmptyEnter?: () => void; onRawChange?: (v: string) => void },
   dialogClosers: [] as (() => void)[],
 }));
@@ -157,6 +166,10 @@ vi.mock("refr/app/_components/tag-input", () => ({
     uiState.tagInputProps = props;
     return <input data-testid="tag-input" />;
   },
+}));
+
+vi.mock("refr/app/_components/tag-actions", () => ({
+  useSelectionTagCounts: () => uiState.tagCountsState,
 }));
 
 import { TagPromptDialog } from "refr/app/_components/dialog";
@@ -287,5 +300,90 @@ describe("TagPromptDialog", () => {
     expect(removeHtml).toContain("Remove 2 tags");
     expect(removeHtml).toContain('aria-label="Remove queued tag art"');
     expect(removeHtml).toContain('aria-label="Remove queued tag art/portrait"');
+  });
+
+  it("renders tallied selection tags sorted by count descending in Remove mode, hides staged tags, and displays loading/empty/error states", () => {
+    uiState.states = [];
+    uiState.groups = [];
+    uiState.tagCountsState = {
+      counts: [
+        { name: "art/portrait", count: 12 },
+        { name: "lighting/warm", count: 5 },
+        { name: "sketch", count: 1 },
+      ],
+      loading: false,
+      progress: null,
+      error: null,
+      totalFiles: 15,
+    };
+
+    const renderRemove = () => {
+      uiState.idx = 0;
+      return renderToStaticMarkup(
+        <TagPromptDialog
+          title="Remove tags"
+          label="Tags to remove on 15 files"
+          confirmLabel="Remove"
+          removeFor={Array.from({ length: 15 }, (_, i) => `f-${i}`)}
+          onSubmit={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+    };
+
+    const html = renderRemove();
+    expect(html).toContain("Tags in selection");
+    expect(html).toContain("3 tags");
+    // Descending order preserved in rendered output
+    const idxPortrait = html.indexOf("art/portrait — on 12 of 15 files");
+    const idxWarm = html.indexOf("lighting/warm — on 5 of 15 files");
+    const idxSketch = html.indexOf("sketch — on 1 of 15 files");
+    expect(idxPortrait).toBeGreaterThan(-1);
+    expect(idxWarm).toBeGreaterThan(idxPortrait);
+    expect(idxSketch).toBeGreaterThan(idxWarm);
+
+    // Staging a tag moves it out of Tags in selection into Queued tags
+    uiState.tagInputProps!.onCommit("art/portrait");
+    const afterStage = renderRemove();
+    expect(afterStage).toContain('aria-label="Remove queued tag art/portrait"');
+    expect(afterStage).not.toContain("art/portrait — on 12 of 15 files");
+    expect(afterStage).toContain("2 tags");
+    expect(afterStage).toContain("Remove 1 tag");
+
+    // Multi-chunk loading progress state
+    uiState.states = [];
+    uiState.tagCountsState = {
+      counts: null,
+      loading: true,
+      progress: { processed: 2000, total: 5000, chunkIndex: 1, chunkCount: 3 },
+      error: null,
+      totalFiles: 5000,
+    };
+    expect(renderRemove()).toContain("Counting tags… (2,000 / 5,000)");
+
+    // Empty state
+    uiState.states = [];
+    uiState.tagCountsState = {
+      counts: [],
+      loading: false,
+      progress: null,
+      error: null,
+      totalFiles: 15,
+    };
+    expect(renderRemove()).toContain("None of the selected files have tags.");
+
+    // Error state
+    uiState.states = [];
+    uiState.tagCountsState = {
+      counts: null,
+      loading: false,
+      progress: null,
+      error: "network error",
+      totalFiles: 15,
+    };
+    expect(renderRemove()).toContain("Could not load tags for selection.");
+
+    // Reset mocked state
+    uiState.tagCountsState = { counts: null, loading: false, progress: null, error: null, totalFiles: 0 };
   });
 });
