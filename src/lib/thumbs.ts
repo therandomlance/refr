@@ -14,3 +14,7 @@ export function thumbUrl(id: string, retry = 0): string {
 export function videoPreviewUrl(id: string): string {
   return `/api/thumb/${id}/preview?v=${VIDEO_PREVIEW_URL_VERSION}`;
 }
+
+export function searchImageThumbUrl(id: string): string {
+  return `/api/search/image/${id}`;
+}

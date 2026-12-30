@@ -4,6 +4,7 @@ import { extractColorFilter, type Token } from "./search";
 import { matchColorsInMemory } from "./colors";
 import { executeList, listByOrderedIds, resolveTokensWhere } from "./fileQuery";
 import * as ml from "./ml";
+import { getCachedSearchImageVector } from "./searchImageCache";
 
 type Hit = { fileId: string; score: number };
 type FetchPage = (q: Float32Array, k: number, skip: number) => Promise<Hit[]>;
@@ -195,7 +196,7 @@ async function fallback(tagChips: Token[], cursor: string | null | undefined, pa
 
 async function withFallback(
   tagChips: Token[], cursor: string | null | undefined, pageSize: number,
-  run: () => ReturnType<typeof vectorSearch>,
+  run: () => Promise<Awaited<ReturnType<typeof vectorSearch>> & { notice?: string }>,
 ) {
   // Keep a fallback list in date order through pagination, even if ML recovers.
   // Use cached ml.isReady() instead of ml.status() (which runs 6 full DB count queries).
@@ -232,6 +233,25 @@ export async function similarSearch(
   return withFallback(tagChips, cursor, pageSize, async () => {
     const q = await ml.fileVector(fileId);
     return q ? vectorSearch(q, tagChips, cursor, pageSize, fileId) : { items: [], nextCursor: null, prevCursor: null };
+  });
+}
+
+const expiredImageNotice = "This cached search image is no longer available. Drag or paste the image again to search.";
+
+/** External image chip (dragged/pasted onto the search bar) → cached embedding → kNN; tag chips filter. */
+export async function imageSearch(
+  imageId: string,
+  tagChips: Token[],
+  cursor: string | null | undefined,
+  pageSize: number,
+  fetchPage: FetchPage = ml.knn,
+) {
+  return withFallback(tagChips, cursor, pageSize, async () => {
+    const q = await getCachedSearchImageVector(imageId);
+    if (!q) {
+      return { items: [], nextCursor: null, prevCursor: null, notice: expiredImageNotice };
+    }
+    return vectorSearch(q, tagChips, cursor, pageSize, null, fetchPage);
   });
 }
 

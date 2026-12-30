@@ -42,6 +42,8 @@ export const paths = {
   mlSharedModel: path.join(DATA_DIR, "ml-shared-model.pt"),
   /** EVoC kNN neighbor graph exported by ml/cluster.py for graph-based tag suggestions */
   mlKnnGraph: path.join(DATA_DIR, "ml-knn-graph.npz"),
+  /** Cached thumbnails & embeddings for dragged/pasted search query images */
+  searchImageCache: path.join(DATA_DIR, "search-image-cache"),
 };
 
 export function getSecret(): string {
@@ -62,6 +64,7 @@ export function initDataDir() {
     paths.searches,
     paths.palettes,
     paths.boards,
+    paths.searchImageCache,
   ]) {
     fs.mkdirSync(dir, { recursive: true });
   }

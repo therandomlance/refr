@@ -880,8 +880,12 @@ async function hiddenDuplicateIds(): Promise<string[]> {
   return rows.map((r) => r.hash);
 }
 
-export async function fileVector(fileHash: string): Promise<Float32Array | null> {
-  const modelId = currentModelId();
+export async function embedImageFile(imagePath: string, timeoutMs = 120_000): Promise<Float32Array | null> {
+  const { vectors } = await embedImages([imagePath], timeoutMs);
+  return vectors[0] ?? null;
+}
+
+export async function existingFileVector(fileHash: string, modelId = currentModelId()): Promise<Float32Array | null> {
   const rows = await db.$queryRawUnsafe<{ vector: Uint8Array; fmt: number }[]>(
     `SELECT fe.vector, fe.fmt
      FROM File f
@@ -891,15 +895,18 @@ export async function fileVector(fileHash: string): Promise<Float32Array | null>
     fileHash,
     modelId,
   );
-  if (rows[0]) {
-    return decodeEmbeddingVector(rows[0].vector, Number(rows[0].fmt));
-  }
+  return rows[0] ? decodeEmbeddingVector(rows[0].vector, Number(rows[0].fmt)) : null;
+}
+
+export async function fileVector(fileHash: string): Promise<Float32Array | null> {
+  const modelId = currentModelId();
+  const existing = await existingFileVector(fileHash, modelId);
+  if (existing) return existing;
   // on-demand single embed for unembedded files (§13.6: allowed in request path)
   if (!(await isReady()) || !hasThumb(fileHash)) return null;
   const intId = await resolveFileId(fileHash);
   if (intId === null) return null;
-  const { vectors } = await embedImages([thumbPath(fileHash)]);
-  const v = vectors[0];
+  const v = await embedImageFile(thumbPath(fileHash));
   if (!v) return null;
   const vec16 = encodeFloat16(v);
   await db.fileEmbedding.upsert({

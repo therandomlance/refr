@@ -15,7 +15,7 @@ import {
 import { getRules } from "refr/server/services/tagRules";
 import { executeList, mainTimelineWhere, resolveTokensWhere, timelineBuckets, timelineMonth, timelineMonthSchema } from "refr/server/services/fileQuery";
 import { searchTags } from "refr/server/services/tags";
-import { semanticSearch, similarSearch, suggestSearch } from "refr/server/services/semantic";
+import { imageSearch, semanticSearch, similarSearch, suggestSearch } from "refr/server/services/semantic";
 import { currentModelId } from "refr/server/services/ml";
 
 const sortEnum = z.enum(["date", "name", "size", "random", "similarity"]);
@@ -47,6 +47,7 @@ export const searchRouter = createTRPCRouter({
       const tokens = resolveTokens(input.tokens);
       const textChip = tokens.find((t) => t.kind === "text");
       const similarChip = tokens.find((t) => t.kind === "similar");
+      const imageChip = tokens.find((t) => t.kind === "image");
       const suggestChip = tokens.find(
         (t) => t.kind === "tag" && t.tag.startsWith("suggest:"),
       );
@@ -58,6 +59,9 @@ export const searchRouter = createTRPCRouter({
       }
       if (similarChip) {
         return similarSearch(similarChip.tag, tagChips, input.cursor, input.limit ?? 200);
+      }
+      if (imageChip) {
+        return imageSearch(imageChip.tag, tagChips, input.cursor, input.limit ?? 200);
       }
       if (suggestChip) {
         return suggestSearch(

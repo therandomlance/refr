@@ -13,14 +13,22 @@ import { commitToken, isPositiveColorToken, isVectorToken, parseQuery, serialize
 import { KEYWORD_HINTS, KEYWORD_NAMES, parseColorKeyword } from "refr/lib/keywords";
 import { QUICK_SEARCH_COLORS } from "refr/lib/color";
 import { useSuggestionActions } from "refr/app/_components/tag-actions";
-import { FILE_SHORTCUTS, matchSuggestionShortcut } from "refr/lib/keyboard";
+import { useActionFeedback } from "refr/app/_components/action-feedback";
+import { FILE_SHORTCUTS, isTypingTarget, matchSuggestionShortcut, overlayOpen } from "refr/lib/keyboard";
 import { Icon } from "refr/app/_components/icon";
 import { useMobileChrome } from "refr/app/_components/mobile-chrome";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { usePersistentBoolean } from "refr/lib/persistent-state";
 import type { SavedNode } from "refr/lib/saved-searches";
-import { thumbUrl } from "refr/lib/thumbs";
+import { searchImageThumbUrl, thumbUrl } from "refr/lib/thumbs";
 import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
+import {
+  dataTransferMayContainImage,
+  dataUrlToBlob,
+  extractImageFromClipboard,
+  extractImageFromDataTransfer,
+  type DroppedImageSource,
+} from "refr/lib/search-image";
 
 function isPositiveClusterToken(t: Token): boolean {
   return t.kind === "cluster" && !t.negate && !t.or && /^\d+$/.test(t.tag) && Number(t.tag) > 0;
@@ -91,6 +99,13 @@ export default function SearchPage() {
   const [editingSaved, setEditingSaved] = useState<string | null>(null);
   const [hideReviewed, setHideReviewed] = usePersistentBoolean("refr:search:hide-reviewed", () => false);
   const fileMenu = useFileContextMenu(selection, setSelection);
+  const notify = useActionFeedback();
+  const [dragOverSearch, setDragOverSearch] = useState(false);
+  const dragDepthRef = useRef(0);
+  const [uploadingImage, setUploadingImage] = useState<{ previewUrl: string } | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadSeqRef = useRef(0);
+  const uploadPreviewRef = useRef<string | null>(null);
   // Deferred chip editing: clicking a chip keeps `tokens` untouched (so the grid
   // does NOT re-query until the edit is committed) and replaces the chip in-place
   // when done. Escape / outside-click cancels without re-running the search.
@@ -223,6 +238,178 @@ export default function SearchPage() {
     mlStatus.data?.state === "ready" &&
     (!hasVectorChip || (editingIndex !== null && tokens[editingIndex] !== undefined && isVectorToken(tokens[editingIndex])));
 
+  const replaceVectorChip = useCallback(
+    (token: Token) => {
+      setEditingIndex(null);
+      setColorPickerOpen(false);
+      applyTokens((ts) => {
+        const idx = ts.findIndex(isVectorToken);
+        if (idx >= 0) return ts.map((x, j) => (j === idx ? token : x));
+        return [...ts, token];
+      });
+    },
+    [applyTokens],
+  );
+
+  const clearUploadingPreview = useCallback(() => {
+    if (uploadPreviewRef.current) {
+      URL.revokeObjectURL(uploadPreviewRef.current);
+      uploadPreviewRef.current = null;
+    }
+    setUploadingImage(null);
+  }, []);
+
+  const cancelImageUpload = useCallback(() => {
+    uploadSeqRef.current++;
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    clearUploadingPreview();
+  }, [clearUploadingPreview]);
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+      if (uploadPreviewRef.current) {
+        URL.revokeObjectURL(uploadPreviewRef.current);
+        uploadPreviewRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setDragOverSearch(false);
+    };
+    window.addEventListener("dragend", resetDrag);
+    return () => window.removeEventListener("dragend", resetDrag);
+  }, []);
+
+  const ensureMlForImageSearch = useCallback((): boolean => {
+    if (mlStatus.data && !mlStatus.data.enabled) {
+      notify({ message: "Enable semantic search in Settings to search by image.", error: true });
+      return false;
+    }
+    if (mlStatus.data && mlStatus.data.state !== "ready") {
+      notify({ message: "Semantic search isn't ready yet. Try again in a moment.", error: true });
+      return false;
+    }
+    return true;
+  }, [mlStatus.data, notify]);
+
+  const submitImageBlob = useCallback(
+    async (blob: Blob) => {
+      if (!ensureMlForImageSearch()) return;
+      uploadAbortRef.current?.abort();
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
+      const seq = ++uploadSeqRef.current;
+
+      if (uploadPreviewRef.current) URL.revokeObjectURL(uploadPreviewRef.current);
+      const previewUrl = URL.createObjectURL(blob);
+      uploadPreviewRef.current = previewUrl;
+      setUploadingImage({ previewUrl });
+
+      try {
+        const res = await fetch("/api/search/image", {
+          method: "POST",
+          headers: { "content-type": blob.type || "application/octet-stream" },
+          body: blob,
+          signal: controller.signal,
+        });
+        const payload = (await res.json().catch(() => null)) as { id?: string; error?: string } | null;
+        if (seq !== uploadSeqRef.current) return;
+        if (!res.ok || !payload?.id) {
+          notify({
+            message: payload?.error ?? "Could not search with this image. Please try again.",
+            error: true,
+          });
+          return;
+        }
+        replaceVectorChip({
+          kind: "image",
+          tag: payload.id,
+          negate: false,
+          exact: false,
+          or: false,
+          wildcard: false,
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (seq !== uploadSeqRef.current) return;
+        notify({ message: "Could not upload image for search. Please try again.", error: true });
+      } finally {
+        if (seq === uploadSeqRef.current) {
+          uploadAbortRef.current = null;
+          clearUploadingPreview();
+        }
+      }
+    },
+    [clearUploadingPreview, ensureMlForImageSearch, notify, replaceVectorChip],
+  );
+
+  const handleDroppedImage = useCallback(
+    (source: DroppedImageSource) => {
+      if (source.kind === "file") {
+        void submitImageBlob(source.file);
+        return;
+      }
+      if (source.kind === "dataUrl") {
+        const blob = dataUrlToBlob(source.url);
+        if (!blob) {
+          notify({ message: "Could not read dropped image.", error: true });
+          return;
+        }
+        void submitImageBlob(blob);
+        return;
+      }
+      if (!ensureMlForImageSearch()) return;
+      if (source.kind === "library") {
+        replaceVectorChip({
+          kind: "similar",
+          tag: source.fileId,
+          negate: false,
+          exact: false,
+          or: false,
+          wildcard: false,
+        });
+        return;
+      }
+      replaceVectorChip({
+        kind: "image",
+        tag: source.id,
+        negate: false,
+        exact: false,
+        or: false,
+        wildcard: false,
+      });
+    },
+    [ensureMlForImageSearch, notify, replaceVectorChip, submitImageBlob],
+  );
+
+  const handleSearchPaste = useCallback(
+    (e: React.ClipboardEvent) => {
+      const file = extractImageFromClipboard(e.clipboardData);
+      if (!file) return;
+      e.preventDefault();
+      void submitImageBlob(file);
+    },
+    [submitImageBlob],
+  );
+
+  // Also let Ctrl/Cmd+V paste an image anywhere on the Search page when not typing in another field/dialog.
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented || isTypingTarget(e.target) || overlayOpen()) return;
+      const file = extractImageFromClipboard(e.clipboardData);
+      if (!file) return;
+      e.preventDefault();
+      void submitImageBlob(file);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [submitImageBlob]);
+
   const commitColorChip = useCallback(
     (colors: string[]) => {
       if (colors.length === 0) return;
@@ -273,7 +460,7 @@ export default function SearchPage() {
   };
   const editChip = (i: number) => {
     const t = tokens[i];
-    if (!t || t.kind === "similar" || t.kind === "cluster") return;
+    if (!t || t.kind === "similar" || t.kind === "image" || t.kind === "cluster") return;
     // Clicking the chip already being edited cancels editing without re-querying.
     if (editingIndex === i) {
       cancelChipEdit();
@@ -300,6 +487,8 @@ export default function SearchPage() {
   const saveLabel = () => {
     const text = serializeQuery(tokens);
     if (text) return text;
+    if (tokens.some((t) => t.kind === "image")) return "Image search";
+    if (tokens.some((t) => t.kind === "similar")) return "Similar";
     const clusterTok = tokens.find((t) => t.kind === "cluster");
     if (clusterTok) {
       if (clusterTok.tag === "unclustered" || clusterTok.tag === "-1") return "Unclustered";
@@ -357,7 +546,48 @@ export default function SearchPage() {
         <MediaGrid
           tagBadges={{}}
           toolbarSearch={
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div
+          className="search-bar-dropzone flex min-w-0 flex-wrap items-center gap-2"
+          data-drag-over={dragOverSearch ? "true" : undefined}
+          onPaste={handleSearchPaste}
+          onDragEnter={(e) => {
+            if (!dataTransferMayContainImage(e.dataTransfer)) return;
+            e.preventDefault();
+            dragDepthRef.current++;
+            setDragOverSearch(true);
+          }}
+          onDragOver={(e) => {
+            if (!dataTransferMayContainImage(e.dataTransfer)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            if (!dragOverSearch) setDragOverSearch(true);
+          }}
+          onDragLeave={() => {
+            if (dragDepthRef.current <= 0) return;
+            dragDepthRef.current--;
+            if (dragDepthRef.current === 0) setDragOverSearch(false);
+          }}
+          onDrop={(e) => {
+            dragDepthRef.current = 0;
+            setDragOverSearch(false);
+            if (!dataTransferMayContainImage(e.dataTransfer)) return;
+            e.preventDefault();
+            const extracted = extractImageFromDataTransfer(e.dataTransfer, window.location.origin);
+            if (!extracted) {
+              if (e.dataTransfer.files.length > 0) {
+                notify({ message: "Drop an image file to search by image.", error: true });
+              }
+              return;
+            }
+            handleDroppedImage(extracted);
+          }}
+        >
+          {dragOverSearch && (
+            <div className="search-bar-drop-badge" aria-hidden="true">
+              <Icon name="image" size={15} />
+              Drop image to search
+            </div>
+          )}
           {tokens.map((t, i) => {
             const clusterNode = t.kind === "cluster" ? visualById.get(Number(t.tag)) : undefined;
             const clusterLabel =
@@ -369,7 +599,7 @@ export default function SearchPage() {
             const colorSwatches = t.kind === "tag" ? parseColorKeyword(t.tag) : null;
             return (
               <span key={i} className={`chip ${editingIndex === i ? "editing" : ""}`}>
-                {t.kind !== "similar" && t.kind !== "cluster" && (
+                {t.kind !== "similar" && t.kind !== "image" && t.kind !== "cluster" && (
                   <button type="button" className="chip-edit" aria-label={`Edit ${t.tag} filter`} title={editingIndex === i ? "Editing (click or press Esc to cancel)" : "Click to edit"} onClick={() => editChip(i)} />
                 )}
                 {t.kind === "similar" ? (
@@ -378,6 +608,13 @@ export default function SearchPage() {
                     <img src={thumbUrl(t.tag)} className="h-5 w-5 rounded object-cover" alt="" />
                     <span className="mod">↭</span>
                     Similar
+                  </>
+                ) : t.kind === "image" ? (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={searchImageThumbUrl(t.tag)} className="h-5 w-5 rounded object-cover" alt="" />
+                    <span className="mod"><Icon name="image" size={12} /></span>
+                    Image
                   </>
                 ) : t.kind === "cluster" ? (
                   <>
@@ -422,17 +659,35 @@ export default function SearchPage() {
                     {t.tag}
                   </>
                 )}
-                <button className="x" aria-label={`Remove ${t.kind === "cluster" ? clusterLabel : t.tag} filter`} onClick={() => removeChip(i)}><Icon name="close" /></button>
+                <button className="x" aria-label={`Remove ${t.kind === "cluster" ? clusterLabel : t.kind === "image" ? "image" : t.tag} filter`} onClick={() => removeChip(i)}><Icon name="close" /></button>
               </span>
             );
           })}
+          {uploadingImage && (
+            <span className="chip search-image-pending" role="status" aria-live="polite">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={uploadingImage.previewUrl} className="h-5 w-5 rounded object-cover" alt="" />
+              <span className="mod"><Icon name="image" size={12} /></span>
+              Embedding…
+              <button
+                type="button"
+                className="x"
+                aria-label="Cancel image search"
+                onClick={cancelImageUpload}
+              >
+                <Icon name="close" />
+              </button>
+            </span>
+          )}
           <div className="relative min-w-0 basis-48 flex-1" ref={colorPickerRef}>
             <TagInput
               placeholder={
                 tokens.length === 0
                   ? isNarrow
                     ? "Search tags, color:, path:…"
-                    : "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:, path:, w>2000, added:7d)"
+                    : mlStatus.data?.state === "ready"
+                      ? "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:, path:, drop/paste image)"
+                      : "Search tags…  (/ to focus, - not, ~ or, = exact, * wildcard, color:, path:, w>2000, added:7d)"
                   : editingIndex !== null
                     ? editingSemantic
                       ? "Edit semantic search… (Enter to apply, Esc to cancel)"

@@ -243,6 +243,35 @@ code { font-family: var(--font-mono); font-size: .92em; padding: 1px 5px; border
 .gallery-toolbar-secondary > * { flex: none; flex-wrap: nowrap; }
 .gallery-search { flex: 1 1 260px; min-width: 0; }
 .gallery-search .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border-radius: 14px; }
+.search-bar-dropzone {
+  position: relative;
+  border-radius: var(--r-md);
+  transition: background var(--dur-fast), box-shadow var(--dur-fast);
+}
+.search-bar-dropzone[data-drag-over="true"] {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+.search-bar-drop-badge {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: inherit;
+  border: 1.5px dashed var(--accent);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0.94;
+}
+.search-image-pending {
+  opacity: 0.8;
+}
 .gallery-extra-controls, .gallery-toolbar-end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .gallery-toolbar-end { margin-left: auto; }
 .gallery-toolbar .btn, .gallery-toolbar .input, .gallery-toolbar .seg { min-height: 36px; }

@@ -10,7 +10,7 @@ import { resolveAliasedPath } from "refr/lib/timeline";
  */
 
 export const tokenSchema = z.object({
-  kind: z.enum(["tag", "text", "similar", "cluster"]).default("tag"),
+  kind: z.enum(["tag", "text", "similar", "image", "cluster"]).default("tag"),
   tag: z.string(),
   negate: z.boolean().default(false),
   exact: z.boolean().default(false),
@@ -21,7 +21,12 @@ export const tokenSchema = z.object({
 export type Token = z.infer<typeof tokenSchema>;
 
 export function isVectorToken(token: Token): boolean {
-  return token.kind === "text" || token.kind === "similar" || (token.kind === "tag" && token.tag.startsWith("suggest:"));
+  return (
+    token.kind === "text" ||
+    token.kind === "similar" ||
+    token.kind === "image" ||
+    (token.kind === "tag" && token.tag.startsWith("suggest:"))
+  );
 }
 
 export function makeToken(partial: Partial<Token> & { tag: string }): Token {
@@ -31,10 +36,10 @@ export function makeToken(partial: Partial<Token> & { tag: string }): Token {
 // ---------------------------------------------------------------- grammar
 
 /** Display/pretty string form. Chips are the source of truth; ?q= carries JSON.
- *  Similar and visual-group chips (ID-based) are omitted — they aren't text-expressible. */
+ *  Similar, uploaded-image, and visual-group chips (ID-based) are omitted — they aren't text-expressible. */
 export function serializeQuery(tokens: Token[]): string {
   return tokens
-    .filter((t) => t.kind !== "similar" && t.kind !== "cluster")
+    .filter((t) => t.kind !== "similar" && t.kind !== "image" && t.kind !== "cluster")
     .map((t) => {
       if (t.kind === "text") return `"${t.tag}"`;
       let s = "";

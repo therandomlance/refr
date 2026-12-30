@@ -49,6 +49,7 @@ function isHeavyMlTrpcOp(op: { path: string; input: unknown }): boolean {
         return (
           rec.kind === "text" ||
           rec.kind === "similar" ||
+          rec.kind === "image" ||
           (rec.kind === "tag" && typeof rec.tag === "string" && rec.tag.startsWith("suggest:"))
         );
       });
