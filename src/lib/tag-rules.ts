@@ -205,25 +205,129 @@ function reachesUnder(rules: TagRules, start: string[], root: string): boolean {
 /** Rewrite every tag reference (alias targets, implication keys and values,
  *  folder-implication values, exclusivity members). `map` returns the new name,
  *  or the input unchanged. Alias *sources* and folder paths aren't tags, so
- *  they're left alone. */
+ *  they're left alone. Degenerate or conflicting rules introduced by a rename
+ *  or merge (self/chained aliases, parent↔child implications, cycles, or
+ *  exclusivity contradictions) are collapsed or dropped so the result stays
+ *  valid under `validateRules`. */
 export function rewriteRuleTags(rules: TagRules, map: (name: string) => string): TagRules {
-  const aliases = Object.fromEntries(Object.entries(rules.aliases).map(([f, t]) => [f, map(t)]));
-  const implications: Record<string, string[]> = {};
-  for (const [k, vs] of Object.entries(rules.implications)) {
-    const key = map(k);
-    implications[key] = [...(implications[key] ?? []), ...vs.map(map)];
+  const resolveAliasInMap = (mapObj: Record<string, string>, name: string): string => {
+    const n = normalize(name);
+    let best: string | null = null;
+    for (const from of Object.keys(mapObj)) {
+      if (isUnder(n, from) && (best === null || from.length > best.length)) best = from;
+    }
+    return best === null ? n : mapObj[best] + n.slice(best.length);
+  };
+
+  // 1. Rewrite alias targets, dropping self-aliases and aliases pointing inside themselves.
+  const aliases: Record<string, string> = {};
+  for (const [f, t] of Object.entries(rules.aliases ?? {})) {
+    const from = normalize(f);
+    const to = normalize(map(t));
+    if (from && to && from !== to && !isUnder(to, from)) aliases[from] = to;
   }
+
+  // Collapse any alias chains introduced by renaming a target onto another alias
+  // (dropping cycles or targets that end up inside their own source).
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const from of Object.keys(aliases)) {
+      let cur = aliases[from]!;
+      const seen = new Set<string>([from, cur]);
+      let ok = true;
+      for (;;) {
+        const next = resolveAliasInMap(aliases, cur);
+        if (next === cur) break;
+        if (seen.has(next) || isUnder(next, from)) {
+          ok = false;
+          break;
+        }
+        seen.add(next);
+        cur = next;
+      }
+      if (!ok || cur === from || isUnder(cur, from)) {
+        delete aliases[from];
+        changed = true;
+      } else if (cur !== aliases[from]) {
+        aliases[from] = cur;
+        changed = true;
+      }
+    }
+  }
+
+  // Map any tag and resolve through surviving aliases so rules never point at an alias source.
+  const mapTag = (name: string): string => {
+    const mapped = normalize(map(name));
+    return mapped ? resolveAliasInMap(aliases, mapped) : "";
+  };
+
+  // 2. Folder implications
   const folderImplications: Record<string, string[]> = {};
   for (const [folder, vs] of Object.entries(rules.folderImplications ?? {})) {
-    folderImplications[folder] = [...(folderImplications[folder] ?? []), ...vs.map(map)];
+    const list = [...new Set(vs.map(mapTag).filter(Boolean))].sort();
+    if (list.length) folderImplications[folder] = list;
   }
+
+  // 3. Exclusivities
   const exclusivities: ExclusivityRule[] = [];
   for (const rule of rules.exclusivities ?? []) {
-    const mapped = [...new Set(rule.tags.map(map).map(normalize).filter(Boolean))].sort();
+    const mapped = [...new Set(rule.tags.map(mapTag).filter(Boolean))].sort();
     // Drop any tag that became a descendant of another member in the same set
     const cleaned = mapped.filter((t) => !mapped.some((other) => other !== t && isUnder(t, other)));
     if (cleaned.length > 0) exclusivities.push({ id: rule.id, mode: rule.mode, tags: cleaned });
   }
+
+  // 4. Implications: drop hierarchy-redundant (child ⇒ parent) and invalid (parent ⇒ child) edges,
+  //    then add surviving edges while rejecting any that create a cycle or contradict exclusivity.
+  const rawImplications: Record<string, string[]> = {};
+  for (const [k, vs] of Object.entries(rules.implications ?? {})) {
+    const key = mapTag(k);
+    if (!key) continue;
+    const list = [...new Set([...(rawImplications[key] ?? []), ...vs.map(mapTag)])]
+      .filter((v) => v && !isUnder(key, v) && !isUnder(v, key))
+      .sort();
+    if (list.length) rawImplications[key] = list;
+  }
+
+  const implications: Record<string, string[]> = {};
+  const hasExclusivityContradiction = (candidate: TagRules): boolean => {
+    for (const rule of candidate.exclusivities) {
+      if (rule.tags.length < 2) continue;
+      for (const a of rule.tags) {
+        const implied = expandImplications(candidate, [a]);
+        for (const imp of implied) {
+          for (const b of rule.tags) {
+            if (b !== a && isUnder(imp, b)) return true;
+          }
+        }
+      }
+      for (const trig of Object.keys(candidate.implications)) {
+        const matched = rule.tags.find((a) => trig !== a && isUnder(trig, a));
+        if (!matched) continue;
+        const implied = expandImplications(candidate, [trig]);
+        for (const imp of implied) {
+          for (const b of rule.tags) {
+            if (b !== matched && isUnder(imp, b)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  for (const key of Object.keys(rawImplications).sort()) {
+    for (const v of rawImplications[key]!) {
+      const prev = implications[key];
+      implications[key] = prev ? [...prev, v] : [v];
+      const candidate: TagRules = { aliases, implications, folderImplications, exclusivities };
+      const createsCycle = Object.entries(implications).some(([k, list]) => reachesUnder(candidate, list, k));
+      if (createsCycle || hasExclusivityContradiction(candidate)) {
+        if (prev) implications[key] = prev;
+        else delete implications[key];
+      }
+    }
+  }
+
   return sanitizeRules({ aliases, implications, folderImplications, exclusivities });
 }
 

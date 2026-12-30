@@ -482,6 +482,11 @@ export async function rename(oldName: string, newName: string) {
     const affected = await tx.tag.findMany({
       where: { OR: [{ name: from }, { name: { startsWith: from + "/" } }] },
     });
+    // When moving a tag under itself (e.g. `a` → `a/b`), rename deepest
+    // descendants first so an ancestor never collides with an un-moved child.
+    if (isUnder(to, from)) {
+      affected.sort((a, b) => b.name.length - a.name.length);
+    }
     for (const tag of affected) {
       const suffix = tag.name.slice(from.length); // "" or "/..."
       const target = to + suffix;

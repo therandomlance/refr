@@ -40,11 +40,13 @@ import {
   removeTagFromExclusivityRule,
   resolveAlias,
   resolveExplicitTagsBatch,
+  rewriteRuleTags,
   sanitizeRules,
   setExclusivityMode,
   validateRules,
   type TagRules,
 } from "refr/lib/tag-rules";
+import { isUnder } from "refr/lib/tag-names";
 
 // tag-rules.json is global to the shared test data dir: every test here leaves
 // it removed so other suites' setTags calls see no rules.
@@ -235,6 +237,80 @@ describe("tag rules (pure)", () => {
     r = removeExclusivityRule(r, id);
     expect(r.exclusivities).toEqual([]);
   });
+
+  it("rewriteRuleTags keeps rules valid across hierarchy moves, cycles, alias chains, and exclusivity conflicts", () => {
+    const renameMap = (from: string, to: string) => (name: string) =>
+      isUnder(name, from) ? to + name.slice(from.length) : name;
+
+    // 1. Standard prefix rename updates alias targets, implication keys/values, folder targets, and exclusivities
+    const base = rules({
+      aliases: { fig: "ref/figure", fpose: "ref/figure/pose" },
+      implications: { "ref/figure/pose": ["study/anatomy"], "artist/a": ["ref/figure"] },
+      folderImplications: { "refs/life": ["ref/figure"] },
+      exclusivities: [{ id: "ex-1", mode: "hard", tags: ["ref/figure", "ref/landscape"] }],
+    });
+    const renamed = rewriteRuleTags(base, renameMap("ref", "reference"));
+    expect(renamed).toEqual({
+      aliases: { fig: "reference/figure", fpose: "reference/figure/pose" },
+      implications: { "artist/a": ["reference/figure"], "reference/figure/pose": ["study/anatomy"] },
+      folderImplications: { "refs/life": ["reference/figure"] },
+      exclusivities: [{ id: "ex-1", mode: "hard", tags: ["reference/figure", "reference/landscape"] }],
+    });
+    expect(validateRules(renamed)).toEqual([]);
+
+    // 2. Moving a trigger under its implied parent drops the now-redundant hierarchy implication
+    const redundant = rewriteRuleTags(
+      rules({ implications: { zootopia: ["artwork/furry", "medium/film"] } }),
+      renameMap("zootopia", "artwork/furry/zootopia"),
+    );
+    expect(redundant.implications).toEqual({ "artwork/furry/zootopia": ["medium/film"] });
+    expect(validateRules(redundant)).toEqual([]);
+
+    // 3. Moving an implied tag under its trigger drops the invalid parent ⇒ child implication
+    const parentToChild = rewriteRuleTags(
+      rules({ implications: { furry: ["anthro"] } }),
+      renameMap("anthro", "furry/anthro"),
+    );
+    expect(parentToChild.implications).toEqual({});
+    expect(validateRules(parentToChild)).toEqual([]);
+
+    // 4. Merging/renaming into an implication loop breaks the cycle
+    const cycled = rewriteRuleTags(
+      rules({ implications: { a: ["b"], c: ["a"] } }),
+      renameMap("c", "b"),
+    );
+    expect(validateRules(cycled)).toEqual([]);
+    expect(cycled.implications).toEqual({ a: ["b"] });
+
+    // 5. Renaming an alias target inside its own alias source drops the degenerate alias
+    const selfNestedAlias = rewriteRuleTags(
+      rules({ aliases: { fig: "ref/figure" }, implications: { "ref/figure": ["study"] } }),
+      renameMap("ref/figure", "fig/body"),
+    );
+    expect(selfNestedAlias.aliases).toEqual({});
+    expect(selfNestedAlias.implications).toEqual({ "fig/body": ["study"] });
+    expect(validateRules(selfNestedAlias)).toEqual([]);
+
+    // 6. Renaming an alias target onto another alias collapses the chain instead of creating an invalid chain
+    const chainedAlias = rewriteRuleTags(
+      rules({ aliases: { a: "x", b: "y" }, implications: { x: ["z"] } }),
+      renameMap("x", "b"),
+    );
+    expect(chainedAlias.aliases).toEqual({ a: "y", b: "y" });
+    expect(chainedAlias.implications).toEqual({ y: ["z"] });
+    expect(validateRules(chainedAlias)).toEqual([]);
+
+    // 7. Renaming an implication trigger under a mutually exclusive peer drops the contradicting implication
+    const exclConflict = rewriteRuleTags(
+      rules({
+        implications: { sunrise: ["time/day", "mood/warm"] },
+        exclusivities: [{ id: "ex-1", mode: "hard", tags: ["time/day", "time/night"] }],
+      }),
+      renameMap("sunrise", "time/night/sunrise"),
+    );
+    expect(exclConflict.implications).toEqual({ "time/night/sunrise": ["mood/warm"] });
+    expect(validateRules(exclConflict)).toEqual([]);
+  });
 });
 
 describe("tag rules (applied)", () => {
@@ -276,8 +352,15 @@ describe("tag rules (applied)", () => {
     await rename("trmedium", "trmed");
     expect(getRules().implications["trartist/x"]).toEqual(["trmed/digital"]);
     expect(getRules().implications["trmed/digital"]).toEqual(["trstyle/paint"]);
+    // alias target also follows prefix renames and stays valid across back-to-back renames
+    await rename("trref", "trreference");
+    expect(getRules().aliases.trfig).toBe("trreference/figure");
+    await rename("trreference/figure", "trreference/body");
+    expect(getRules().aliases.trfig).toBe("trreference/body");
+    expect(validateRules(getRules())).toEqual([]);
     await merge(["trstyle/paint"], "trstyle/painterly");
     expect(getRules().implications["trmed/digital"]).toEqual(["trstyle/painterly"]);
+    expect(validateRules(getRules())).toEqual([]);
   });
 
   it("applyToExisting renames alias-named tags and backfills implications", async () => {

@@ -34,6 +34,7 @@ import {
   type SuggestionScope,
   type SuggestionScopeOption,
 } from "refr/lib/suggestion-scopes";
+import { isUnder, normalize } from "refr/lib/tag-names";
 import type { Sort, Token } from "refr/server/services/search";
 
 type BrowseMode = "tags" | "folders" | "visual";
@@ -309,12 +310,43 @@ export default function BrowsePage() {
   const invalidateAfterTagStructure = () => {
     void utils.browse.tagTree.invalidate();
     void utils.tags.invalidate();
+    void utils.tagRules.invalidate();
+    void utils.settings.invalidate();
     void utils.files.invalidate();
     void utils.search.invalidate();
+    void utils.ml.invalidate();
   };
-  const renameM = api.tags.rename.useMutation({ onSuccess: invalidateAfterTagStructure });
-  const mergeM = api.tags.merge.useMutation({ onSuccess: invalidateAfterTagStructure });
-  const deleteM = api.tags.delete.useMutation({ onSuccess: invalidateAfterTagStructure });
+  const renameM = api.tags.rename.useMutation({
+    onSuccess: (_data, vars) => {
+      invalidateAfterTagStructure();
+      if (mode === "tags" && selected) {
+        const from = normalize(vars.oldName);
+        const to = normalize(vars.newName);
+        if (from && to && from !== to && isUnder(selected, from)) {
+          selectNode(to + selected.slice(from.length));
+        }
+      }
+    },
+  });
+  const mergeM = api.tags.merge.useMutation({
+    onSuccess: (_data, vars) => {
+      invalidateAfterTagStructure();
+      if (mode === "tags" && selected) {
+        const to = normalize(vars.target);
+        if (to && vars.sources.some((s) => normalize(s) === selected)) {
+          selectNode(to);
+        }
+      }
+    },
+  });
+  const deleteM = api.tags.delete.useMutation({
+    onSuccess: (_data, vars) => {
+      invalidateAfterTagStructure();
+      if (mode === "tags" && selected && isUnder(selected, normalize(vars.name))) {
+        selectNode(null);
+      }
+    },
+  });
   const decisions = useSuggestionActions(mode === "tags" ? selected : null);
 
   const tagNames = useMemo(() => (tags.data ?? []).filter((t) => t.count > 0).map((t) => t.name), [tags.data]);

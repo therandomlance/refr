@@ -41,6 +41,22 @@ describe("tags", () => {
     expect(await tagNamesOf("t2")).toEqual(["a/c/c", "x"]);
   });
 
+  it("rename moving a tag under itself keeps parent and child distinct", async () => {
+    const hashes = ["nest1", "nest2"];
+    await db.file.createMany({ data: hashes.map((hash) => ({ hash, size: 1, mtime: new Date(), mediaType: "image" as const })) });
+    try {
+      await setTags(["nest1"], ["nestroot"], []);
+      await setTags(["nest2"], ["nestroot/sub"], []);
+      await rename("nestroot", "nestroot/sub");
+      expect(await tagNamesOf("nest1")).toEqual(["nestroot/sub"]);
+      expect(await tagNamesOf("nest2")).toEqual(["nestroot/sub/sub"]);
+    } finally {
+      await db.file.deleteMany({ where: { hash: { in: hashes } } });
+      await db.tag.deleteMany({ where: { name: { startsWith: "nestroot" } } });
+      invalidateTreeCache();
+    }
+  });
+
   it("merge dedupes links", async () => {
     await merge(["x"], "a/c/c");
     expect(await tagNamesOf("t2")).toEqual(["a/c/c"]);

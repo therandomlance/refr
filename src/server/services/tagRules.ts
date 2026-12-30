@@ -40,21 +40,23 @@ export class TagRulesInvalid extends Error {
   }
 }
 
-// Re-read when the file's mtime changes so hand edits apply without a restart
-// (same approach as config.get()).
-let cache: { mtime: number; rules: TagRules } | null = null;
+// Re-read when the file changes on disk so hand edits and cross-instance writes
+// apply without a restart (keyed by mtime+size+ino so same-ms atomic rewrites
+// still invalidate the cache).
+let cache: { key: string; rules: TagRules } | null = null;
 
 export function getRules(): TagRules {
-  let mtime = 0;
+  let key = "";
   try {
-    mtime = fs.statSync(paths.tagRules).mtimeMs;
+    const st = fs.statSync(paths.tagRules);
+    key = `${st.mtimeMs}:${st.size}:${st.ino}`;
   } catch {
     cache = null;
     return EMPTY_RULES;
   }
-  if (cache?.mtime === mtime) return cache.rules;
+  if (cache?.key === key) return cache.rules;
   const rules = sanitizeRules(readJson(paths.tagRules, rulesSchema) ?? EMPTY_RULES);
-  cache = { mtime, rules };
+  cache = { key, rules };
   return rules;
 }
 
