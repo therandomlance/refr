@@ -4,7 +4,7 @@ import { Icon } from "./icon";
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 
-type Notice = { message: string; error?: boolean; undo?: () => Promise<void> };
+type Notice = { message: string; error?: boolean; busy?: boolean; undo?: () => Promise<void> };
 // ponytail: one latest-action undo, not a history; use a command stack if multi-step undo is needed.
 const FeedbackContext = createContext<(notice: Notice) => void>(() => undefined);
 
@@ -17,12 +17,13 @@ export function ActionFeedback({ children }: { children: React.ReactNode }) {
   const client = useQueryClient();
   // meta.silent: background writes (board autosave) never show "Working…"
   const pending = useIsMutating({ predicate: (m) => !m.options.meta?.silent }) > 0 || undoing;
+  const busy = pending || Boolean(notice?.busy);
 
   useEffect(() => {
-    if (!notice || pending) return;
+    if (!notice || busy) return;
     const t = setTimeout(() => setNotice(null), 5000);
     return () => clearTimeout(t);
-  }, [notice, pending]);
+  }, [notice, busy]);
 
   useEffect(() => client.getMutationCache().subscribe((event) => {
     if (event.type !== "updated") return;
@@ -42,7 +43,12 @@ export function ActionFeedback({ children }: { children: React.ReactNode }) {
       setNotice({ message: "Undone." });
     } catch (error) {
       // Keep the undo available if a transient failure prevented it.
-      setNotice({ ...notice, message: error instanceof Error ? error.message : "Undo failed. Please try again.", error: true });
+      setNotice({
+        ...notice,
+        busy: undefined,
+        message: error instanceof Error ? error.message : "Undo failed. Please try again.",
+        error: true,
+      });
     } finally {
       setUndoing(false);
     }
@@ -52,10 +58,10 @@ export function ActionFeedback({ children }: { children: React.ReactNode }) {
     <FeedbackContext.Provider value={notify}>
       {children}
       {(pending || notice) && (
-        <div className="action-feedback" aria-busy={pending} data-tone={pending ? "busy" : notice?.error ? "error" : undefined}>
-          <span role={notice?.error ? "alert" : "status"}>{pending ? "Working…" : notice?.message}</span>
-          {notice?.undo && <button className="btn" disabled={pending} onClick={() => void undo()}>Undo</button>}
-          <button className="btn" aria-label="Dismiss notification" disabled={pending} onClick={() => setNotice(null)}><Icon name="close" /></button>
+        <div className="action-feedback" aria-busy={busy} data-tone={busy ? "busy" : notice?.error ? "error" : undefined}>
+          <span role={notice?.error ? "alert" : "status"}>{pending && !notice?.busy ? "Working…" : notice?.message}</span>
+          {notice?.undo && <button className="btn" disabled={busy} onClick={() => void undo()}>Undo</button>}
+          <button className="btn" aria-label="Dismiss notification" disabled={busy} onClick={() => setNotice(null)}><Icon name="close" /></button>
         </div>
       )}
     </FeedbackContext.Provider>

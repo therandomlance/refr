@@ -8,6 +8,12 @@ import {
   applyExactTagChangesToCaches,
   patchOptimisticTagCaches,
 } from "refr/lib/optimistic-tags";
+import {
+  ChunkedTagEditError,
+  createChunkedTagUndoRunner,
+  runChunkedTagEdit,
+  type TagUndoChange,
+} from "refr/lib/tag-batches";
 import { useActionFeedback } from "./action-feedback";
 
 type TagInput = RouterInputs["tags"]["setTags"];
@@ -87,6 +93,7 @@ export function useTagEdit() {
   const notify = useActionFeedback();
   const utils = api.useUtils();
   const queryClient = useContext(QueryClientContext);
+  const [pendingOps, setPendingOps] = useState(0);
   // silent: optimistic tag edits shouldn't flash a blocking "Working…" spinner
   const edit = api.tags.setTags.useMutation({ meta: { customFeedback: true, silent: true } });
   const undo = api.tags.undo.useMutation({ meta: { customFeedback: true, silent: true } });
@@ -118,11 +125,59 @@ export function useTagEdit() {
     void utils.search?.query?.invalidate?.();
   }, [queryClient, utils]);
 
+  const createUndo = (changes: TagUndoChange[], onUndo?: () => void) => {
+    const runUndo = createChunkedTagUndoRunner(changes, {
+      executeChunk: (chunk) => undo.mutateAsync({ changes: chunk }),
+      onStart: (remaining, progress) => {
+        const undoCtx = readTagContext(queryClient);
+        const inverted = remaining.map((c) => ({
+          fileId: c.fileId,
+          before: c.after,
+          after: c.before,
+        }));
+        if (queryClient) {
+          applyExactTagChangesToCaches(queryClient, inverted, {
+            rules: undoCtx.rules,
+            excludedTimelineTags: undoCtx.excludedTimelineTags,
+            updateTagTree: true,
+          });
+        }
+        if (progress.chunkCount > 1) {
+          notify({
+            message: `Undoing tags… (0 / ${progress.total.toLocaleString()})`,
+            busy: true,
+          });
+        }
+      },
+      onProgress: (progress) => {
+        if (progress.chunkCount > 1 && progress.processed < progress.total) {
+          notify({
+            message: `Undoing tags… (${progress.processed.toLocaleString()} / ${progress.total.toLocaleString()})`,
+            busy: true,
+          });
+        }
+      },
+    });
+    return async () => {
+      try {
+        await runUndo();
+        invalidate(true);
+        onUndo?.();
+      } catch (undoErr) {
+        invalidate(true);
+        throw undoErr;
+      }
+    };
+  };
+
   const mutateAsync = async (input: TagInput, callbacks: Callbacks = {}) => {
+    if (input.fileIds.length === 0) return { changes: [] as TagUndoChange[] };
+
     const { rules, excludedTimelineTags } = readTagContext(queryClient);
     const hadRemovals = (input.remove?.length ?? 0) > 0;
     const state = queryClient ? getSyncState(queryClient) : null;
 
+    setPendingOps((n) => n + 1);
     if (state) {
       state.inFlight++;
       if (state.timer) {
@@ -155,7 +210,32 @@ export function useTagEdit() {
       : null;
 
     try {
-      const result = await edit.mutateAsync(input);
+      const result = await runChunkedTagEdit({
+        fileIds: input.fileIds,
+        executeChunk: (chunkFileIds) => edit.mutateAsync({ ...input, fileIds: chunkFileIds }),
+        onStart: (progress) => {
+          if (progress.chunkCount > 1) {
+            notify({
+              message: `Updating tags… (0 / ${progress.total.toLocaleString()})`,
+              busy: true,
+            });
+          }
+        },
+        onChunkDone: (chunkChanges, progress) => {
+          if (queryClient && chunkChanges.length > 0) {
+            applyExactTagChangesToCaches(queryClient, chunkChanges, {
+              rules,
+              excludedTimelineTags,
+            });
+          }
+          if (progress.chunkCount > 1 && progress.processed < progress.total) {
+            notify({
+              message: `Updating tags… (${progress.processed.toLocaleString()} / ${progress.total.toLocaleString()})`,
+              busy: true,
+            });
+          }
+        },
+      });
       if (state) state.inFlight = Math.max(0, state.inFlight - 1);
 
       const removedAnyTag =
@@ -164,12 +244,6 @@ export function useTagEdit() {
           const afterSet = new Set(c.after);
           return c.before.some((t) => !afterSet.has(t));
         });
-      if (queryClient && result.changes.length > 0) {
-        applyExactTagChangesToCaches(queryClient, result.changes, {
-          rules,
-          excludedTimelineTags,
-        });
-      }
       if (!callbacks.deferInvalidate) {
         if (queryClient) scheduleSurgicalInvalidate(queryClient, removedAnyTag);
         else invalidate(removedAnyTag);
@@ -177,48 +251,44 @@ export function useTagEdit() {
       callbacks.onSuccess?.();
       notify({
         message: result.changes.length ? "Tags updated." : "Tags already up to date.",
-        undo: result.changes.length ? async () => {
-          const undoCtx = readTagContext(queryClient);
-          const inverted = result.changes.map((c) => ({
-            fileId: c.fileId,
-            before: c.after,
-            after: c.before,
-          }));
-          if (queryClient) {
-            applyExactTagChangesToCaches(queryClient, inverted, {
-              rules: undoCtx.rules,
-              excludedTimelineTags: undoCtx.excludedTimelineTags,
-              updateTagTree: true,
-            });
-          }
-          try {
-            await undo.mutateAsync({ changes: result.changes });
-            invalidate(true);
-            callbacks.onUndo?.();
-          } catch (undoErr) {
-            invalidate(true);
-            throw undoErr;
-          }
-        } : undefined,
+        undo: result.changes.length ? createUndo(result.changes, callbacks.onUndo) : undefined,
       });
-      return result;
+      return { changes: result.changes };
     } catch (error) {
       if (state) state.inFlight = Math.max(0, state.inFlight - 1);
+      const partial = error instanceof ChunkedTagEditError ? error : null;
+      const cause = partial ? partial.cause : error;
       // Roll back optimistic state immediately when no newer overlapping edit is active,
-      // and always resync with the server so cache stays authoritative.
+      // then reapply any already-committed chunks and resync with the server.
       if (patch && (!state || state.inFlight === 0)) {
         patch.rollback();
+        if (queryClient && partial && partial.changes.length > 0) {
+          applyExactTagChangesToCaches(queryClient, partial.changes, {
+            rules,
+            excludedTimelineTags,
+          });
+        }
       }
       if (queryClient && state && state.inFlight > 0) {
         scheduleSurgicalInvalidate(queryClient, true);
       } else {
         invalidate(true);
       }
-      throw error;
+      if (partial && partial.processed > 0) {
+        const reason = cause instanceof Error ? cause.message : "Action failed. Please try again.";
+        notify({
+          message: `Updated ${partial.processed.toLocaleString()} of ${partial.total.toLocaleString()} files before an error: ${reason}`,
+          error: true,
+          undo: partial.changes.length > 0 ? createUndo(partial.changes, callbacks.onUndo) : undefined,
+        });
+      }
+      throw cause;
+    } finally {
+      setPendingOps((n) => Math.max(0, n - 1));
     }
   };
   return {
-    isPending: edit.isPending || undo.isPending,
+    isPending: pendingOps > 0 || edit.isPending || undo.isPending,
     invalidate,
     mutateAsync,
     mutate: (input: TagInput, callbacks?: Callbacks) => { void mutateAsync(input, callbacks).catch(() => undefined); },
