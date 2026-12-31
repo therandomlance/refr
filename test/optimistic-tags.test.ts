@@ -128,6 +128,17 @@ describe("optimistic tag computation", () => {
 
     // suggest:<tag> searches keep tiles visible for useSuggestionActions
     expect(fileMatchesSearchTokens(["art"], [makeToken({ tag: "suggest:art" })], rules)).toBe(true);
+
+    // timelineFilter option excludes timeline-excluded tags (and descendants) from non-empty searches
+    expect(
+      fileMatchesSearchTokens(["art", "archive/2024"], [makeToken({ tag: "art" })], rules, ["archive"], true),
+    ).toBe(false);
+    expect(
+      fileMatchesSearchTokens(["art", "archive/2024"], [makeToken({ tag: "art" })], rules, ["archive"], false),
+    ).toBe(true);
+    expect(
+      fileMatchesSearchTokens(["art"], [makeToken({ tag: "art" })], rules, ["archive"], true),
+    ).toBe(true);
   });
 
   it("updates tag tree counts incrementally", () => {
@@ -226,5 +237,38 @@ describe("patchOptimisticTagCaches & rollback", () => {
     expect(qc.getQueryData(forFilesKey)).toEqual([]);
     expect((qc.getQueryData<{ pages: { items: FileSummary[] }[] }>(browseKey)!).pages[0]!.items.map((f) => f.id)).toEqual(["f2"]);
     expect(qc.getQueryData(tagTreeKey)).toEqual([{ name: "art", count: 1 }]);
+  });
+
+  it("removes timeline-excluded files from timelineFilter searches without affecting unfiltered searches of the same tokens", () => {
+    const qc = new QueryClient();
+    const f1 = mkFile("f1", ["art"], 1700000000000);
+    const f2 = mkFile("f2", ["art"], 1700000000500);
+    const tokens = [makeToken({ tag: "art" })];
+    const filteredKey = [["search", "query"], { input: { tokens, timelineFilter: true, sort: "date" }, type: "infinite" }] as const;
+    const filteredBucketsKey = [["search", "timeline"], { input: { tokens, timelineFilter: true }, type: "query" }] as const;
+    const unfilteredKey = [["search", "query"], { input: { tokens, sort: "date" }, type: "infinite" }] as const;
+    const unfilteredBucketsKey = [["search", "timeline"], { input: { tokens }, type: "query" }] as const;
+
+    qc.setQueryData(filteredKey, { pages: [{ items: [f1, f2], nextCursor: null }], pageParams: [undefined] });
+    qc.setQueryData(filteredBucketsKey, [{ year: 2023, month: 11, count: 2, minMtime: 1700000000000, maxMtime: 1700000000500 }]);
+    qc.setQueryData(unfilteredKey, { pages: [{ items: [f1, f2], nextCursor: null }], pageParams: [undefined] });
+    qc.setQueryData(unfilteredBucketsKey, [{ year: 2023, month: 11, count: 2, minMtime: 1700000000000, maxMtime: 1700000000500 }]);
+
+    patchOptimisticTagCaches(qc, {
+      fileIds: ["f1"],
+      add: ["archive"],
+      remove: [],
+      rules,
+      excludedTimelineTags: ["archive"],
+    });
+
+    expect((qc.getQueryData<{ pages: { items: FileSummary[] }[] }>(filteredKey)!).pages[0]!.items.map((f) => f.id)).toEqual(["f2"]);
+    expect(qc.getQueryData(filteredBucketsKey)).toEqual([
+      { year: 2023, month: 11, count: 1, minMtime: 1700000000000, maxMtime: 1700000000500 },
+    ]);
+    expect((qc.getQueryData<{ pages: { items: FileSummary[] }[] }>(unfilteredKey)!).pages[0]!.items.map((f) => f.id)).toEqual(["f1", "f2"]);
+    expect(qc.getQueryData(unfilteredBucketsKey)).toEqual([
+      { year: 2023, month: 11, count: 2, minMtime: 1700000000000, maxMtime: 1700000000500 },
+    ]);
   });
 });

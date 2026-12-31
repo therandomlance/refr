@@ -83,17 +83,32 @@ function orSql(parts: Sql[]): Sql {
 }
 
 /** Resolve tokens to SQL WHERE, pre-evaluating any residual color: tokens (e.g. mixed `~color ~tag` ORs)
- *  against the in-memory color index so packed FileColor BLOBs never need SQL float scanning. */
-export async function resolveTokensWhere(tokens: Token[], opts?: { model?: string }): Promise<Sql> {
+ *  against the in-memory color index so packed FileColor BLOBs never need SQL float scanning.
+ *  When `timelineFilter` is true, also ANDs `mainTimelineWhere()` (Settings → Timeline exclusions). */
+export async function resolveTokensWhere(
+  tokens: Token[],
+  opts?: { model?: string; timelineFilter?: boolean },
+): Promise<Sql> {
   const colorTokens = tokens.filter((t) => tokenToColorGroup(t) !== null);
-  if (colorTokens.length === 0) return tokensToWhere(tokens, opts);
-  const resolvedColors = new Map<Token, number[]>();
-  for (const t of colorTokens) {
-    const g = tokenToColorGroup(t)!;
-    const m = await matchColorsInMemory({ andGroups: [g], orGroups: [], notGroups: [] });
-    resolvedColors.set(t, m.intIds);
+  let base: Sql;
+  if (colorTokens.length === 0) {
+    base = tokensToWhere(tokens, opts);
+  } else {
+    const resolvedColors = new Map<Token, number[]>();
+    for (const t of colorTokens) {
+      const g = tokenToColorGroup(t)!;
+      const m = await matchColorsInMemory({ andGroups: [g], orGroups: [], notGroups: [] });
+      resolvedColors.set(t, m.intIds);
+    }
+    base = tokensToWhere(tokens, { ...opts, resolvedColors });
   }
-  return tokensToWhere(tokens, { ...opts, resolvedColors });
+  if (!opts?.timelineFilter) return base;
+  const timeline = mainTimelineWhere();
+  if (!timeline) return base;
+  return {
+    text: `(${base.text}) AND (${timeline.text})`,
+    params: [...base.params, ...timeline.params],
+  };
 }
 
 /** Is there any row (matching `where`) newer than (mtime, id)? Drives

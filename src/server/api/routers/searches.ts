@@ -12,9 +12,10 @@ export const searchesRouter = createTRPCRouter({
         name: z.string().min(1),
         tokens: z.array(tokenSchema),
         sort: z.enum(["date", "name", "size", "random", "similarity"]).optional(),
+        timelineFilter: z.boolean().optional(),
       }),
     )
-    .mutation(({ input }) => searches.save(input.name, input.tokens, input.sort)),
+    .mutation(({ input }) => searches.save(input.name, input.tokens, input.sort, input.timelineFilter)),
 
   delete: protectedProcedure
     .input(z.object({ name: z.string().min(1) }))

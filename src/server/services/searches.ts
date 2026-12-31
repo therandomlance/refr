@@ -29,6 +29,7 @@ const searchNodeSchema = z.object({
   name: z.string().min(1),
   tokens: z.array(tokenSchema),
   sort: sortEnum.optional(),
+  timelineFilter: z.boolean().optional(),
 });
 const folderNodeSchema = z.lazy(() =>
   z.object({ t: z.literal("folder"), name: z.string().min(1), children: z.array(nodeSchema) }),
@@ -69,7 +70,12 @@ function persist(items: SavedNode[]) {
 
 // ---------------------------------------------------------------- search ops
 
-export function save(name: string, tokens: SavedSearchNode["tokens"], sort?: SavedSearchNode["sort"]) {
+export function save(
+  name: string,
+  tokens: SavedSearchNode["tokens"],
+  sort?: SavedSearchNode["sort"],
+  timelineFilter?: boolean,
+) {
   if (!name.trim()) throw new Error("search name cannot be empty");
   const items = list();
   const existing = findSearch(items, name);
@@ -77,8 +83,16 @@ export function save(name: string, tokens: SavedSearchNode["tokens"], sort?: Sav
     existing.tokens = tokens;
     if (sort) existing.sort = sort;
     else delete existing.sort;
+    if (timelineFilter !== undefined) existing.timelineFilter = timelineFilter;
+    else delete existing.timelineFilter;
   } else {
-    items.push({ t: "search", name, tokens, ...(sort ? { sort } : {}) });
+    items.push({
+      t: "search",
+      name,
+      tokens,
+      ...(sort ? { sort } : {}),
+      ...(timelineFilter !== undefined ? { timelineFilter } : {}),
+    });
   }
   persist(items);
 }

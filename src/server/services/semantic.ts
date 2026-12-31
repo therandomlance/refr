@@ -23,14 +23,14 @@ function parseSkip(raw: string | null | undefined): number {
 }
 
 async function resolvePrefilterIds(input: {
-  sqlTokens: Token[];
+  hasSqlFilter: boolean;
   where: { text: string; params: unknown[] };
   colorMatch: { mode: "include" | "exclude"; ids: string[]; intIds: number[] } | null;
   colorSet: ReadonlySet<string> | null;
   excludeId: string | null;
   limit: number;
 }): Promise<string[] | null> {
-  const { sqlTokens, where, colorMatch, colorSet, excludeId, limit } = input;
+  const { hasSqlFilter, where, colorMatch, colorSet, excludeId, limit } = input;
 
   // Color-only include filter (or combined with SQL when the color set is already selective):
   // filter the color integer IDs via CROSS JOIN json_each directly against File.id PK.
@@ -43,7 +43,7 @@ async function resolvePrefilterIds(input: {
     return excludeId ? rows.map((r) => r.id).filter((id) => id !== excludeId) : rows.map((r) => r.id);
   }
 
-  if (sqlTokens.length === 0) return null;
+  if (!hasSqlFilter) return null;
 
   const probeRows = await db.$queryRawUnsafe<{ id: string }[]>(
     `SELECT f.hash AS id FROM File f WHERE ${where.text} LIMIT ?`,
@@ -80,9 +80,10 @@ export async function vectorSearch(
   pageSize: number,
   excludeId: string | null,
   fetchPage: FetchPage = ml.knn,
-  opts?: { fetchFiltered?: FetchFilteredPage; prefilterLimit?: number },
+  opts?: { fetchFiltered?: FetchFilteredPage; prefilterLimit?: number; timelineFilter?: boolean },
 ) {
   const model = ml.currentModelId();
+  const timelineFilter = Boolean(opts?.timelineFilter);
   const colorExtracted = extractColorFilter(tagChips);
   const colorMatch = colorExtracted ? await matchColorsInMemory(colorExtracted.filter) : null;
   if (colorMatch?.mode === "include" && colorMatch.ids.length === 0) {
@@ -90,7 +91,9 @@ export async function vectorSearch(
   }
   const colorSet = colorMatch ? new Set(colorMatch.ids) : null;
   const sqlTokens = colorExtracted ? colorExtracted.rest : tagChips;
-  const where = await resolveTokensWhere(sqlTokens, { model });
+  const hasSqlFilter = sqlTokens.length > 0 || timelineFilter;
+  const hasFilter = tagChips.length > 0 || timelineFilter;
+  const where = await resolveTokensWhere(sqlTokens, { model, timelineFilter });
 
   const fetchFiltered: FetchFilteredPage | undefined =
     opts?.fetchFiltered ??
@@ -99,10 +102,10 @@ export async function vectorSearch(
       : undefined);
 
   const isPrefilterCursor = cursor?.startsWith("p:") ?? false;
-  if (fetchFiltered && tagChips.length > 0 && (!cursor || isPrefilterCursor)) {
+  if (fetchFiltered && hasFilter && (!cursor || isPrefilterCursor)) {
     const baseLimit = opts?.prefilterLimit ?? VECTOR_PREFILTER_LIMIT;
     const prefilterIds = await resolvePrefilterIds({
-      sqlTokens,
+      hasSqlFilter,
       where,
       colorMatch,
       colorSet,
@@ -129,7 +132,7 @@ export async function vectorSearch(
 
   const skip = parseSkip(isPrefilterCursor ? cursor!.slice(2) : cursor);
   // Without tag/filter chips, avoid over-fetching 2000 kNN hits + 134KB json_each just to return 200.
-  let batchSize = tagChips.length === 0 ? Math.min(2000, Math.max(pageSize + 16, 64)) : 2000;
+  let batchSize = !hasFilter ? Math.min(2000, Math.max(pageSize + 16, 64)) : 2000;
   const items: Hit[] = [];
   let consumed = skip;
   while (items.length < pageSize) {
@@ -162,7 +165,7 @@ export async function vectorSearch(
     }
     consumed += examined;
     if (batch.length < batchSize) break;
-    if (tagChips.length > 0 && items.length < pageSize && matchedInBatch * 10 < batch.length) {
+    if (hasFilter && items.length < pageSize && matchedInBatch * 10 < batch.length) {
       batchSize = Math.min(MAX_STREAM_BATCH, batchSize * 2);
     }
   }
@@ -173,7 +176,12 @@ export async function vectorSearch(
 }
 
 const fallbackNotice = "Semantic search is unavailable; showing tag-only results.";
-async function fallback(tagChips: Token[], cursor: string | null | undefined, pageSize: number) {
+async function fallback(
+  tagChips: Token[],
+  cursor: string | null | undefined,
+  pageSize: number,
+  timelineFilter = false,
+) {
   if (cursor && !cursor.startsWith("tag:")) {
     // A ranking change cannot be appended to the old list; the grid restarts it.
     return { items: [], nextCursor: null, prevCursor: null, notice: fallbackNotice, restart: true };
@@ -181,10 +189,12 @@ async function fallback(tagChips: Token[], cursor: string | null | undefined, pa
   const model = ml.currentModelId();
   const colorExtracted = extractColorFilter(tagChips);
   const nonColorWhere = colorExtracted
-    ? (colorExtracted.rest.length === 0 ? null : await resolveTokensWhere(colorExtracted.rest, { model }))
+    ? (colorExtracted.rest.length === 0 && !timelineFilter
+        ? null
+        : await resolveTokensWhere(colorExtracted.rest, { model, timelineFilter }))
     : undefined;
   const page = await executeList({
-    where: await resolveTokensWhere(tagChips, { model }),
+    where: await resolveTokensWhere(tagChips, { model, timelineFilter }),
     nonColorWhere,
     colorFilter: colorExtracted?.filter,
     sort: "date",
@@ -195,16 +205,19 @@ async function fallback(tagChips: Token[], cursor: string | null | undefined, pa
 }
 
 async function withFallback(
-  tagChips: Token[], cursor: string | null | undefined, pageSize: number,
+  tagChips: Token[],
+  cursor: string | null | undefined,
+  pageSize: number,
+  timelineFilter: boolean,
   run: () => Promise<Awaited<ReturnType<typeof vectorSearch>> & { notice?: string }>,
 ) {
   // Keep a fallback list in date order through pagination, even if ML recovers.
   // Use cached ml.isReady() instead of ml.status() (which runs 6 full DB count queries).
-  if (cursor?.startsWith("tag:") || !(await ml.isReady())) return fallback(tagChips, cursor, pageSize);
+  if (cursor?.startsWith("tag:") || !(await ml.isReady())) return fallback(tagChips, cursor, pageSize, timelineFilter);
   try {
     return await run();
   } catch (error) {
-    if (error instanceof ml.SidecarError) return fallback(tagChips, cursor, pageSize);
+    if (error instanceof ml.SidecarError) return fallback(tagChips, cursor, pageSize, timelineFilter);
     throw error;
   }
 }
@@ -216,10 +229,13 @@ export async function semanticSearch(
   cursor: string | null | undefined,
   pageSize: number,
   fetchPage: FetchPage = ml.knn,
+  timelineFilter = false,
 ) {
-  return withFallback(tagChips, cursor, pageSize, async () => {
+  return withFallback(tagChips, cursor, pageSize, timelineFilter, async () => {
     const [q] = await ml.embedText([textChip.tag]);
-    return q ? vectorSearch(q, tagChips, cursor, pageSize, null, fetchPage) : { items: [], nextCursor: null, prevCursor: null };
+    return q
+      ? vectorSearch(q, tagChips, cursor, pageSize, null, fetchPage, { timelineFilter })
+      : { items: [], nextCursor: null, prevCursor: null };
   });
 }
 
@@ -229,10 +245,13 @@ export async function similarSearch(
   tagChips: Token[],
   cursor: string | null | undefined,
   pageSize: number,
+  timelineFilter = false,
 ) {
-  return withFallback(tagChips, cursor, pageSize, async () => {
+  return withFallback(tagChips, cursor, pageSize, timelineFilter, async () => {
     const q = await ml.fileVector(fileId);
-    return q ? vectorSearch(q, tagChips, cursor, pageSize, fileId) : { items: [], nextCursor: null, prevCursor: null };
+    return q
+      ? vectorSearch(q, tagChips, cursor, pageSize, fileId, ml.knn, { timelineFilter })
+      : { items: [], nextCursor: null, prevCursor: null };
   });
 }
 
@@ -245,13 +264,14 @@ export async function imageSearch(
   cursor: string | null | undefined,
   pageSize: number,
   fetchPage: FetchPage = ml.knn,
+  timelineFilter = false,
 ) {
-  return withFallback(tagChips, cursor, pageSize, async () => {
+  return withFallback(tagChips, cursor, pageSize, timelineFilter, async () => {
     const q = await getCachedSearchImageVector(imageId);
     if (!q) {
       return { items: [], nextCursor: null, prevCursor: null, notice: expiredImageNotice };
     }
-    return vectorSearch(q, tagChips, cursor, pageSize, null, fetchPage);
+    return vectorSearch(q, tagChips, cursor, pageSize, null, fetchPage, { timelineFilter });
   });
 }
 
@@ -263,8 +283,9 @@ export async function suggestSearch(
   tagChips: Token[],
   cursor: string | null | undefined,
   pageSize: number,
+  timelineFilter = false,
 ) {
-  return withFallback(tagChips, cursor, pageSize, async () =>
+  return withFallback(tagChips, cursor, pageSize, timelineFilter, async () =>
     vectorSearch(
       new Float32Array(0),
       tagChips,
@@ -275,6 +296,7 @@ export async function suggestSearch(
       {
         fetchFiltered: (_vec, k, skip, includeIds) =>
           ml.suggestImagesViaEngine(tagName, { k, skip, excludeTag: tagName, includeIds }),
+        timelineFilter,
       },
     ),
   );

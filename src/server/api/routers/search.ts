@@ -34,6 +34,7 @@ export const searchRouter = createTRPCRouter({
           (tokens) => tokens.filter(isVectorToken).length <= 1,
           "Only one semantic search chip is allowed",
         ),
+        timelineFilter: z.boolean().optional(),
         sort: sortEnum.default("date"),
         cursor: z.string().nullish(),
         // timeline scrubber seek: used only for the first page (when no page cursor yet)
@@ -54,14 +55,15 @@ export const searchRouter = createTRPCRouter({
       const tagChips = tokens.filter(
         (t) => (t.kind === "tag" && !t.tag.startsWith("suggest:")) || t.kind === "cluster",
       );
+      const timelineFilter = Boolean(input.timelineFilter);
       if (textChip) {
-        return semanticSearch(textChip, tagChips, input.cursor, input.limit ?? 200);
+        return semanticSearch(textChip, tagChips, input.cursor, input.limit ?? 200, undefined, timelineFilter);
       }
       if (similarChip) {
-        return similarSearch(similarChip.tag, tagChips, input.cursor, input.limit ?? 200);
+        return similarSearch(similarChip.tag, tagChips, input.cursor, input.limit ?? 200, timelineFilter);
       }
       if (imageChip) {
-        return imageSearch(imageChip.tag, tagChips, input.cursor, input.limit ?? 200);
+        return imageSearch(imageChip.tag, tagChips, input.cursor, input.limit ?? 200, undefined, timelineFilter);
       }
       if (suggestChip) {
         return suggestSearch(
@@ -69,6 +71,7 @@ export const searchRouter = createTRPCRouter({
           tagChips,
           input.cursor,
           input.limit ?? 200,
+          timelineFilter,
         );
       }
       const clusterChip = tokens.find((t) => t.kind === "cluster" && !t.negate && !t.or);
@@ -79,14 +82,17 @@ export const searchRouter = createTRPCRouter({
       const colorRank = clusterId ? undefined : colorRankFromTokens(tokens);
       const colorExtracted = extractColorFilter(tokens);
       const model = currentModelId();
+      const applyTimeline = timelineFilter && mainTimelineWhere() !== undefined;
       const nonColorWhere = colorExtracted
-        ? (colorExtracted.rest.length === 0 ? null : await resolveTokensWhere(colorExtracted.rest, { model }))
+        ? (colorExtracted.rest.length === 0 && !applyTimeline
+            ? null
+            : await resolveTokensWhere(colorExtracted.rest, { model, timelineFilter }))
         : undefined;
       const where = tokens.length === 0
         ? withVisible(mainTimelineWhere())
         : colorExtracted
           ? undefined
-          : await resolveTokensWhere(tokens, { model });
+          : await resolveTokensWhere(tokens, { model, timelineFilter });
       if (input.month) {
         return timelineMonth(
           where,
@@ -108,23 +114,28 @@ export const searchRouter = createTRPCRouter({
 
   /** Month buckets for the timeline scrubber, scoped to the same tokens as `query`. */
   timeline: protectedProcedure
-    .input(z.object({ tokens: z.array(tokenSchema) }))
+    .input(z.object({ tokens: z.array(tokenSchema), timelineFilter: z.boolean().optional() }))
     .query(async ({ input }) => {
       if (input.tokens.length === 0) {
         return timelineBuckets(withVisible(mainTimelineWhere()));
       }
       const resolved = resolveTokens(input.tokens);
       const model = currentModelId();
+      const timelineFilter = Boolean(input.timelineFilter);
+      const applyTimeline = timelineFilter && mainTimelineWhere() !== undefined;
       const colorExtracted = extractColorFilter(resolved);
       if (colorExtracted) {
-        const nonColorWhere = colorExtracted.rest.length === 0 ? null : await resolveTokensWhere(colorExtracted.rest, { model });
+        const nonColorWhere =
+          colorExtracted.rest.length === 0 && !applyTimeline
+            ? null
+            : await resolveTokensWhere(colorExtracted.rest, { model, timelineFilter });
         return timelineBuckets(
           nonColorWhere ?? VISIBLE_SQL,
           undefined,
           { colorFilter: colorExtracted.filter, nonColorWhere },
         );
       }
-      return timelineBuckets(await resolveTokensWhere(resolved, { model }));
+      return timelineBuckets(await resolveTokensWhere(resolved, { model, timelineFilter }));
     }),
 
   autocomplete: protectedProcedure

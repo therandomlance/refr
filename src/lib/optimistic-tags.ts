@@ -37,6 +37,7 @@ type FilesListInput = {
 
 type SearchQueryInput = {
   tokens?: Token[];
+  timelineFilter?: boolean;
   month?: { year: number; month: number };
 };
 
@@ -187,6 +188,7 @@ export function fileMatchesSearchTokens(
   tokens: readonly Token[] | undefined,
   rules: TagRules = EMPTY_RULES,
   excludedTimelineTags: readonly string[] = [],
+  timelineFilter = false,
 ): boolean {
   if (!tokens || tokens.length === 0) {
     return matchesMainTimeline(tags, excludedTimelineTags);
@@ -194,6 +196,9 @@ export function fileMatchesSearchTokens(
   // `suggest:<tag>` searches manage visibility via `hiddenIds` ("Hide reviewed thumbnails").
   if (tokens.some((t) => t.kind === "tag" && t.tag.startsWith("suggest:"))) {
     return true;
+  }
+  if (timelineFilter && !matchesMainTimeline(tags, excludedTimelineTags)) {
+    return false;
   }
   const filterTokens = tokens.filter((t) => t.kind === "tag" || t.kind === "cluster");
   const positive = filterTokens.filter((t) => !t.negate && !t.or);
@@ -439,7 +444,7 @@ export function patchOptimisticTagCaches(
   for (const [key, data] of queryClient.getQueriesData({ queryKey: [["search", "query"]] })) {
     if (!data) continue;
     const input = queryInputOf<SearchQueryInput>(key);
-    const tKey = JSON.stringify(input?.tokens ?? []);
+    const tKey = JSON.stringify({ tokens: input?.tokens ?? [], timelineFilter: Boolean(input?.timelineFilter) });
     let removedMap = removedSearchByTokens.get(tKey);
     if (!removedMap) {
       removedMap = new Map<string, number>();
@@ -453,7 +458,7 @@ export function patchOptimisticTagCaches(
       return after;
     };
     const matches = (tags: readonly string[]) =>
-      fileMatchesSearchTokens(tags, input?.tokens, rules, excludedTimelineTags);
+      fileMatchesSearchTokens(tags, input?.tokens, rules, excludedTimelineTags, Boolean(input?.timelineFilter));
 
     if (isInfiniteListData(data)) {
       let anyChanged = false;
@@ -478,8 +483,10 @@ export function patchOptimisticTagCaches(
   // 5. search.timeline
   for (const [key, data] of queryClient.getQueriesData<TimelineBucket[]>({ queryKey: [["search", "timeline"]] })) {
     if (!Array.isArray(data)) continue;
-    const input = queryInputOf<{ tokens?: Token[] }>(key);
-    const removedMap = removedSearchByTokens.get(JSON.stringify(input?.tokens ?? []));
+    const input = queryInputOf<{ tokens?: Token[]; timelineFilter?: boolean }>(key);
+    const removedMap = removedSearchByTokens.get(
+      JSON.stringify({ tokens: input?.tokens ?? [], timelineFilter: Boolean(input?.timelineFilter) }),
+    );
     if (!removedMap || removedMap.size === 0) continue;
     const res = decrementBuckets(data, removedMap);
     if (res.changed) saveAndSet(key, data, res.buckets);
@@ -578,7 +585,7 @@ export function applyExactTagChangesToCaches(
     if (!data) continue;
     const input = queryInputOf<SearchQueryInput>(key);
     const matches = (tags: readonly string[]) =>
-      fileMatchesSearchTokens(tags, input?.tokens, rules, excludedTimelineTags);
+      fileMatchesSearchTokens(tags, input?.tokens, rules, excludedTimelineTags, Boolean(input?.timelineFilter));
     if (isInfiniteListData(data)) {
       let anyChanged = false;
       const pages = data.pages.map((p) => {

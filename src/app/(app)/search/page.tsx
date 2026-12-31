@@ -98,6 +98,7 @@ export default function SearchPage() {
   // name of the saved search loaded via "Edit search" — Update overwrites it
   const [editingSaved, setEditingSaved] = useState<string | null>(null);
   const [hideReviewed, setHideReviewed] = usePersistentBoolean("refr:search:hide-reviewed", () => false);
+  const [applyTimelineFilter, setApplyTimelineFilter] = usePersistentBoolean("refr:search:timeline-filter", () => false);
   const fileMenu = useFileContextMenu(selection, setSelection);
   const notify = useActionFeedback();
   const [dragOverSearch, setDragOverSearch] = useState(false);
@@ -148,7 +149,10 @@ export default function SearchPage() {
   }, [saved.data, editingSaved]);
   const updateSaved = () => {
     if (!editingSaved || tokens.length === 0) return;
-    saveM.mutate({ name: editingSaved, tokens, sort }, { onSuccess: () => setEditingSaved(null) });
+    saveM.mutate(
+      { name: editingSaved, tokens, sort, timelineFilter: applyTimelineFilter },
+      { onSuccess: () => setEditingSaved(null) },
+    );
   };
 
   // suggest:<tag> chip → tiles get the same accept/deny actions as the browse
@@ -517,12 +521,14 @@ export default function SearchPage() {
             setEditingIndex(null);
             setColorPickerOpen(false);
             setEditingSaved(null);
+            if (s.timelineFilter !== undefined) setApplyTimelineFilter(s.timelineFilter);
             applyTokens(s.tokens, s.sort);
           }}
           onEdit={(s) => {
             setEditingIndex(null);
             setColorPickerOpen(false);
             setEditingSaved(s.name);
+            if (s.timelineFilter !== undefined) setApplyTimelineFilter(s.timelineFilter);
             applyTokens(s.tokens, s.sort);
           }}
           editing={editingSaved}
@@ -840,6 +846,19 @@ export default function SearchPage() {
               </div>
             )}
           </div>
+          {tokens.length > 0 && (
+            <label
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 px-1 text-xs text-fg-muted select-none"
+              title="Apply Settings → Timeline folder and tag exclusions to this search"
+            >
+              <input
+                type="checkbox"
+                checked={applyTimelineFilter}
+                onChange={(e) => setApplyTimelineFilter(e.target.checked)}
+              />
+              Apply default timeline filter
+            </label>
+          )}
         </div>
           }
           header={
@@ -847,7 +866,7 @@ export default function SearchPage() {
               <p role="status" className="state-message">Semantic search is unavailable. Tag filters still work.</p>
             ) : undefined
           }
-          source={{ kind: "search", tokens }}
+          source={{ kind: "search", tokens, timelineFilter: tokens.length > 0 ? applyTimelineFilter : undefined }}
           sort={sort}
           onSortChange={setSort}
           selection={selection}
@@ -932,7 +951,7 @@ export default function SearchPage() {
         <PromptDialog
           title="Save search"
           label={`Name for: ${saveLabel()}`}
-          onSubmit={(name) => saveM.mutate({ name, tokens, sort })}
+          onSubmit={(name) => saveM.mutate({ name, tokens, sort, timelineFilter: applyTimelineFilter })}
           onClose={() => setSavePrompt(false)}
         />
       )}

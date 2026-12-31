@@ -40,7 +40,7 @@ import { VideoThumbPreview } from "./video-thumb";
 
 export type GridSource =
   | { kind: "files"; pathPrefix?: string; tag?: string; clusterId?: number; untaggedOnly?: boolean }
-  | { kind: "search"; tokens: Token[] }
+  | { kind: "search"; tokens: Token[]; timelineFilter?: boolean }
   | { kind: "ids"; ids: string[] };
 
 export type Layout = "horizontal" | "vertical" | "square";
@@ -247,6 +247,8 @@ export function MediaGrid({
   const sourceIdsKey = sourceIds
     ? `${sourceIds.length}:${sourceIds[0] ?? ""}:${sourceIds[sourceIds.length - 1] ?? ""}`
     : "";
+  const searchTimelineFilter =
+    source.kind === "search" && source.tokens.length > 0 && source.timelineFilter ? true : undefined;
   const filterKey = JSON.stringify({
     k: source.kind,
     p: source.kind === "files" ? source.pathPrefix : undefined,
@@ -254,6 +256,7 @@ export function MediaGrid({
     c: source.kind === "files" ? source.clusterId : undefined,
     u: source.kind === "files" ? source.untaggedOnly : undefined,
     s: source.kind === "search" ? source.tokens : undefined,
+    tf: searchTimelineFilter,
     i: source.kind === "ids" ? sourceIdsKey : undefined,
     kids: includeKids,
     sort,
@@ -277,7 +280,10 @@ export function MediaGrid({
     { enabled: source.kind === "files" && sort === "date" && timelineUnlocked },
   );
   const searchTimelineQ = api.search.timeline.useQuery(
-    { tokens: source.kind === "search" ? source.tokens : [] },
+    {
+      tokens: source.kind === "search" ? source.tokens : [],
+      ...(searchTimelineFilter ? { timelineFilter: true } : {}),
+    },
     { enabled: source.kind === "search" && sort === "date" && !suggestionMode && !vectorMode && timelineUnlocked },
   );
   const buckets =
@@ -304,7 +310,11 @@ export function MediaGrid({
     },
   );
   const searchQ = api.search.query.useInfiniteQuery(
-    { tokens: source.kind === "search" ? source.tokens : [], sort },
+    {
+      tokens: source.kind === "search" ? source.tokens : [],
+      ...(searchTimelineFilter ? { timelineFilter: true } : {}),
+      sort,
+    },
     {
       ...(suggestionMode ? staticSuggestionOptions : {}),
       enabled: source.kind === "search" && !timelineMode,
@@ -431,7 +441,14 @@ export function MediaGrid({
           recursive: includeKids,
           month,
         }, options)
-      : t.search.query({ tokens: source.kind === "search" ? source.tokens : [], month }, options);
+      : t.search.query(
+          {
+            tokens: source.kind === "search" ? source.tokens : [],
+            ...(searchTimelineFilter ? { timelineFilter: true } : {}),
+            month,
+          },
+          options,
+        );
   }) : [], {
     // Start thumbnail requests from the first page while dense months load.
     combine: (results) => results.map((q, i) => ({
@@ -494,9 +511,13 @@ export function MediaGrid({
   const searchNotice = source.kind === "search" && firstSearchPage && "notice" in firstSearchPage && typeof firstSearchPage.notice === "string" ? firstSearchPage.notice : undefined;
   useEffect(() => {
     if (source.kind !== "search" || !searchData?.pages.some((page) => "restart" in page && page.restart)) return;
-    void utils.search.query.reset({ tokens: source.tokens, sort });
+    void utils.search.query.reset({
+      tokens: source.tokens,
+      ...(searchTimelineFilter ? { timelineFilter: true } : {}),
+      sort,
+    });
     scrollRef.current?.scrollTo({ top: 0 });
-  }, [searchData, source, sort, utils]);
+  }, [searchData, source, searchTimelineFilter, sort, utils]);
 
   // ---------------- layout math
   const aspectOf = (f: FileSummary) => (f.width && f.height ? f.width / f.height : 1);
