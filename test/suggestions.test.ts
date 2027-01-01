@@ -2,6 +2,15 @@ import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/rea
 import { expect, it, vi } from "vitest";
 import { staticSuggestionOptions } from "refr/app/_components/tag-actions";
 import { availableSuggestionScopes, resolveSuggestionScope } from "refr/lib/suggestion-scopes";
+import {
+  isTagSuggestionBlacklisted,
+  matchSuggestionBlacklist,
+  normalizeSuggestionBlacklist,
+  resolveSuggestionBlacklist,
+  splitSuggestionBlacklist,
+  suggestionBlacklistNotice,
+} from "refr/lib/suggestion-blacklist";
+import { EMPTY_RULES } from "refr/lib/tag-rules";
 
 it("computes available suggestion scopes by tag depth and resolves fallbacks", () => {
   expect(availableSuggestionScopes(null).map((o) => o.value)).toEqual(["global"]);
@@ -24,6 +33,61 @@ it("computes available suggestion scopes by tag depth and resolves fallbacks", (
   expect(resolveSuggestionScope("excludeParent", "art/pose")).toBe("excludeRoot");
   expect(resolveSuggestionScope("siblings", "art")).toBe("global");
   expect(resolveSuggestionScope("withinParent", "art/pose")).toBe("withinParent");
+});
+
+it("normalizes, matches, resolves aliases, and formats notices for suggestion blacklist entries", () => {
+  const list = normalizeSuggestionBlacklist([
+    "  Meta//WIP/ ",
+    { tag: "meta/wip", includeChildren: false },
+    { tag: "Style", includeChildren: false },
+    { tag: "rating", includeChildren: true },
+    { tag: "   ", includeChildren: true },
+  ]);
+  expect(list).toEqual([
+    { tag: "meta/wip", includeChildren: true },
+    { tag: "rating", includeChildren: true },
+    { tag: "style", includeChildren: false },
+  ]);
+
+  // Exact + children vs tag-only semantics
+  expect(isTagSuggestionBlacklisted("rating", list)).toBe(true);
+  expect(isTagSuggestionBlacklisted("rating/explicit", list)).toBe(true);
+  expect(isTagSuggestionBlacklisted("rating/explicit/extra", list)).toBe(true);
+  expect(isTagSuggestionBlacklisted("ratings", list)).toBe(false);
+
+  expect(isTagSuggestionBlacklisted("style", list)).toBe(true);
+  expect(isTagSuggestionBlacklisted("style/painterly", list)).toBe(false);
+
+  // Precedence: exact match > deepest ancestor match
+  const nested = normalizeSuggestionBlacklist([
+    { tag: "a", includeChildren: true },
+    { tag: "a/b", includeChildren: true },
+    { tag: "a/b/c", includeChildren: false },
+  ]);
+  expect(matchSuggestionBlacklist("a/b/c", nested)).toEqual({ tag: "a/b/c", includeChildren: false });
+  expect(matchSuggestionBlacklist("a/b/d", nested)).toEqual({ tag: "a/b", includeChildren: true });
+  expect(matchSuggestionBlacklist("a/x", nested)).toEqual({ tag: "a", includeChildren: true });
+
+  // Notices distinguish exact match vs parent+children match
+  expect(suggestionBlacklistNotice("style", { tag: "style", includeChildren: false })).toBe(
+    "Suggestions for “style” are disabled — blacklisted in Settings.",
+  );
+  expect(suggestionBlacklistNotice("rating/explicit", { tag: "rating", includeChildren: true })).toBe(
+    "Suggestions for “rating/explicit” are disabled — “rating” and its children are blacklisted in Settings.",
+  );
+
+  // Alias resolution & client split
+  const resolved = resolveSuggestionBlacklist(
+    [{ tag: "wip", includeChildren: true }, { tag: "style", includeChildren: false }],
+    { ...EMPTY_RULES, aliases: { wip: "meta/wip" } },
+  );
+  expect(resolved).toEqual([
+    { tag: "meta/wip", includeChildren: true },
+    { tag: "style", includeChildren: false },
+  ]);
+  const split = splitSuggestionBlacklist(resolved);
+  expect([...split.exact]).toEqual(["style"]);
+  expect([...split.prefixes]).toEqual(["meta/wip"]);
 });
 
 it("keeps suggestion candidates fixed during invalidation but allows manual refresh", async () => {

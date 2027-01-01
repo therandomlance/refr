@@ -28,6 +28,7 @@ const vState = vi.hoisted(() => ({
   cleanups: [] as (() => void)[],
   isPhone: false,
   isCoarse: false,
+  suggestionBlacklist: [] as { tag: string; includeChildren: boolean }[],
 }));
 
 vi.mock("react", async (original) => {
@@ -136,7 +137,13 @@ vi.mock("refr/trpc/react", () => ({
       byId: { useQuery: () => ({ data: undefined, isPlaceholderData: false, isError: false, refetch: vi.fn() }) },
       setFavorite: { useMutation: () => ({ mutate: vi.fn() }) },
     },
-    settings: { get: { useQuery: () => ({ data: undefined }) } },
+    settings: {
+      get: {
+        useQuery: () => ({
+          data: vState.suggestionBlacklist.length > 0 ? { ml: { suggestionBlacklist: vState.suggestionBlacklist } } : undefined,
+        }),
+      },
+    },
     ml: {
       ready: { useQuery: () => ({ data: { state: "ready" } }) },
       suggestTagGroupsForFile: { useQuery: () => ({ data: vState.suggested }) },
@@ -342,5 +349,43 @@ describe("Viewer sidebar tag queuing", () => {
     vState.isPhone = true;
     const phoneHtml = render();
     expect(phoneHtml).toContain('class="vside-backdrop"');
+  });
+
+  it("hides suggestion-blacklisted tags (tag+children and tag-only) in the viewer suggestion panel", () => {
+    const prevSuggested = vState.suggested;
+    const prevBlacklist = vState.suggestionBlacklist;
+    vState.suggested = [
+      {
+        root: "meta",
+        tags: [
+          { tag: "meta", score: 0.9 },
+          { tag: "meta/wip", score: 0.8 },
+        ],
+      },
+      {
+        root: "style",
+        tags: [
+          { tag: "style", score: 0.7 },
+          { tag: "style/painterly", score: 0.6 },
+        ],
+      },
+    ];
+    vState.suggestionBlacklist = [
+      { tag: "meta", includeChildren: true },
+      { tag: "style", includeChildren: false },
+    ];
+    try {
+      vState.sIdx = 0;
+      vState.rIdx = 0;
+      vState.buttons.clear();
+      const html = renderToStaticMarkup(<Viewer fileId="v1" onClose={vi.fn()} />);
+      expect(html).not.toContain('title="meta"');
+      expect(html).not.toContain('title="meta/wip"');
+      expect(html).not.toContain('title="style"');
+      expect(html).toContain('title="style/painterly"');
+    } finally {
+      vState.suggested = prevSuggested;
+      vState.suggestionBlacklist = prevBlacklist;
+    }
   });
 });

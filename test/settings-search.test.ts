@@ -40,6 +40,8 @@ describe("settings search & highlighting", () => {
     expect(filterSettingsSections("mutually exclusive").map((r) => r.section.id)).toEqual(["tags"]);
     expect(filterSettingsSections("hard exclusivity conflicts").map((r) => r.section.id)).toEqual(["backup"]);
     expect(filterSettingsSections("exclusivity negative training").map((r) => r.section.id)).toEqual(["ml"]);
+    expect(filterSettingsSections("blacklisted tags").map((r) => r.section.id)).toEqual(["ml"]);
+    expect(filterSettingsSections("tag only children").map((r) => r.section.id)).toEqual(["ml"]);
     expect(filterSettingsSections("send-to overwritten").map((r) => r.section.id)).toEqual(["workflow"]);
     expect(filterSettingsSections("password thumbnails")).toEqual([]);
   });

@@ -513,6 +513,7 @@ export async function rename(oldName: string, newName: string) {
   updateRules((rules) => rewriteRuleTags(rules, renameTag));
   config.rewriteTimelineExcludedTags(renameTag);
   config.rewriteThumbnailExcludedTags(renameTag);
+  config.rewriteSuggestionBlacklistTags(renameTag);
   invalidateTreeCache();
   await invalidateAllTagVectors();
 }
@@ -545,6 +546,7 @@ export async function merge(sources: string[], target: string) {
   updateRules((rules) => rewriteRuleTags(rules, mergeTag));
   config.rewriteTimelineExcludedTags(mergeTag);
   config.rewriteThumbnailExcludedTags(mergeTag);
+  config.rewriteSuggestionBlacklistTags(mergeTag);
   invalidateTreeCache();
   await invalidateAllTagVectors();
 }

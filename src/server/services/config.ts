@@ -8,6 +8,10 @@ import { THEMES, ACCENTS, DENSITIES, LEGACY_THEME_MAP } from "refr/lib/themes";
 import { TAG_MODEL_MODES } from "refr/lib/ml-models";
 import { NAV_PAGE_IDS, normalizeNavConfig } from "refr/lib/nav";
 import { normalize } from "refr/lib/tag-names";
+import {
+  normalizeSuggestionBlacklist,
+  type SuggestionBlacklistEntry,
+} from "refr/lib/suggestion-blacklist";
 import { resolveAliasedPath } from "refr/lib/timeline";
 import { initDataDir, paths } from "./dataDir";
 
@@ -27,6 +31,18 @@ export const sendToPathsSchema = z
     z.object({ path: z.string().trim().min(1), alias: z.string().trim().transform((s) => s || undefined).optional() }),
   ]))
   .transform((dests) => dests.map((d) => typeof d === "string" ? { path: d, alias: undefined } : d));
+
+export const suggestionBlacklistSchema = z
+  .array(
+    z.union([
+      z.string(),
+      z.object({
+        tag: z.string(),
+        includeChildren: z.boolean().default(true),
+      }),
+    ]),
+  )
+  .transform((entries): SuggestionBlacklistEntry[] => normalizeSuggestionBlacklist(entries));
 
 const configObject = z.object({
   passwordHash: z.string().nullable().default(null),
@@ -98,6 +114,8 @@ const configObject = z.object({
       tagModel: z.enum(TAG_MODEL_MODES).default("local"),
       /** Use hard exclusivity tag rules as negative/contrastive signals when training suggestion models. */
       exclusivityTraining: z.boolean().default(true),
+      /** Tags excluded from tag/image suggestions (optionally including child tags). */
+      suggestionBlacklist: suggestionBlacklistSchema.default([]),
       /** Refresh canonical visual groups automatically after nightly scans. */
       autoCluster: z.boolean().default(true),
       /** Visual grouping strictness preset (broad / balanced / tight). */
@@ -242,6 +260,15 @@ export function rewriteThumbnailExcludedTags(map: (name: string) => string) {
   const tags = get().thumbnailTagExclude;
   const next = tags.map(map);
   if (next.some((t, i) => t !== tags[i])) patch({ thumbnailTagExclude: next });
+}
+
+/** Follow a tag rename/merge in `ml.suggestionBlacklist`. */
+export function rewriteSuggestionBlacklistTags(map: (name: string) => string) {
+  const entries = get().ml.suggestionBlacklist;
+  const next = entries.map((e) => ({ ...e, tag: map(e.tag) }));
+  if (next.some((e, i) => e.tag !== entries[i]?.tag)) {
+    patch({ ml: { suggestionBlacklist: next } });
+  }
 }
 
 function write(cfg: Config) {

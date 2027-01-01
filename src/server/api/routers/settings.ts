@@ -56,6 +56,7 @@ export const settingsRouter = createTRPCRouter({
               pretrained: z.string(),
               tagModel: z.enum(TAG_MODEL_MODES),
               exclusivityTraining: z.boolean(),
+              suggestionBlacklist: config.suggestionBlacklistSchema,
               autoCluster: z.boolean(),
               clusterStrictness: z.enum(["broad", "balanced", "tight"]),
             })

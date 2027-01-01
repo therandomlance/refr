@@ -23,6 +23,11 @@ import type { SavedNode } from "refr/lib/saved-searches";
 import { searchImageThumbUrl, thumbUrl } from "refr/lib/thumbs";
 import { isAutoVisualGroupLabel, visualGroupTitle } from "refr/lib/clusters";
 import {
+  isTagSuggestionBlacklisted,
+  resolveSuggestionBlacklist,
+} from "refr/lib/suggestion-blacklist";
+import { resolveAlias } from "refr/lib/tag-rules";
+import {
   dataTransferMayContainImage,
   dataUrlToBlob,
   extractImageFromClipboard,
@@ -186,6 +191,18 @@ export default function SearchPage() {
   const hasVectorChip = tokens.some(isVectorToken);
   const hasClusterChip = tokens.some((t) => t.kind === "cluster");
   const mlStatus = api.ml.ready.useQuery();
+  const settingsQ = api.settings.get.useQuery(undefined, { enabled: Boolean(suggestTag) });
+  const tagRulesQ = api.tagRules.get.useQuery(undefined, {
+    enabled: Boolean(suggestTag),
+    staleTime: 5 * 60_000,
+  });
+  const suggestTagBlacklisted = useMemo(() => {
+    if (!suggestTag) return false;
+    const rules = tagRulesQ.data;
+    const resolvedTag = rules ? resolveAlias(rules, suggestTag) : suggestTag;
+    const blacklist = resolveSuggestionBlacklist(settingsQ.data?.ml.suggestionBlacklist, rules);
+    return isTagSuggestionBlacklisted(resolvedTag, blacklist);
+  }, [suggestTag, settingsQ.data?.ml.suggestionBlacklist, tagRulesQ.data]);
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
     enabled: hasClusterChip,
     staleTime: 60_000,
@@ -862,7 +879,7 @@ export default function SearchPage() {
         </div>
           }
           header={
-            hasVectorChip && mlStatus.data?.state !== "ready" ? (
+            hasVectorChip && !suggestTagBlacklisted && mlStatus.data?.state !== "ready" ? (
               <p role="status" className="state-message">Semantic search is unavailable. Tag filters still work.</p>
             ) : undefined
           }

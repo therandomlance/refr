@@ -34,6 +34,10 @@ import {
   type SuggestionScope,
   type SuggestionScopeOption,
 } from "refr/lib/suggestion-scopes";
+import {
+  isTagSuggestionBlacklisted,
+  resolveSuggestionBlacklist,
+} from "refr/lib/suggestion-blacklist";
 import { isUnder, normalize } from "refr/lib/tag-names";
 import type { Sort, Token } from "refr/server/services/search";
 
@@ -182,6 +186,11 @@ export default function BrowsePage() {
   const tags = api.browse.tagTree.useQuery(undefined, {
     enabled: mode === "tags",
     staleTime: 60_000,
+  });
+  const settings = api.settings.get.useQuery();
+  const tagRulesQ = api.tagRules.get.useQuery(undefined, {
+    enabled: mode === "tags",
+    staleTime: 5 * 60_000,
   });
   const mlStatus = api.ml.ready.useQuery();
   const visualTreeQ = api.clusters.tree.useQuery(undefined, {
@@ -542,11 +551,25 @@ export default function BrowsePage() {
     () => resolveSuggestionScope(suggestionScope, mode === "tags" ? selected : null),
     [suggestionScope, mode, selected],
   );
+  const suggestionBlacklist = useMemo(
+    () => resolveSuggestionBlacklist(settings.data?.ml.suggestionBlacklist, tagRulesQ.data),
+    [settings.data?.ml.suggestionBlacklist, tagRulesQ.data],
+  );
+  const selectedBlacklisted =
+    mode === "tags" &&
+    selected !== null &&
+    isTagSuggestionBlacklisted(selected, suggestionBlacklist);
+  const canShowSuggestions =
+    mode === "tags" &&
+    selected !== null &&
+    mlStatus.data?.state === "ready" &&
+    settings.data !== undefined &&
+    !selectedBlacklisted;
   const suggestions = api.ml.suggestImages.useQuery(
     { tag: selected ?? "", scope: effectiveScope, ignoreExclusivity },
     {
       ...staticSuggestionOptions,
-      enabled: mode === "tags" && selected !== null && suggestionsOpen && mlStatus.data?.state === "ready",
+      enabled: canShowSuggestions && suggestionsOpen,
     },
   );
   const openWith = useCallback((items: { fileId: string }[], id: string) => {
@@ -1208,7 +1231,7 @@ export default function BrowsePage() {
                     </div>
                   </div>
                 )}
-                {mode === "tags" && selected !== null && mlStatus.data?.state === "ready" && (
+                {canShowSuggestions && (
                   <SuggestionStrip
                     items={suggestedItems}
                     hasRawData={(suggestions.data?.length ?? 0) > 0}

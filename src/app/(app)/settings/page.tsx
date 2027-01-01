@@ -29,6 +29,7 @@ import { Hint } from "refr/app/_components/hint";
 import { TagInput } from "refr/app/_components/tag-input";
 import { TagLabel } from "refr/app/_components/tag-label";
 import { normalize } from "refr/lib/tag-names";
+import type { SuggestionBlacklistEntry } from "refr/lib/suggestion-blacklist";
 import { TagRulesEditor } from "./tag-rules";
 import { StatsPanel } from "./stats";
 import { Highlight, SelectOptionMatches, SettingsSearchProvider } from "./highlight";
@@ -1464,6 +1465,7 @@ type MlSettings = {
   pretrained: string;
   tagModel: TagModelMode;
   exclusivityTraining: boolean;
+  suggestionBlacklist: SuggestionBlacklistEntry[];
   autoCluster: boolean;
   clusterStrictness: ClusterStrictness;
 };
@@ -1519,7 +1521,53 @@ function MlControls({ ml }: { ml: MlSettings }) {
 
   const [reembedConfirm, setReembedConfirm] = useState(false);
   const [pendingPreset, setPendingPreset] = useState<MlModelPreset | null>(null);
+  const [newBlacklistIncludeChildren, setNewBlacklistIncludeChildren] = useState(true);
   const st = status.data;
+
+  const saveSuggestionBlacklist = (next: SuggestionBlacklistEntry[]) => {
+    patch.mutate(
+      { ml: { suggestionBlacklist: next } },
+      {
+        onSuccess: () => {
+          void utils.ml.suggestTagGroupsForFile.invalidate();
+          void utils.ml.suggestTagGroupsForFiles.invalidate();
+          void utils.ml.suggestTagsForFile.invalidate();
+          void utils.ml.suggestTagsForFiles.invalidate();
+          void utils.ml.suggestImages.reset();
+          void utils.search.query.reset();
+        },
+      },
+    );
+  };
+  const addBlacklistEntry = (raw: string, suggestion?: string) => {
+    const tag = normalize(suggestion ?? raw);
+    if (!tag) return;
+    const existing = ml.suggestionBlacklist.find((e) => e.tag === tag);
+    if (existing) {
+      if (existing.includeChildren !== newBlacklistIncludeChildren) {
+        saveSuggestionBlacklist(
+          ml.suggestionBlacklist.map((e) =>
+            e.tag === tag ? { ...e, includeChildren: newBlacklistIncludeChildren } : e,
+          ),
+        );
+      }
+      return;
+    }
+    saveSuggestionBlacklist([
+      ...ml.suggestionBlacklist,
+      { tag, includeChildren: newBlacklistIncludeChildren },
+    ]);
+  };
+  const setBlacklistEntryScope = (tag: string, includeChildren: boolean) => {
+    const existing = ml.suggestionBlacklist.find((e) => e.tag === tag);
+    if (!existing || existing.includeChildren === includeChildren) return;
+    saveSuggestionBlacklist(
+      ml.suggestionBlacklist.map((e) => (e.tag === tag ? { ...e, includeChildren } : e)),
+    );
+  };
+  const removeBlacklistEntry = (tag: string) => {
+    saveSuggestionBlacklist(ml.suggestionBlacklist.filter((e) => e.tag !== tag));
+  };
   const vg = vgSummary.data;
   const vgJob = vgStatus.data;
   const currentPresetKey = modelPresetKey(ml.model, ml.pretrained);
@@ -1694,6 +1742,94 @@ function MlControls({ ml }: { ml: MlSettings }) {
             <p className="text-xs text-fg-subtle">
               <Highlight text="Uses hard tag exclusivity rules as negative training signals for the suggestion models. Disabling this still hides conflicting tags from suggestion results." />
             </p>
+          </div>
+          <div className={`flex flex-col gap-2 border-t border-line pt-3 ${ml.enabled ? "" : "pointer-events-none opacity-50"}`}>
+            <span className="text-sm">
+              <Highlight text="Blacklisted tags" />
+              <Hint text="Blacklisted tags won't be recommended on images, won't show the suggestion strip in the tag browser, and won't return results in suggest: searches." />
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="min-w-44 max-w-sm flex-1">
+                <TagInput
+                  placeholder="Blacklist tag…"
+                  onCommit={(raw, suggestion) => addBlacklistEntry(raw, suggestion)}
+                />
+              </div>
+              <div className="seg seg-sm" role="group" aria-label="Scope for newly blacklisted tag">
+                <button
+                  type="button"
+                  className={newBlacklistIncludeChildren ? "on" : ""}
+                  aria-pressed={newBlacklistIncludeChildren}
+                  title="Blacklist this tag and all of its children"
+                  disabled={!ml.enabled}
+                  onClick={() => setNewBlacklistIncludeChildren(true)}
+                >
+                  <Highlight text="Tag & children" />
+                </button>
+                <button
+                  type="button"
+                  className={!newBlacklistIncludeChildren ? "on" : ""}
+                  aria-pressed={!newBlacklistIncludeChildren}
+                  title="Blacklist only this specific tag (child tags can still be suggested)"
+                  disabled={!ml.enabled}
+                  onClick={() => setNewBlacklistIncludeChildren(false)}
+                >
+                  <Highlight text="Tag only" />
+                </button>
+              </div>
+            </div>
+            {ml.suggestionBlacklist.length > 0 ? (
+              <ul className="flex max-w-xl flex-col gap-1.5">
+                {ml.suggestionBlacklist.map((entry) => (
+                  <li
+                    key={entry.tag}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 text-sm"
+                  >
+                    <span className="min-w-0 flex-1 truncate font-medium" title={entry.tag}>
+                      <TagLabel tag={entry.tag} />
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="seg seg-sm" role="group" aria-label={`Blacklist scope for ${entry.tag}`}>
+                        <button
+                          type="button"
+                          className={entry.includeChildren ? "on" : ""}
+                          aria-pressed={entry.includeChildren}
+                          title="Blacklist this tag and all of its children"
+                          disabled={!ml.enabled}
+                          onClick={() => setBlacklistEntryScope(entry.tag, true)}
+                        >
+                          Tag &amp; children
+                        </button>
+                        <button
+                          type="button"
+                          className={!entry.includeChildren ? "on" : ""}
+                          aria-pressed={!entry.includeChildren}
+                          title="Blacklist only this specific tag (child tags can still be suggested)"
+                          disabled={!ml.enabled}
+                          onClick={() => setBlacklistEntryScope(entry.tag, false)}
+                        >
+                          Tag only
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn ghost sm px-1.5"
+                        aria-label={`Remove ${entry.tag} from suggestion blacklist`}
+                        title={`Remove ${entry.tag}`}
+                        disabled={!ml.enabled}
+                        onClick={() => removeBlacklistEntry(entry.tag)}
+                      >
+                        <Icon name="close" size={14} />
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-fg-subtle">
+                <Highlight text="No blacklisted tags." />
+              </p>
+            )}
           </div>
         </div>
       </SettingsCard>

@@ -9,6 +9,10 @@ import {
   excludedSuggestionSet,
   sampleSuggestFileIds,
 } from "refr/lib/tag-prompt";
+import {
+  resolveSuggestionBlacklist,
+  splitSuggestionBlacklist,
+} from "refr/lib/suggestion-blacklist";
 import { Icon } from "./icon";
 import { SuggestedTagGroups } from "./suggested-tag-groups";
 import { useSelectionTagCounts } from "./tag-actions";
@@ -176,6 +180,7 @@ export function TagPromptDialog({
 
   const sampledSuggestFor = useMemo(() => sampleSuggestFileIds(suggestFor, 64), [suggestFor]);
   const selectionCounts = useSelectionTagCounts(removeFor);
+  const settingsQ = api.settings?.get?.useQuery?.(undefined, { staleTime: 60_000 });
   const tagRulesQ = api.tagRules?.get?.useQuery?.(undefined, { staleTime: 5 * 60_000 });
   const mlStatus = api.ml.ready.useQuery(undefined, {
     enabled: sampledSuggestFor.length > 0,
@@ -196,11 +201,25 @@ export function TagPromptDialog({
     () => collectPendingTags(staged, draft, { overrideAncestors, rules: overrideAncestors ? tagRulesQ?.data : undefined }),
     [staged, draft, overrideAncestors, tagRulesQ?.data],
   );
-  const excludedSuggestions = useMemo(() => excludedSuggestionSet(staged), [staged]);
-  const excludedSuggestionPrefixes = useMemo(
-    () => (overrideAncestors ? excludedSuggestionPrefixSet(staged, tagRulesQ?.data) : undefined),
-    [staged, overrideAncestors, tagRulesQ?.data],
+  const blacklistSets = useMemo(
+    () =>
+      splitSuggestionBlacklist(
+        resolveSuggestionBlacklist(settingsQ?.data?.ml?.suggestionBlacklist, tagRulesQ?.data),
+      ),
+    [settingsQ?.data?.ml?.suggestionBlacklist, tagRulesQ?.data],
   );
+  const excludedSuggestions = useMemo(() => {
+    const next = excludedSuggestionSet(staged);
+    for (const t of blacklistSets.exact) next.add(t);
+    return next;
+  }, [staged, blacklistSets.exact]);
+  const excludedSuggestionPrefixes = useMemo(() => {
+    const next = overrideAncestors
+      ? excludedSuggestionPrefixSet(staged, tagRulesQ?.data)
+      : new Set<string>();
+    for (const p of blacklistSets.prefixes) next.add(p);
+    return next.size > 0 ? next : undefined;
+  }, [staged, overrideAncestors, tagRulesQ?.data, blacklistSets.prefixes]);
   const stagedSet = useMemo(() => new Set(staged), [staged]);
   const visibleTagCounts = useMemo(
     () => (selectionCounts.counts ?? []).filter((t) => !stagedSet.has(t.name)),

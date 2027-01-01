@@ -29,6 +29,10 @@ import {
   excludedSuggestionPrefixSet,
   excludedSuggestionSet,
 } from "refr/lib/tag-prompt";
+import {
+  resolveSuggestionBlacklist,
+  splitSuggestionBlacklist,
+} from "refr/lib/suggestion-blacklist";
 import { PHONE_MAX_WIDTH, PHONE_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { createSwipeController, type SwipeController, type SwipeDir } from "refr/lib/viewer-swipe";
 import { createWheelNavController, type WheelNavController } from "refr/lib/viewer-wheel";
@@ -232,14 +236,23 @@ export function Viewer({
     () => (staged.fileId === currentId ? staged.tags : []),
     [staged, currentId],
   );
-  const excludedSuggestions = useMemo(
-    () => excludedSuggestionSet([...(tagsQ.data ?? []), ...queuedTags]),
-    [tagsQ.data, queuedTags],
+  const blacklistSets = useMemo(
+    () =>
+      splitSuggestionBlacklist(
+        resolveSuggestionBlacklist(settings.data?.ml?.suggestionBlacklist, tagRulesQ?.data),
+      ),
+    [settings.data?.ml?.suggestionBlacklist, tagRulesQ?.data],
   );
-  const excludedSuggestionPrefixes = useMemo(
-    () => excludedSuggestionPrefixSet([...(tagsQ.data ?? []), ...queuedTags], tagRulesQ?.data),
-    [tagsQ.data, queuedTags, tagRulesQ?.data],
-  );
+  const excludedSuggestions = useMemo(() => {
+    const next = excludedSuggestionSet([...(tagsQ.data ?? []), ...queuedTags]);
+    for (const t of blacklistSets.exact) next.add(t);
+    return next;
+  }, [tagsQ.data, queuedTags, blacklistSets.exact]);
+  const excludedSuggestionPrefixes = useMemo(() => {
+    const next = excludedSuggestionPrefixSet([...(tagsQ.data ?? []), ...queuedTags], tagRulesQ?.data);
+    for (const p of blacklistSets.prefixes) next.add(p);
+    return next;
+  }, [tagsQ.data, queuedTags, tagRulesQ?.data, blacklistSets.prefixes]);
 
   const flushQueued = useCallback(() => {
     const { fileId: targetId, tags } = stagedRef.current;

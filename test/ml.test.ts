@@ -6,7 +6,7 @@ import { db } from "refr/server/db";
 import * as config from "refr/server/services/config";
 import * as ml from "refr/server/services/ml";
 import { semanticSearch, suggestSearch, vectorSearch } from "refr/server/services/semantic";
-import { setTags } from "refr/server/services/tags";
+import { merge, rename, setTags } from "refr/server/services/tags";
 import { paths } from "refr/server/services/dataDir";
 import { saveRules } from "refr/server/services/tagRules";
 import { makeToken } from "refr/server/services/search";
@@ -1046,6 +1046,146 @@ describe("ml (stub sidecar)", () => {
     } finally {
       await db.file.deleteMany({ where: { hash: { in: ids } } });
       await db.tag.deleteMany({ where: { name: "vsbtag" } });
+    }
+  });
+
+  it("enforces ml.suggestionBlacklist (tag+children vs tag-only) across tag suggestions, image suggestions, suggest: search, and tag renames/merges", async () => {
+    const ids = ["sbl-target", "sbl-donor", "sbl-other"];
+    const tagNames = ["sbl-root", "sbl-root/child", "sbl-only", "sbl-only/child", "sbl-ok"];
+    const prevBlacklist = config.get().ml.suggestionBlacklist;
+    const prevSharedReady = sharedSuggestReady;
+    await db.file.createMany({
+      data: ids.map((hash, i) => ({ hash, size: 1, mtime: new Date(3000 + i), mediaType: "image" })),
+    });
+    await db.fileEmbedding.createMany({
+      data: [
+        { fileId: await fid("sbl-target"), vector: encodeFloat16(new Float32Array(vec(31))), model: mlModel() },
+        { fileId: await fid("sbl-donor"), vector: encodeFloat16(new Float32Array(vec(31))), model: mlModel() },
+        { fileId: await fid("sbl-other"), vector: encodeFloat16(new Float32Array(vec(31))), model: mlModel() },
+      ],
+    });
+    try {
+      await setTags(["sbl-donor"], ["sbl-root", "sbl-only"], []);
+      await setTags(["sbl-other"], ["sbl-root/child", "sbl-only/child", "sbl-ok"], []);
+      for (const name of tagNames) {
+        const tag = await db.tag.findUniqueOrThrow({ where: { name } });
+        await ml.tagVector(tag.id);
+      }
+
+      config.patch({
+        ml: {
+          suggestionBlacklist: [
+            { tag: "sbl-root", includeChildren: true },
+            { tag: "sbl-only", includeChildren: false },
+          ],
+        },
+      });
+      expect(config.get().ml.suggestionBlacklist).toEqual([
+        { tag: "sbl-only", includeChildren: false },
+        { tag: "sbl-root", includeChildren: true },
+      ]);
+
+      // Fallback matrix tag suggestions (single file & multi-file):
+      // sbl-root and sbl-root/child are both excluded; sbl-only is excluded, sbl-only/child remains!
+      sharedSuggestReady = false;
+      const singleGroups = await ml.suggestTagGroupsForFile("sbl-target", 10);
+      const singleFlat = singleGroups.flatMap((g) => g.tags.map((t) => t.tag));
+      expect(singleFlat).not.toContain("sbl-root");
+      expect(singleFlat).not.toContain("sbl-root/child");
+      expect(singleFlat).not.toContain("sbl-only");
+      expect(singleFlat).toContain("sbl-only/child");
+      expect(singleFlat).toContain("sbl-ok");
+
+      const multiGroups = await ml.suggestTagGroupsForFiles(["sbl-target", "sbl-donor"], 10);
+      const multiFlat = multiGroups.flatMap((g) => g.tags.map((t) => t.tag));
+      expect(multiFlat).not.toContain("sbl-root");
+      expect(multiFlat).not.toContain("sbl-root/child");
+      expect(multiFlat).not.toContain("sbl-only");
+      expect(multiFlat).toContain("sbl-only/child");
+
+      // Shared sidecar path receives blacklisted tags in excludeNames AND post-filters blacklisted hits
+      sharedSuggestReady = true;
+      lastSuggestTags = undefined;
+      await ml.suggestTagGroupsForFile("sbl-target", 5);
+      expect(lastSuggestTags!.excludeNames).toContain("sbl-root");
+      expect(lastSuggestTags!.excludeNames).toContain("sbl-root/child");
+      expect(lastSuggestTags!.excludeNames).toContain("sbl-only");
+      expect(lastSuggestTags!.excludeNames).not.toContain("sbl-only/child");
+
+      // Post-filter blocks stub's "shared/hit" when "shared" (with children) is blacklisted
+      config.patch({
+        ml: {
+          suggestionBlacklist: [
+            { tag: "sbl-root", includeChildren: true },
+            { tag: "sbl-only", includeChildren: false },
+            { tag: "shared", includeChildren: true },
+          ],
+        },
+      });
+      expect(await ml.suggestTagsForFile("sbl-target")).toEqual([]);
+      expect(await ml.suggestTagGroupsForFile("sbl-target", 5)).toEqual([]);
+
+      // Image suggestions return [] without calling the sidecar for blacklisted tags/children,
+      // while children of tag-only entries still query the sidecar.
+      lastSuggestImages = undefined;
+      expect(await ml.suggestImagesForTag("sbl-root")).toEqual([]);
+      expect(await ml.suggestImagesByScope("sbl-root/child", "global")).toEqual([]);
+      expect(await ml.suggestImagesForTag("sbl-only")).toEqual([]);
+      expect(lastSuggestImages).toBeUndefined();
+
+      const allowedImgs = await ml.suggestImagesForTag("sbl-only/child");
+      expect(lastSuggestImages!.tag).toBe("sbl-only/child");
+      expect(allowedImgs.length).toBeGreaterThan(0);
+
+      // suggest: search returns empty with a short explanatory status notice
+      lastSuggestImages = undefined;
+      const exactRes = await suggestSearch("sbl-only", [], null, 20);
+      expect(exactRes.items).toEqual([]);
+      expect(exactRes.nextCursor).toBeNull();
+      expect("notice" in exactRes && exactRes.notice).toContain("sbl-only");
+      expect("notice" in exactRes && exactRes.notice).toContain("blacklisted in Settings");
+      expect(lastSuggestImages).toBeUndefined();
+
+      const childRes = await suggestSearch("sbl-root/child", [makeToken({ tag: "sbl-ok" })], null, 20);
+      expect(childRes.items).toEqual([]);
+      expect("notice" in childRes && childRes.notice).toContain("sbl-root/child");
+      expect("notice" in childRes && childRes.notice).toContain("sbl-root");
+      expect("notice" in childRes && childRes.notice).toContain("children");
+      expect(lastSuggestImages).toBeUndefined();
+
+      // Tag-only child still runs suggestSearch normally
+      const okChildRes = await suggestSearch("sbl-only/child", [], null, 20);
+      expect(lastSuggestImages!.tag).toBe("sbl-only/child");
+      expect("notice" in okChildRes && okChildRes.notice).toBeFalsy();
+
+      // Tag rename and merge rewrite ml.suggestionBlacklist while keeping includeChildren
+      await rename("sbl-root", "sbl-renamed");
+      expect(config.get().ml.suggestionBlacklist).toContainEqual({
+        tag: "sbl-renamed",
+        includeChildren: true,
+      });
+      await merge(["sbl-only"], "sbl-merged");
+      expect(config.get().ml.suggestionBlacklist).toContainEqual({
+        tag: "sbl-merged",
+        includeChildren: false,
+      });
+      await ml.enqueueTagVectors();
+    } finally {
+      sharedSuggestReady = prevSharedReady;
+      config.patch({ ml: { suggestionBlacklist: prevBlacklist } });
+      await db.file.deleteMany({ where: { hash: { in: ids } } });
+      await db.tag.deleteMany({
+        where: {
+          name: {
+            in: [
+              ...tagNames,
+              "sbl-renamed",
+              "sbl-renamed/child",
+              "sbl-merged",
+            ],
+          },
+        },
+      });
     }
   });
 });

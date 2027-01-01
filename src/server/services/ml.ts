@@ -14,7 +14,13 @@ import { thumbPath, hasThumb, thumbStatus } from "./thumbs";
 import { resolveFileId, resolveFileIds } from "./fileIds";
 import { decodeEmbeddingVector, encodeFloat16 } from "refr/lib/float16";
 import { isUnder } from "refr/lib/tag-names";
-import { conflictingExclusiveTags, exclusiveImplicationTriggers } from "refr/lib/tag-rules";
+import { conflictingExclusiveTags, exclusiveImplicationTriggers, resolveAlias } from "refr/lib/tag-rules";
+import {
+  isTagSuggestionBlacklisted,
+  matchSuggestionBlacklist,
+  resolveSuggestionBlacklist,
+  type SuggestionBlacklistEntry,
+} from "refr/lib/suggestion-blacklist";
 import type { TagModelMode } from "refr/lib/ml-models";
 import type { SuggestionScope } from "refr/lib/suggestion-scopes";
 
@@ -1432,6 +1438,15 @@ export function enqueueTagVectors(opts?: { debounceSharedSeconds?: number }): Pr
   return pending;
 }
 
+/** Return the suggestion-blacklist entry blocking `tagName` (following tag aliases),
+ *  or null if suggestions are allowed for this tag. */
+export function matchBlacklistedSuggestionTag(tagName: string): SuggestionBlacklistEntry | null {
+  const rules = getRules();
+  const blacklist = resolveSuggestionBlacklist(config.get().ml.suggestionBlacklist, rules);
+  if (blacklist.length === 0) return null;
+  return matchSuggestionBlacklist(resolveAlias(rules, tagName), blacklist);
+}
+
 /** Query the sidecar suggestion engine ('local' or 'graph' mode).
  *  Hidden duplicates, hierarchical scope masks (withinParent / siblings /
  *  excludeParent / excludeRoot), and mutual-exclusivity tag exclusions are
@@ -1449,6 +1464,7 @@ export async function suggestImagesViaEngine(
     ignoreExclusivity?: boolean;
   } = {},
 ): Promise<{ fileId: string; score: number }[]> {
+  if (matchBlacklistedSuggestionTag(tagName)) return [];
   const mode = suggestionMode();
   const excluded = await getExclusions(tagName);
   const denyIds = [...excluded];
@@ -1648,14 +1664,25 @@ async function buildExcludedTagNames(existingTags: readonly string[]): Promise<S
     for (const a of ancestors(name)) excludeNames.add(a);
   }
   const rules = getRules();
+  const prefixes = new Set<string>();
   const forbidden = conflictingExclusiveTags(rules, existingTags, { includeImplications: true });
   if (forbidden.length > 0) {
     const triggers = exclusiveImplicationTriggers(rules, forbidden);
-    const prefixes = [...new Set([...forbidden, ...triggers])];
-    for (const p of prefixes) excludeNames.add(p);
+    for (const p of [...forbidden, ...triggers]) {
+      excludeNames.add(p);
+      prefixes.add(p);
+    }
+  }
+  const blacklist = resolveSuggestionBlacklist(config.get().ml.suggestionBlacklist, rules);
+  for (const entry of blacklist) {
+    excludeNames.add(entry.tag);
+    if (entry.includeChildren) prefixes.add(entry.tag);
+  }
+  if (prefixes.size > 0) {
+    const prefixList = [...prefixes];
     const active = await tree();
     for (const node of active) {
-      if (prefixes.some((p) => isUnder(node.name, p))) {
+      if (prefixList.some((p) => isUnder(node.name, p))) {
         excludeNames.add(node.name);
       }
     }
@@ -1691,7 +1718,10 @@ async function trySuggestTagsShared(
       limit,
       exclusivityTraining: config.get().ml.exclusivityTraining,
     });
-    return r.ready && r.tags ? r.tags : null;
+    if (!r.ready || !r.tags) return null;
+    const blacklist = resolveSuggestionBlacklist(config.get().ml.suggestionBlacklist, getRules());
+    if (blacklist.length === 0) return r.tags;
+    return r.tags.filter((item) => !isTagSuggestionBlacklisted(item.tag, blacklist));
   } catch {
     return null;
   }
@@ -1713,7 +1743,15 @@ async function trySuggestTagGroupsShared(
       perGroup,
       exclusivityTraining: config.get().ml.exclusivityTraining,
     });
-    return r.ready && r.groups ? r.groups : null;
+    if (!r.ready || !r.groups) return null;
+    const blacklist = resolveSuggestionBlacklist(config.get().ml.suggestionBlacklist, getRules());
+    if (blacklist.length === 0) return r.groups;
+    return r.groups
+      .map((group) => ({
+        root: group.root,
+        tags: group.tags.filter((item) => !isTagSuggestionBlacklisted(item.tag, blacklist)),
+      }))
+      .filter((group) => group.tags.length > 0);
   } catch {
     return null;
   }

@@ -133,6 +133,7 @@ const uiState = vi.hoisted(() => ({
   } as SelectionTagCountsState,
   tagInputProps: null as null | { onCommit: (v: string) => void; onEmptyEnter?: () => void; onRawChange?: (v: string) => void },
   dialogClosers: [] as (() => void)[],
+  suggestionBlacklist: [] as { tag: string; includeChildren: boolean }[],
 }));
 
 vi.mock("react", async (original) => {
@@ -154,6 +155,13 @@ vi.mock("react", async (original) => {
 
 vi.mock("refr/trpc/react", () => ({
   api: {
+    settings: {
+      get: {
+        useQuery: () => ({
+          data: uiState.suggestionBlacklist.length > 0 ? { ml: { suggestionBlacklist: uiState.suggestionBlacklist } } : undefined,
+        }),
+      },
+    },
     ml: {
       ready: { useQuery: () => ({ data: { state: "ready" } }) },
       suggestTagGroupsForFiles: { useQuery: () => ({ data: uiState.groups }) },
@@ -385,5 +393,47 @@ describe("TagPromptDialog", () => {
 
     // Reset mocked state
     uiState.tagCountsState = { counts: null, loading: false, progress: null, error: null, totalFiles: 0 };
+  });
+
+  it("hides suggestion-blacklisted tags (tag+children and tag-only) in the bulk tag prompt panel", () => {
+    uiState.states = [];
+    uiState.groups = [
+      {
+        root: "meta",
+        tags: [
+          { tag: "meta", score: 0.9 },
+          { tag: "meta/wip", score: 0.8 },
+        ],
+      },
+      {
+        root: "style",
+        tags: [
+          { tag: "style", score: 0.7 },
+          { tag: "style/painterly", score: 0.6 },
+        ],
+      },
+    ];
+    uiState.suggestionBlacklist = [
+      { tag: "meta", includeChildren: true },
+      { tag: "style", includeChildren: false },
+    ];
+    try {
+      uiState.idx = 0;
+      const html = renderToStaticMarkup(
+        <TagPromptDialog
+          title="Add tags"
+          label="Tags"
+          suggestFor={["f1", "f2"]}
+          onSubmit={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(html).not.toContain('title="meta"');
+      expect(html).not.toContain('title="meta/wip"');
+      expect(html).not.toContain('title="style"');
+      expect(html).toContain('title="style/painterly"');
+    } finally {
+      uiState.suggestionBlacklist = [];
+    }
   });
 });

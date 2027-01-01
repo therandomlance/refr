@@ -4,6 +4,7 @@ import { extractColorFilter, type Token } from "./search";
 import { matchColorsInMemory } from "./colors";
 import { executeList, listByOrderedIds, resolveTokensWhere } from "./fileQuery";
 import * as ml from "./ml";
+import { suggestionBlacklistNotice } from "refr/lib/suggestion-blacklist";
 import { getCachedSearchImageVector } from "./searchImageCache";
 
 type Hit = { fileId: string; score: number };
@@ -277,6 +278,7 @@ export async function imageSearch(
 
 /** suggest:<tag> chip → sidecar suggestion engine (excluding files already tagged
  *  with the tag or descendants + manual denials); tag chips filter the loop.
+ *  Blacklisted tags return empty results with a status notice.
  *  Degrades to tag-only when ML is down. */
 export async function suggestSearch(
   tagName: string,
@@ -285,6 +287,15 @@ export async function suggestSearch(
   pageSize: number,
   timelineFilter = false,
 ) {
+  const blacklistMatch = ml.matchBlacklistedSuggestionTag(tagName);
+  if (blacklistMatch) {
+    return {
+      items: [],
+      nextCursor: null,
+      prevCursor: null,
+      notice: suggestionBlacklistNotice(tagName, blacklistMatch),
+    };
+  }
   return withFallback(tagChips, cursor, pageSize, timelineFilter, async () =>
     vectorSearch(
       new Float32Array(0),
