@@ -19,7 +19,7 @@ import {
   type TimelineLayout,
   type TimelineRow,
 } from "refr/lib/timeline-layout";
-import { buildRows, effectiveTileGap, squareEdgePad, squareMetrics, tilePad, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
+import { buildRows, dedupeFiles, effectiveTileGap, squareEdgePad, squareMetrics, tilePad, tileWidth, SIZE_SCALE, PACK_GAP, PAD, type GridRow } from "refr/lib/grid-rows";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
 import { useMobileChrome } from "./mobile-chrome";
 import { publishViewerList } from "./viewer-store";
@@ -476,11 +476,12 @@ export function MediaGrid({
     return monthQueriesRaw;
   }, [monthQueriesRaw]);
   const items: FileSummary[] = useMemo(() => {
-    return (
-      timelineMode ? monthQueries.flatMap((q) => q.items ?? []) : source.kind === "ids"
+    const raw = timelineMode
+      ? monthQueries.flatMap((q) => q.items ?? [])
+      : source.kind === "ids"
         ? inIdOrder(idsFlatItems, idsTargetOrder)
-        : ((source.kind === "files" ? filesData : searchData)?.pages.flatMap((p) => p.items) ?? [])
-    );
+        : ((source.kind === "files" ? filesData : searchData)?.pages.flatMap((p) => p.items) ?? []);
+    return dedupeFiles(raw);
   }, [timelineMode, monthQueries, source.kind, idsFlatItems, idsTargetOrder, filesData, searchData]);
   const favoriteIds = useMemo(() => new Set(items.filter((f) => f.favorite).map((f) => f.id)), [items]);
   const allSelectedFav = selection.size > 0 && [...selection].every((id) => favoriteIds.has(id));
@@ -522,12 +523,27 @@ export function MediaGrid({
   // ---------------- layout math
   const aspectOf = (f: FileSummary) => (f.width && f.height ? f.width / f.height : 1);
 
+  const timelineMonths = useMemo(() => {
+    if (!timelineMode) return [] as (FileSummary[] | undefined)[];
+    const seen = new Set<string>();
+    return monthQueries.map((q) => {
+      if (!q.items) return undefined;
+      const out: FileSummary[] = [];
+      for (const f of q.items) {
+        if (hiddenIds?.has(f.id) || seen.has(f.id)) continue;
+        seen.add(f.id);
+        out.push(f);
+      }
+      return out;
+    });
+  }, [timelineMode, monthQueries, hiddenIds]);
+
   const timelineLayout = useMemo(() => buildTimelineLayout({
     buckets: timelineMode ? buckets ?? [] : [],
-    months: monthQueries.map((q) => hiddenIds?.size ? q.items?.filter((f) => !hiddenIds.has(f.id)) : q.items),
+    months: timelineMonths,
     partialMonths: monthQueries.map((q) => q.partial),
     width, rowH, gap: tileGap, grouping, square: isSquare, narrow: isNarrow,
-  }), [timelineMode, buckets, monthQueries, hiddenIds, width, rowH, tileGap, grouping, isSquare, isNarrow]);
+  }), [timelineMode, buckets, timelineMonths, monthQueries, width, rowH, tileGap, grouping, isSquare, isNarrow]);
   // Keep the track fixed while months load, as Immich does. Actual canvas
   // geometry changes underneath it, but a pointer coordinate keeps its date.
   const scrubberHeights = useMemo(() => buildTimelineLayout({
@@ -857,10 +873,10 @@ export function MediaGrid({
     while (start > 0 && monthQueries[start - 1]?.items && !monthQueries[start - 1]?.partial) start--;
     while (end + 1 < monthQueries.length && !monthQueries[end]?.partial && monthQueries[end + 1]?.items) end++;
     return {
-      items: monthQueries.slice(start, end + 1).flatMap((q) => q.items ?? []).filter((f) => !hiddenIds?.has(f.id)),
+      items: timelineMonths.slice(start, end + 1).flatMap((m) => m ?? []),
       next: (monthQueries[end]?.partial ? monthQueries[end] : monthQueries[end + 1]) ?? null,
     };
-  }, [timelineMode, visibleItems, monthQueries, viewerId, buckets, activeMonth?.year, activeMonth?.month, hiddenIds]);
+  }, [timelineMode, visibleItems, monthQueries, timelineMonths, viewerId, buckets, activeMonth?.year, activeMonth?.month]);
   useEffect(() => {
     publishViewerList({
       items: viewerRange.items,

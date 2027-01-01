@@ -6,6 +6,24 @@ export type GridRow =
   | { type: "header"; segs: HeaderSeg[] }
   | { type: "tiles"; files: FileSummary[]; height: number; groupSizes?: number[] };
 
+/** Keep only the first occurrence of each file ID so paginated or shifting lists
+ *  never emit duplicate React keys into the flat virtualized tile container. */
+export function dedupeFiles(files: FileSummary[]): FileSummary[] {
+  if (files.length < 2) return files;
+  const seen = new Set<string>();
+  let out: FileSummary[] | null = null;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i]!;
+    if (seen.has(f.id)) {
+      out ??= files.slice(0, i);
+      continue;
+    }
+    seen.add(f.id);
+    if (out) out.push(f);
+  }
+  return out ?? files;
+}
+
 export const SIZE_SCALE = { small: 1, medium: 1.5, large: 2.25 };
 /** Scale factor range applied to rowH when sizing cropped square tiles on narrow screens (phones -> 960px). */
 const NARROW_SQUARE_SCALE_MIN = 0.38;

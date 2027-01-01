@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ failed: false, extraFiles: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, animatedVideoThumbnails: undefined as boolean | undefined, mediaType: "image" as "image" | "video", animated: undefined as boolean | undefined, showThumbnailTags: undefined as boolean | undefined, thumbnailTagHoverPanel: undefined as boolean | undefined, thumbnailTagExclude: undefined as string[] | undefined, customTags: undefined as string[] | undefined, customWidth: undefined as number | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
+const state = vi.hoisted(() => ({ failed: false, extraFiles: false, duplicatePages: false, timeline: false, loadedMonth: false, firstPagePending: false, monthFailed: false, monthCount: 600, monthSeeds: 0, monthRequests: 0, narrow: false, defaultLayout: undefined as "horizontal" | "vertical" | "square" | undefined, animatedVideoThumbnails: undefined as boolean | undefined, mediaType: "image" as "image" | "video", animated: undefined as boolean | undefined, showThumbnailTags: undefined as boolean | undefined, thumbnailTagHoverPanel: undefined as boolean | undefined, thumbnailTagExclude: undefined as string[] | undefined, customTags: undefined as string[] | undefined, customWidth: undefined as number | undefined, searchOptions: {} as { staleTime?: string }, tagQueryEnabled: [] as boolean[], idsQuery: vi.fn(), patchSettings: vi.fn(), notify: vi.fn(), selectAll: undefined as (() => Promise<void>) | undefined, rowSizes: [] as number[] }));
 // Capture the rendered control to exercise its async handler without a DOM dependency.
 vi.mock("react/jsx-dev-runtime", async (original) => {
   const runtime = await original<typeof import("react/jsx-dev-runtime")>();
@@ -42,10 +42,14 @@ vi.mock("refr/trpc/react", () => {
   const makeFile = () => ({ id: "ui1", mediaType: state.mediaType, animated: state.animated, width: state.customWidth ?? 100, height: 100, duration: state.mediaType === "video" ? 10 : null, mtime: 0, tags: state.customTags ?? ["reference/pose"] });
   const query = () => {
     const file = makeFile();
+    const extra = [file, { ...file, id: "ui2", width: 200 }, { ...file, id: "ui3", width: 50 }];
+    const pages = state.duplicatePages
+      ? [{ items: [file, { ...file, id: "ui2", width: 200 }] }, { items: [{ ...file, id: "ui2", width: 200 }, { ...file, id: "ui3", width: 50 }] }]
+      : [{ items: state.extraFiles ? extra : [file] }];
     return {
     data: state.failed || state.firstPagePending ? undefined : {
-      items: state.extraFiles ? [file, { ...file, id: "ui2", width: 200 }, { ...file, id: "ui3", width: 50 }] : [file],
-      pages: [{ items: state.extraFiles ? [file, { ...file, id: "ui2", width: 200 }, { ...file, id: "ui3", width: 50 }] : [file] }],
+      items: state.extraFiles ? extra : [file],
+      pages,
     },
     isError: state.failed, error: new Error("offline"), isLoading: state.firstPagePending, isFetching: state.firstPagePending,
     dataUpdatedAt: 1000,
@@ -120,6 +124,7 @@ it.each(["files", "search"] as const)("seeds a fully covered month without anoth
 
 import { MediaGrid } from "refr/app/_components/media-grid";
 import { Tree } from "refr/app/_components/tree";
+import { dedupeFiles } from "refr/lib/grid-rows";
 
 it.each(["folder", "tag"] as const)("selects every matching browse ID across pages, not just loaded thumbnails (%s)", async (kind) => {
   state.idsQuery.mockReset()
@@ -399,5 +404,50 @@ it("mounts animated thumbnail previews on video and GIF tiles only when enabled"
     state.mediaType = "image";
     state.animated = undefined;
     state.animatedVideoThumbnails = undefined;
+  }
+});
+
+it("deduplicates overlapping file IDs across paginated results and ID lists", () => {
+  const unique = [
+    { id: "a", mediaType: "image" as const, width: 100, height: 100, duration: null, mtime: 0 },
+    { id: "b", mediaType: "image" as const, width: 100, height: 100, duration: null, mtime: 0 },
+  ];
+  expect(dedupeFiles(unique)).toBe(unique);
+  expect(dedupeFiles([unique[0]!, unique[1]!, { ...unique[0]! }]).map((f) => f.id)).toEqual(["a", "b"]);
+
+  const ids = (markup: string) => [...markup.matchAll(/data-file-id="([^"]+)"/g)].map((m) => m[1]);
+  try {
+    state.duplicatePages = true;
+    const suggestToken = { kind: "tag" as const, tag: "suggest:figure", negate: false, exact: false, or: false, wildcard: false };
+    const html = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "search", tokens: [suggestToken] },
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(ids(html)).toEqual(["ui1", "ui2", "ui3"]);
+
+    // Also applies in vertical (masonry) layout
+    state.defaultLayout = "vertical";
+    const verticalHtml = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "search", tokens: [suggestToken] },
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(ids(verticalHtml)).toEqual(["ui1", "ui2", "ui3"]);
+
+    // And for explicit ID lists with duplicate entries
+    state.duplicatePages = false;
+    state.extraFiles = true;
+    state.defaultLayout = "horizontal";
+    const idsHtml = renderToStaticMarkup(createElement(MediaGrid, {
+      source: { kind: "ids", ids: ["ui1", "ui2", "ui1", "ui3"] },
+      selection: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    }));
+    expect(ids(idsHtml)).toEqual(["ui1", "ui2", "ui3"]);
+  } finally {
+    state.duplicatePages = false;
+    state.extraFiles = false;
+    state.defaultLayout = undefined;
   }
 });
