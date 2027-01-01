@@ -11,6 +11,7 @@ import { moveQueueItems } from "refr/lib/queue-order";
 import { useActionFeedback } from "./action-feedback";
 import { FILE_SHORTCUTS, matchFileShortcut } from "refr/lib/keyboard";
 import { NARROW_MEDIA_QUERY, useMediaQuery } from "refr/lib/media-query";
+import { folderBrowseUrl, mostRecentFolder, tagBrowseUrl } from "refr/lib/browse-links";
 import { useReferenceWindow } from "./reference-window";
 
 /** Grid-owned actions the grid hands the menu when it opens (e.g. invert needs all IDs). */
@@ -57,6 +58,11 @@ export function useFileContextMenu(
   const hasVisualGroups = api.clusters.hasGroups.useQuery(undefined, {
     staleTime: 60_000,
   });
+  const menuFileId = menu?.fileIds[0];
+  const menuTagsQ = api.tags.forFiles.useQuery(
+    { fileIds: [menuFileId ?? ""] },
+    { enabled: Boolean(menuFileId), staleTime: 60_000 },
+  );
 
   const setQueue = api.queue.set.useMutation({ onSuccess: () => void utils.queue.get.invalidate() });
   const sendTo = api.files.sendTo.useMutation({
@@ -224,10 +230,10 @@ export function useFileContextMenu(
         onClick: () => reference.openImages(fileIds),
       });
     }
-    items.push({ label: "Find duplicates", onClick: () => router.push(`/duplicates?file=${fileIds[0]}`) });
+    const openIn: MenuItem[] = [];
     if (mlStatus.data?.state === "ready") {
-      items.push({
-        label: "Find similar (Visual)",
+      openIn.push({
+        label: "Similar search",
         onClick: () =>
           router.push(
             `/search?q=${encodeURIComponent(
@@ -238,8 +244,8 @@ export function useFileContextMenu(
           ),
       });
     }
-    items.push({
-      label: "Find similar (Color)",
+    openIn.push({
+      label: "Color search",
       onClick: () => {
         void utils.client.palettes.dominantColors
           .query({ fileIds })
@@ -264,9 +270,52 @@ export function useFileContextMenu(
           });
       },
     });
+    openIn.push({ label: "Duplicate search", onClick: () => router.push(`/duplicates?file=${fileIds[0]}`) });
+    openIn.push("sep");
+    const fileTags = menuTagsQ.data ?? [];
+    if (fileTags.length === 1) {
+      openIn.push({
+        label: "Tag page",
+        onClick: () => router.push(tagBrowseUrl(fileTags[0]!)),
+      });
+    } else if (fileTags.length > 1) {
+      openIn.push({
+        label: "Tag page",
+        submenu: fileTags.map((tag) => ({
+          label: tag,
+          onClick: () => router.push(tagBrowseUrl(tag)),
+        })),
+      });
+    } else {
+      openIn.push({
+        label: "Tag page",
+        disabled: true,
+      });
+    }
+    openIn.push({
+      label: "Folder",
+      onClick: () => {
+        void utils.client.files.byId
+          .query({ id: fileIds[0]! })
+          .then((file) => {
+            const dir = mostRecentFolder(file.paths);
+            if (!dir) {
+              notify({ message: "This file has no folder path." });
+              return;
+            }
+            router.push(folderBrowseUrl(dir));
+          })
+          .catch((err: unknown) => {
+            notify({
+              message: err instanceof Error ? err.message : "Could not look up file folder.",
+              error: true,
+            });
+          });
+      },
+    });
     if (hasVisualGroups.data) {
-      items.push({
-        label: "Show visual group",
+      openIn.push({
+        label: "Visual Group",
         onClick: () => {
           void utils.client.clusters.forFile
             .query({ fileId: fileIds[0]! })
@@ -287,6 +336,7 @@ export function useFileContextMenu(
         },
       });
     }
+    items.push({ label: "Open in…", submenu: openIn });
     if (dests.length > 0) {
       items.push({
         label: "Send to",

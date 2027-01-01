@@ -2,6 +2,7 @@ import { z } from "zod";
 import { createTRPCRouter, protectedProcedure } from "refr/server/api/trpc";
 import * as boards from "refr/server/services/boards";
 import { boardSchema } from "refr/lib/boards";
+import { MAX_PALETTE_COLORS } from "refr/lib/palette-colors";
 
 const nameSchema = z.string().min(1).max(200);
 
@@ -33,4 +34,15 @@ export const boardsRouter = createTRPCRouter({
   addFiles: protectedProcedure
     .input(z.object({ name: nameSchema, fileIds: z.array(z.string()).min(1).max(5000) }))
     .mutation(({ input }) => boards.addFiles(input.name, input.fileIds)),
+  addPalette: protectedProcedure
+    .input(
+      z.object({
+        name: nameSchema,
+        palette: z.object({
+          name: z.string().max(200),
+          colors: z.array(z.string().regex(/^#[0-9a-f]{6}$/i)).min(1).max(MAX_PALETTE_COLORS),
+        }),
+      }),
+    )
+    .mutation(({ input }) => boards.addPalette(input.name, input.palette)),
 });

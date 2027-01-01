@@ -58,6 +58,32 @@ describe("boards service", () => {
     expect(boards.list().find((x) => x.name === "Figure studies")?.count).toBe(3);
   });
 
+  it("addPalette appends a palette item to the right of existing content", () => {
+    const before = boards.get("Figure studies");
+    const maxRight = Math.max(...before.items.map((i) => i.x + i.w));
+    const item = boards.addPalette("Figure studies", {
+      name: "Warm sunset",
+      colors: ["#ff6633", "#ffaa44", "#221133"],
+    });
+    expect(item).toMatchObject({
+      kind: "palette",
+      name: "Warm sunset",
+      colors: ["#ff6633", "#ffaa44", "#221133"],
+      x: maxRight + BOARD_GAP,
+      y: 0,
+      w: 320,
+      h: 112,
+      layout: "horizontal",
+      showHex: true,
+    });
+    const after = boards.get("Figure studies");
+    expect(after.items.at(-1)).toEqual(item);
+    // image count excludes palette items
+    expect(boards.list().find((x) => x.name === "Figure studies")?.count).toBe(3);
+    // remove the palette so the subsequent save test sees the expected item count
+    boards.save("Figure studies", before);
+  });
+
   it("save round-trips the whole document", () => {
     const b = boards.get("Figure studies");
     const img = b.items[1]!;

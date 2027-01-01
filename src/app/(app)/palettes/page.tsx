@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { api } from "refr/trpc/react";
-import { ConfirmDialog, Dialog } from "refr/app/_components/dialog";
+import { ConfirmDialog, Dialog, PromptDialog } from "refr/app/_components/dialog";
 import { NewFolderButton, SidePanel } from "refr/app/_components/side-panel";
 import { FolderTree } from "refr/app/_components/folder-tree";
 import { TreeRow } from "refr/app/_components/tree-row";
@@ -46,10 +46,12 @@ export default function PalettesPage() {
   const dragPal = useRef<{ name: string; folder: string } | null>(null);
   // the card being dragged, dimmed like a queue tile during drag-reorder
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
+  const [newBoardFor, setNewBoardFor] = useState<{ name: string; colors: string[] } | null>(null);
 
   const utils = api.useUtils();
   const palettes = api.palettes.list.useQuery();
   const folderTree = api.palettes.tree.useQuery();
+  const boardsQ = api.boards.list.useQuery();
   const invalidate = () => {
     void utils.palettes.list.invalidate();
     void utils.palettes.tree.invalidate();
@@ -63,6 +65,17 @@ export default function PalettesPage() {
   const renameFolder = api.palettes.renameFolder.useMutation({ onSuccess: invalidate });
   const deleteFolder = api.palettes.deleteFolder.useMutation({ onSuccess: invalidate });
   const moveFolder = api.palettes.moveFolder.useMutation({ onSuccess: invalidate });
+  const addPaletteToBoard = api.boards.addPalette.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: (_item, v) => {
+      void utils.boards.invalidate();
+      notify({ message: `Added “${v.palette.name}” to ${v.name}.` });
+    },
+  });
+  const createBoard = api.boards.create.useMutation({
+    meta: { customFeedback: true },
+    onSuccess: () => void utils.boards.invalidate(),
+  });
 
   const items = palettes.data?.items ?? [];
   const folders = palettes.data?.folders ?? [];
@@ -318,6 +331,20 @@ export default function PalettesPage() {
             items={[
               { label: "Find matching images", onClick: () => findMatchingImages(palColors) },
               {
+                label: "Add to board",
+                disabled: palColors.length === 0,
+                submenu: [
+                  ...(boardsQ.data ?? []).map((b) => ({
+                    label: b.name,
+                    onClick: () => addPaletteToBoard.mutate({ name: b.name, palette: { name: menu.p.name, colors: palColors } }),
+                  })),
+                  {
+                    label: "New board…",
+                    onClick: () => setNewBoardFor({ name: menu.p.name, colors: palColors }),
+                  },
+                ],
+              },
+              {
                 label: "Export",
                 submenu: [
                   { label: "PNG image (.png)", onClick: () => exportPng(menu.p.name, palColors) },
@@ -339,6 +366,20 @@ export default function PalettesPage() {
           current={moveOf.folder}
           onPick={(f) => move.mutate({ name: moveOf.name, fromFolder: moveOf.folder, toFolder: f })}
           onClose={() => setMoveOf(null)}
+        />
+      )}
+      {newBoardFor && (
+        <PromptDialog
+          title={`Add “${newBoardFor.name}” to new board`}
+          label="Board name"
+          onSubmit={(boardName) => {
+            const palette = newBoardFor;
+            createBoard.mutate(
+              { name: boardName },
+              { onSuccess: (stored) => addPaletteToBoard.mutate({ name: stored, palette }) },
+            );
+          }}
+          onClose={() => setNewBoardFor(null)}
         />
       )}
       {deleteOf && (

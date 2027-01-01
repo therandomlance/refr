@@ -31,6 +31,7 @@ vi.mock("refr/trpc/react", () => ({ api: {
   ] } }) } },
   ml: { status: { useQuery: () => ({}) }, ready: { useQuery: () => ({}) } },
   clusters: { summary: { useQuery: () => ({}) }, hasGroups: { useQuery: () => ({}) } },
+  tags: { forFiles: { useQuery: () => ({ data: [] }) } },
   files: {
     sendTo: { useMutation: (options: typeof state.options) => { state.options = options; return { mutate: state.mutate }; } },
     setFavorite: { useMutation: () => ({ mutate: vi.fn() }) },
@@ -50,7 +51,7 @@ it("sends all selected IDs, uses destination aliases, and reports skipped filena
   const destinations = () => {
     const item = state.items.find((i) => i !== "sep" && i.label === "Send to");
     if (!item || item === "sep" || !("submenu" in item)) throw new Error("Send to submenu missing");
-    return item.submenu;
+    return item.submenu.filter((d): d is Extract<MenuItem, { onClick: () => void }> => d !== "sep" && "onClick" in d);
   };
   const event = { clientX: 10, clientY: 20 } as React.MouseEvent;
   render();

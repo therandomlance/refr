@@ -6,7 +6,7 @@ import { paths } from "./dataDir";
 import { listJson, readJson, safeName, writeJson } from "./jsonStore";
 import { createReconciledTreeStore } from "./folderTreeStore";
 import { db } from "refr/server/db";
-import { BOARD_GAP, BOARD_ITEM_WIDTH, boardSchema, type Board, type BoardTreeNode, type ImageItem } from "refr/lib/boards";
+import { BOARD_GAP, BOARD_ITEM_WIDTH, boardSchema, paletteItemSchema, type Board, type BoardTreeNode, type ImageItem, type PaletteItem } from "refr/lib/boards";
 
 /**
  * Moodboards: one plaintext JSON file per board in data/boards/. Sidebar
@@ -126,4 +126,33 @@ export async function addFiles(name: string, fileIds: string[]): Promise<{ added
   });
   writeJson(fileFor(name), { ...board, items: [...board.items, ...items] });
   return { added: items.length, skipped: fileIds.length - items.length };
+}
+
+/**
+ * Append a color palette swatch strip to the right of existing board content,
+ * matching the default dimensions used by the board canvas's "Pin palette…" action.
+ */
+export function addPalette(
+  name: string,
+  palette: { name: string; colors: string[] },
+): PaletteItem {
+  const board = get(name);
+  const x = board.items.length ? Math.max(...board.items.map((i) => i.x + i.w)) + BOARD_GAP : 0;
+  const y = board.items.length ? Math.min(...board.items.map((i) => i.y)) : 0;
+  const w = Math.max(320, palette.colors.length * 88);
+  const h = 112;
+  const item = paletteItemSchema.parse({
+    kind: "palette",
+    id: crypto.randomUUID(),
+    x,
+    y,
+    w,
+    h,
+    name: palette.name,
+    colors: palette.colors,
+    layout: "horizontal",
+    showHex: true,
+  });
+  writeJson(fileFor(name), { ...board, items: [...board.items, item] });
+  return item;
 }

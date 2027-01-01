@@ -1668,6 +1668,7 @@ input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color:
 @media (hover: hover) {
   .ctxmenu button:hover:not(:disabled) { background: var(--accent-soft); }
 }
+.ctxmenu button:disabled, .ctxsheet button:disabled { opacity: 0.45; cursor: default; }
 
 /* ponytail: phone-only overrides — sidepanel becomes a drawer, dialog + palette editor go single-column */
 .sidepanel-backdrop { display: none; }

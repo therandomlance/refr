@@ -45,6 +45,11 @@ vi.mock("refr/trpc/react", () => {
       createFolder: { useMutation: mutation }, renameFolder: { useMutation: mutation },
       deleteFolder: { useMutation: mutation }, moveFolder: { useMutation: mutation },
     },
+    boards: {
+      list: { useQuery: () => ({ data: [] }) },
+      addPalette: { useMutation: mutation },
+      create: { useMutation: mutation },
+    },
   } };
 });
 
